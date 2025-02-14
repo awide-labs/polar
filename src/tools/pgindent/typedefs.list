@@ -2997,6 +2997,7 @@ TidScan
 TidScanState
 TidStore
 TidStoreIter
+TidStoreIterBlock
 TidStoreIterResult
 TimeADT
 TimeLineHistoryCmd

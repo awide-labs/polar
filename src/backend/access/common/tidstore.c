@@ -26,6 +26,7 @@
 #include "nodes/bitmapset.h"
 #include "storage/lwlock.h"
 #include "utils/dsa.h"
+#include "utils/memutils.h"
 
 
 #define WORDNUM(x)	((x) / BITS_PER_BITMAPWORD)
@@ -493,12 +494,38 @@ TidStoreBeginIterate(TidStore *ts)
 
 
 /*
- * Return a result that contains the next block number and that can be used to
- * obtain the set of offsets by calling TidStoreGetBlockOffsets().  The result
- * is copyable.
+ * Read the next block and its ordered offsets into the iterator's PG17 result.
  */
 TidStoreIterResult *
 TidStoreIterateNext(TidStoreIter *iter)
+{
+	TidStoreIterBlock block;
+	TidStoreIterResult *result = &iter->output;
+
+	if (!TidStoreIterateNextBlock(iter, &block))
+		return NULL;
+
+	/* Only callers of this interface need an offsets buffer. */
+	if (result->offsets == NULL)
+	{
+		result->max_offset = MAX_OFFSET_IN_BITMAP;
+		result->offsets = MemoryContextAlloc(GetMemoryChunkContext(iter),
+											 result->max_offset * sizeof(OffsetNumber));
+	}
+	result->blkno = block.blkno;
+	result->num_offsets = TidStoreGetBlockOffsets(&block, result->offsets,
+												  result->max_offset);
+	Assert(result->num_offsets <= result->max_offset);
+	return result;
+}
+
+/*
+ * Return the next block in order, or false at the end of the iteration.
+ * The caller can keep a copy of the block and extract its offsets later
+ * while the TidStore remains locked and unmodified.
+ */
+bool
+TidStoreIterateNextBlock(TidStoreIter *iter, TidStoreIterBlock *block)
 {
 	uint64		key;
 	BlocktableEntry *page;
@@ -509,12 +536,11 @@ TidStoreIterateNext(TidStoreIter *iter)
 		page = local_ts_iterate_next(iter->tree_iter.local, &key);
 
 	if (page == NULL)
-		return NULL;
+		return false;
 
-	iter->output.blkno = key;
-	iter->output.internal_page = page;
-
-	return &(iter->output);
+	block->blkno = key;
+	block->internal_page = page;
+	return true;
 }
 
 /*
@@ -530,6 +556,8 @@ TidStoreEndIterate(TidStoreIter *iter)
 	else
 		local_ts_end_iterate(iter->tree_iter.local);
 
+	if (iter->output.offsets)
+		pfree(iter->output.offsets);
 	pfree(iter);
 }
 
@@ -565,17 +593,17 @@ TidStoreGetHandle(TidStore *ts)
 }
 
 /*
- * Given a TidStoreIterResult returned by TidStoreIterateNext(), extract the
+ * Given a block from TidStoreIterateNextBlock(), extract the
  * offset numbers.  Returns the number of offsets filled in, if <=
  * max_offsets.  Otherwise, fills in as much as it can in the given space, and
  * returns the size of the buffer that would be needed.
  */
 int
-TidStoreGetBlockOffsets(TidStoreIterResult *result,
+TidStoreGetBlockOffsets(const TidStoreIterBlock *block,
 						OffsetNumber *offsets,
 						int max_offsets)
 {
-	BlocktableEntry *page = result->internal_page;
+	const BlocktableEntry *page = block->internal_page;
 	int			num_offsets = 0;
 	int			wordnum;
 
