@@ -823,7 +823,6 @@ lazy_scan_heap(LVRelState *vacrel)
 	BlockNumber rel_pages = vacrel->rel_pages,
 				blkno = 0,
 				next_fsm_block_to_vacuum = 0;
-	void	   *per_buffer_data = NULL;
 	Buffer		vmbuffer = InvalidBuffer;
 	const int	initprog_index[] = {
 		PROGRESS_VACUUM_PHASE,
@@ -860,6 +859,7 @@ lazy_scan_heap(LVRelState *vacrel)
 		bool		all_visible_according_to_vm;
 		int			ndeleted = 0;
 		bool		has_lpdead_items;
+		void	   *per_buffer_data = NULL;
 		bool		got_cleanup_lock = false;
 
 		vacuum_delay_point();
