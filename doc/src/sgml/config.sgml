@@ -2788,6 +2788,8 @@ include_dir 'conf.d'
          This parameter can only be set at server start.
          If this value is specified without units, it is taken as blocks,
          that is <symbol>BLCKSZ</symbol> bytes, typically 8kB.
+         The maximum possible size depends on the operating system and block
+         size, but is typically 1MB.
          The default is 128kB.
         </para>
        </listitem>
@@ -2807,6 +2809,8 @@ include_dir 'conf.d'
          to increase the I/O size.
          If this value is specified without units, it is taken as blocks,
          that is <symbol>BLCKSZ</symbol> bytes, typically 8kB.
+         The maximum possible size depends on the operating system and block
+         size, but is typically 1MB.
          The default is 128kB.
         </para>
        </listitem>
