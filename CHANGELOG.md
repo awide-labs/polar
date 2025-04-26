@@ -61,6 +61,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   nothing when the cgroup has no memory limit. Before, with many processes
   on the host this took noticeable CPU time, and in parallel test runs
   about a third of the busy CPU (XCOM-275)
+- Reduced lock manager contention for queries that lock many relations,
+  such as joins over many tables or queries on partitioned tables with
+  many partitions or indexes. If you still see `LockManager` waits,
+  increase `max_locks_per_transaction` (requires a restart) (XCOM-276)
 
 ## [17.12.3] - 2026-12-04
 
