@@ -484,7 +484,11 @@ read_stream_begin_relation(int flags,
 
 	/* Don't allow this backend to pin more than its share of buffers. */
 	if (SmgrIsTemp(smgr))
-		LimitAdditionalLocalPins(&max_pinned_buffers);
+	{
+		uint32		local_pin_limit = GetAdditionalLocalPinLimit();
+
+		max_pinned_buffers = Min(max_pinned_buffers, local_pin_limit);
+	}
 	else
 		LimitAdditionalPins(&max_pinned_buffers);
 

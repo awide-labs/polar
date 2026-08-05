@@ -285,6 +285,19 @@ GetLocalVictimBuffer(void)
 	return BufferDescriptorGetBuffer(bufHdr);
 }
 
+/*
+ * Limit read-ahead to a quarter of the local buffer pool, leaving room for
+ * other pin holders such as the visibility map and other scans.
+ */
+uint32
+GetAdditionalLocalPinLimit(void)
+{
+	int			total = num_temp_buffers / 4;
+
+	Assert(NLocalPinnedBuffers <= num_temp_buffers);
+	return Max(total - NLocalPinnedBuffers, 0);
+}
+
 /* see LimitAdditionalPins() */
 void
 LimitAdditionalLocalPins(uint32 *additional_pins)
