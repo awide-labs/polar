@@ -3599,31 +3599,46 @@ PostmasterStateMachine(void)
 		 */
 		ForgetUnstartedBackgroundWorkers();
 
-		/* Signal all backend children except walsenders */
-		SignalSomeChildren(SIGTERM,
-						   BACKEND_TYPE_ALL - BACKEND_TYPE_WALSND);
-		/* and the autovac launcher too */
-		if (AutoVacPID != 0)
-			signal_child(AutoVacPID, SIGTERM);
-		/* and the bgwriter too */
-		if (BgWriterPID != 0)
-			signal_child(BgWriterPID, SIGTERM);
-		/* and the walwriter too */
-		if (WalWriterPID != 0)
-			signal_child(WalWriterPID, SIGTERM);
-		/* If we're in recovery, also stop startup and walreceiver procs */
-		if (StartupPID != 0)
-			signal_child(StartupPID, SIGTERM);
-		if (WalReceiverPID != 0)
-			signal_child(WalReceiverPID, SIGTERM);
-		if (WalSummarizerPID != 0)
-			signal_child(WalSummarizerPID, SIGTERM);
-		if (SlotSyncWorkerPID != 0)
-			signal_child(SlotSyncWorkerPID, SIGTERM);
-		/* POLAR: and the logindex background process too */
-		if (LogIndexBgPID != 0)
-			signal_child(LogIndexBgPID, SIGTERM);
-		/* checkpointer, archiver, stats, and syslogger may continue for now */
+		/*
+		 * While processing a crash, PM_WAIT_BACKENDS waits for the
+		 * checkpointer too.  It ignores SIGTERM, so upgrade to SIGQUIT and
+		 * start the SIGKILL timeout, as for a child crash.
+		 */
+		if (FatalError)
+		{
+			SetQuitSignalReason(PMQUIT_FOR_STOP);
+			TerminateChildren(SIGQUIT);
+			if (AbortStartTime == 0)
+				AbortStartTime = time(NULL);
+		}
+		else
+		{
+			/* Signal all backend children except walsenders */
+			SignalSomeChildren(SIGTERM,
+							   BACKEND_TYPE_ALL - BACKEND_TYPE_WALSND);
+			/* and the autovac launcher too */
+			if (AutoVacPID != 0)
+				signal_child(AutoVacPID, SIGTERM);
+			/* and the bgwriter too */
+			if (BgWriterPID != 0)
+				signal_child(BgWriterPID, SIGTERM);
+			/* and the walwriter too */
+			if (WalWriterPID != 0)
+				signal_child(WalWriterPID, SIGTERM);
+			/* If we're in recovery, also stop startup and walreceiver procs */
+			if (StartupPID != 0)
+				signal_child(StartupPID, SIGTERM);
+			if (WalReceiverPID != 0)
+				signal_child(WalReceiverPID, SIGTERM);
+			if (WalSummarizerPID != 0)
+				signal_child(WalSummarizerPID, SIGTERM);
+			if (SlotSyncWorkerPID != 0)
+				signal_child(SlotSyncWorkerPID, SIGTERM);
+			/* and the logindex background process too */
+			if (LogIndexBgPID != 0)
+				signal_child(LogIndexBgPID, SIGTERM);
+			/* checkpointer, archiver, stats, and syslogger may continue */
+		}
 
 		/* Now transition to PM_WAIT_BACKENDS state to wait for them to die */
 		pmState = PM_WAIT_BACKENDS;

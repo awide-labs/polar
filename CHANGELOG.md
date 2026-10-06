@@ -33,6 +33,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Fixed a startup process crash on read-only replicas with
   polar_enable_ro_resolve_conflict enabled that could occur
   when GIS data was inserted or deleted (XCOM-255)
+- Fixed `pg_ctl stop` hanging when a smart or fast shutdown was
+  requested while the server was restarting after a process crash
+  (XCOM-273)
 
 ## [17.12.3] - 2026-12-04
 
