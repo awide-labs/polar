@@ -3054,6 +3054,10 @@ polar_ss_dispatcher_shmem_init(void)
 			SpinLockInit(&polar_dispatcher_proc[i].signalling_session_lock);
 			LWLockInitialize(&dispatcher_siseg_buffers[i].inval_read_lock.lock, LWTRANCHE_POLAR_SS_DISPATCHER_INVAL_BUFFER);
 
+			/* not 0, which is a descriptor */
+			polar_dispatcher_proc[i].pipes[0] = PGINVALID_SOCKET;
+			polar_dispatcher_proc[i].pipes[1] = PGINVALID_SOCKET;
+
 			polar_dispatcher_proc[i].signalling_sessions = (Bitmapset *)shmem;
 			shmem += MAXALIGN(polar_bms_alloc_size(MaxPolarSessionsPerDispatcher));
 

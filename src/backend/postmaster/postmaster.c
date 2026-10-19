@@ -131,6 +131,7 @@
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/datetime.h"
+#include "utils/faultinjector.h"
 #include "utils/memutils.h"
 #include "utils/pidfile.h"
 #include "utils/ps_status.h"
@@ -451,6 +452,7 @@ static void SendNegotiateProtocolVersion(List *unrecognized_protocol_options);
 static int	initMasks(fd_set *rmask);
 static int	polar_init_dispatcher_masks(fd_set *rmask, int numSockets);
 static void report_fork_failure_to_client(Port *port, int errnum);
+static void polar_report_error_to_client(pgsocket sock, const char *msg);
 static CAC_state canAcceptConnections(int backend_type);
 static void signal_child(pid_t pid, int signal);
 static bool SignalSomeChildren(int signal, int targets);
@@ -466,6 +468,8 @@ static pid_t StartChildProcess(AuxProcType type);
 
 /* POLAR: Shared Server */
 static void polar_dispatcher_start(void);
+static void polar_dispatcher_close_exited(void);
+static bool polar_dispatcher_running(void);
 static void polar_dispatcher_handle_signal(int signal);
 static void polar_dispatcher_worker_start(int id);
 static Port *polar_conn_create_from_dispatcher(int serverFd, char **startup_buf, int32 *startup_len);
@@ -2006,6 +2010,9 @@ GetConnectionProxyWorkload(int id)
  * Choose connection pool for this session.
  * Right now sessions can not be moved between pools (in principle it is not so difficult to implement it),
  * so to support order balancing we should do some smart work here.
+ *
+ * Only a running dispatcher is chosen, NULL if there is none.  A slot that is
+ * not running can show the least workload and would win otherwise.
  */
 static PolarDispatcherProc *
 polar_select_dispatcher(void)
@@ -2014,41 +2021,85 @@ polar_select_dispatcher(void)
 	 * index used for round-robin distribution of connections between
 	 * dispatchers
 	 */
-	static int	polar_current_dispatcher_index;
+	static uint32 polar_current_dispatcher_index;
 	int			i;
-	uint64		min_workload;
-	int			least_loaded_proxy;
-
-	if (polar_ss_dispatcher_count == 1)
-		return &polar_dispatcher_proc[0];
+	uint32		start;
+	uint64		min_workload = 0;
+	PolarDispatcherProc *least_loaded_proxy = NULL;
 
 	switch (polar_ss_client_schedule_policy)
 	{
 		case CLIENT_SCHEDULE_ROUND_ROBIN:
-			return &polar_dispatcher_proc[polar_current_dispatcher_index++ % polar_ss_dispatcher_count];
-
 		case CLIENT_SCHEDULE_RANDOM:
-			return &polar_dispatcher_proc[random() % polar_ss_dispatcher_count];
+			if (polar_ss_client_schedule_policy == CLIENT_SCHEDULE_ROUND_ROBIN)
+				start = polar_current_dispatcher_index++;
+			else
+				start = (uint32) random();
+
+			for (i = 0; i < polar_ss_dispatcher_count; i++)
+			{
+				PolarDispatcherProc *proc = &polar_dispatcher_proc[(start + i) % polar_ss_dispatcher_count];
+
+				if (proc->pid != 0)
+					return proc;
+			}
+			return NULL;
 
 		case CLIENT_SCHEDULE_LOAD_BALANCING:
-			min_workload = GetConnectionProxyWorkload(0);
-			least_loaded_proxy = 0;
-			for (i = 1; i < polar_ss_dispatcher_count; i++)
+			for (i = 0; i < polar_ss_dispatcher_count; i++)
 			{
-				int			workload = GetConnectionProxyWorkload(i);
+				uint64		workload;
 
-				if (workload < min_workload)
+				if (polar_dispatcher_proc[i].pid == 0)
+					continue;
+
+				workload = GetConnectionProxyWorkload(i);
+				if (least_loaded_proxy == NULL || workload < min_workload)
 				{
 					min_workload = workload;
-					least_loaded_proxy = i;
+					least_loaded_proxy = &polar_dispatcher_proc[i];
 				}
 			}
-			return &polar_dispatcher_proc[least_loaded_proxy];
+			return least_loaded_proxy;
 
 		default:
 			elog(ERROR, "invalid polar_ss_client_schedule_policy: %d", polar_ss_client_schedule_policy);
 	}
 	return NULL;
+}
+
+/*
+ * Hand a new client to a dispatcher, or tell it why that is not possible.
+ */
+static void
+polar_pass_to_dispatcher(Port *port)
+{
+	PolarDispatcherProc *proc = polar_select_dispatcher();
+	bool		failed = false;
+
+	if (proc == NULL)
+	{
+		elog(LOG, "could not send socket to connection pool: no dispatcher is running");
+		polar_report_error_to_client(port->sock,
+									 _("the database system is not accepting connections: no dispatcher is running"));
+		return;
+	}
+
+#ifdef FAULT_INJECTOR
+	/* a send that fails, for tests */
+	if (SIMPLE_FAULT_INJECTOR("polar_ss_send_sock_fail") == FaultInjectorTypeSkip)
+	{
+		errno = EPIPE;
+		failed = true;
+	}
+#endif
+
+	if (failed || polar_pg_send_sock(proc->pipes[0], port->sock) < 0)
+	{
+		elog(LOG, "could not send socket to connection pool: %m");
+		polar_report_error_to_client(port->sock,
+									 _("could not pass the connection to a dispatcher"));
+	}
 }
 
 
@@ -2159,10 +2210,17 @@ ServerLoop(void)
 					{
 						if (POLAR_SHARED_SERVER_RUNNING())
 						{
-							PolarDispatcherProc *proc = polar_select_dispatcher();
+							CAC_state	cac = canAcceptConnections(BACKEND_TYPE_NORMAL);
 
-							if (polar_pg_send_sock(proc->pipes[0], port->sock) < 0)
-								elog(LOG, "could not send socket to connection pool: %m");
+							/*
+							 * A client we can't accept gets a dead-end child
+							 * that reports why.  CAC_TOOMANY is checked when
+							 * the dispatcher asks for a backend.
+							 */
+							if (cac != CAC_OK && cac != CAC_TOOMANY)
+								BackendStartup(port);
+							else
+								polar_pass_to_dispatcher(port);
 						}
 						else
 							BackendStartup(port);
@@ -2182,7 +2240,8 @@ ServerLoop(void)
 			{
 				for (i = 0; i < polar_ss_dispatcher_count; i++)
 				{
-					if (FD_ISSET(ListenSocket[MAXLISTEN + i], &rmask))
+					if (ListenSocket[MAXLISTEN + i] != PGINVALID_SOCKET &&
+						FD_ISSET(ListenSocket[MAXLISTEN + i], &rmask))
 					{
 						Port	   *port = polar_conn_create_from_dispatcher(ListenSocket[MAXLISTEN + i],
 																			 &polar_dispatcher_startup_buf,
@@ -2296,8 +2355,10 @@ ServerLoop(void)
 		if (StartWorkerNeeded || HaveCrashedWorker)
 			maybe_start_bgworkers();
 
-		/* POLAR: Shared Server - start dispatchers if in run state */
-		if (pmState == PM_RUN)
+		/* Start dispatchers if accepting connections */
+		polar_dispatcher_close_exited();
+		if (pmState == PM_RUN || pmState == PM_HOT_STANDBY ||
+			pmState == PM_DATAMAX)
 			polar_dispatcher_start();
 
 #ifdef HAVE_PTHREAD_IS_THREADED_NP
@@ -2412,13 +2473,14 @@ polar_init_dispatcher_masks(fd_set *rmask, int numSockets)
 
 	for (i = 0; i < polar_ss_dispatcher_count; i++)
 	{
-		PolarDispatcherProc *proc = &polar_dispatcher_proc[i];
+		pgsocket	fd = ListenSocket[MAXLISTEN + i];
 
-		FD_SET(proc->pipes[0], rmask);
-		ListenSocket[MAXLISTEN + i] = proc->pipes[0];
+		if (fd == PGINVALID_SOCKET)
+			continue;
+		FD_SET(fd, rmask);
 
-		if (proc->pipes[0] > numSockets)
-			numSockets = proc->pipes[0];
+		if (fd > numSockets)
+			numSockets = fd;
 	}
 	return numSockets + 1;
 }
@@ -4830,7 +4892,8 @@ PostmasterStateMachine(void)
 			 (!FatalError && Shutdown < ImmediateShutdown)) &&
 			WalWriterPID == 0 &&
 			LogIndexBgPID == 0 &&
-			AutoVacPID == 0)
+			AutoVacPID == 0 &&
+			!polar_dispatcher_running())
 		{
 			if (Shutdown >= ImmediateShutdown || FatalError)
 			{
@@ -5316,6 +5379,30 @@ report_fork_failure_to_client(Port *port, int errnum)
 	do
 	{
 		rc = send(port->sock, buffer, strlen(buffer) + 1, 0);
+	} while (rc < 0 && errno == EINTR);
+}
+
+/*
+ * Send an error to a client that cannot be passed to a dispatcher, the way
+ * report_fork_failure_to_client() does.
+ */
+static void
+polar_report_error_to_client(pgsocket sock, const char *msg)
+{
+	char		buffer[1000];
+	int			rc;
+
+	/* Format the error message packet (always V2 protocol) */
+	snprintf(buffer, sizeof(buffer), "E%s\n", msg);
+
+	/* Set port to non-blocking.  Don't do send() if this fails */
+	if (!pg_set_noblock(sock))
+		return;
+
+	/* We'll retry after EINTR, but ignore all other failures */
+	do
+	{
+		rc = send(sock, buffer, strlen(buffer) + 1, 0);
 	} while (rc < 0 && errno == EINTR);
 }
 
@@ -6237,6 +6324,12 @@ sigusr1_handler(SIGNAL_ARGS)
 		pmState = PM_HOT_STANDBY;
 		connsAllowed = true;
 
+		/*
+		 * Start dispatchers now, not at the end of the ServerLoop() pass:
+		 * that pass accepts clients first.
+		 */
+		polar_dispatcher_start();
+
 		/* Some workers may be scheduled to start now */
 		StartWorkerNeeded = true;
 	}
@@ -6258,6 +6351,9 @@ sigusr1_handler(SIGNAL_ARGS)
 
 		AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_DATAMAX);
 		pmState = PM_DATAMAX;
+
+		/* As for PM_HOT_STANDBY */
+		polar_dispatcher_start();
 
 		StartWorkerNeeded = true;
 	}
@@ -7906,7 +8002,12 @@ polar_dispatcher_start(void)
 
 		for (i = 0; i < polar_ss_dispatcher_count; i++)
 		{
-			if (0 == polar_dispatcher_proc[i].pid)
+			/*
+			 * Wait for polar_dispatcher_close_exited() if the old pair is
+			 * still open: we may be in a signal handler here.
+			 */
+			if (0 == polar_dispatcher_proc[i].pid &&
+				ListenSocket[MAXLISTEN + i] == PGINVALID_SOCKET)
 			{
 				PolarDispatcherProc *proc = &polar_dispatcher_proc[i];
 
@@ -7917,10 +8018,74 @@ polar_dispatcher_start(void)
 
 				polar_dispatcher_worker_start(i);
 
+				/*
+				 * pipes[1] is the dispatcher's.  Our copy would be inherited
+				 * by every later child and keep the pair alive after the
+				 * dispatcher exits.  The value stays: the child reads it.
+				 */
+				closesocket(proc->pipes[1]);
+				if (proc->pid == 0)
+				{
+					closesocket(proc->pipes[0]);
+					proc->pipes[0] = proc->pipes[1] = PGINVALID_SOCKET;
+					continue;
+				}
+
+				/* so that ClosePostmasterPorts() closes it in later children */
+				ListenSocket[MAXLISTEN + i] = proc->pipes[0];
 				dispatcher_had_restart = true;
 			}
 		}
 	}
+}
+
+/*
+ * polar_dispatcher_close_exited
+ *		Close our end of the socket pair of each dispatcher that has exited,
+ *		which frees the pair with any client still queued in it.  Not from a
+ *		signal handler: ServerLoop() may be about to select() on it.
+ */
+static void
+polar_dispatcher_close_exited(void)
+{
+	int			i;
+
+	if (!POLAR_SHARED_SERVER_RUNNING())
+		return;
+
+	for (i = 0; i < polar_ss_dispatcher_count; i++)
+	{
+		if (polar_dispatcher_proc[i].pid == 0 &&
+			ListenSocket[MAXLISTEN + i] != PGINVALID_SOCKET)
+		{
+			closesocket(ListenSocket[MAXLISTEN + i]);
+			ListenSocket[MAXLISTEN + i] = PGINVALID_SOCKET;
+			polar_dispatcher_proc[i].pipes[0] = PGINVALID_SOCKET;
+			polar_dispatcher_proc[i].pipes[1] = PGINVALID_SOCKET;
+			dispatcher_had_restart = true;
+		}
+	}
+}
+
+/*
+ * polar_dispatcher_running
+ *		Whether a dispatcher has not exited yet.  It uses shared memory, so
+ *		shared memory must not be re-created under it.
+ */
+static bool
+polar_dispatcher_running(void)
+{
+	int			i;
+
+	if (!POLAR_SHARED_SERVER_RUNNING())
+		return false;
+
+	for (i = 0; i < polar_ss_dispatcher_count; i++)
+	{
+		if (polar_dispatcher_proc[i].pid != 0)
+			return true;
+	}
+	return false;
 }
 
 /*
@@ -7959,6 +8124,12 @@ polar_dispatcher_worker_start(int id)
 
 	polar_my_dispatcher_id = id;
 
+#ifdef FAULT_INJECTOR
+	/* a fork that fails, for tests */
+	if (SIMPLE_FAULT_INJECTOR("polar_ss_dispatcher_fork_fail") == FaultInjectorTypeSkip)
+		return;
+#endif
+
 	switch ((pid = fork_process()))
 	{
 		case -1:
@@ -7996,9 +8167,6 @@ polar_conn_create_from_dispatcher(int serverFd, char **startup_buf, int32 *start
 	ssize_t		rc;
 
 	backend_sock = polar_pg_recv_sock(serverFd);
-	/* socketpair between postmaster an dispatcher should not have error. */
-	Assert(backend_sock != PGINVALID_SOCKET);
-
 	if (backend_sock == PGINVALID_SOCKET)
 		goto io_error;
 
@@ -8057,8 +8225,9 @@ oom_error:
 	return NULL;
 
 io_error:
-	Assert(false);				/* socketpair between postmaster an dispatcher
-								 * should not have error. */
+	/* Most likely the dispatcher has exited; ServerLoop() closes the pair. */
+	if (backend_sock != PGINVALID_SOCKET)
+		StreamClose(backend_sock);
 	return NULL;
 }
 

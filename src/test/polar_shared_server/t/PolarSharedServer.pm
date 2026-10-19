@@ -159,8 +159,9 @@ sub assert_clean_log
 }
 
 # How long the wait_* helpers poll before giving up and letting the caller's
-# assertion fail: a hundred tries a tenth of a second apart, ten seconds.
-my $poll_tries = 100;
+# assertion fail: timeout_default seconds, as poll_query_until() does, in
+# tries a tenth of a second apart.  A busy machine can need minutes.
+my $poll_tries = 10 * $PostgreSQL::Test::Utils::timeout_default;
 my $poll_delay = 100_000;
 
 # Serial number for the markers log_barrier() writes.  One test file is one
@@ -231,6 +232,23 @@ sub wait_for
 	foreach my $i (1 .. $poll_tries)
 	{
 		$got = $self->{node}->safe_psql('postgres', $sql);
+		return $got if $got eq $want;
+		usleep($poll_delay);
+	}
+	return $got;
+}
+
+# wait_for() on an open session, for when a new connection would disturb what
+# is waited for: it lands on a dispatcher and counts as one of its clients.
+sub wait_for_in_session
+{
+	my ($self, $session, $sql, $want) = @_;
+	my $got = '';
+
+	foreach my $i (1 .. $poll_tries)
+	{
+		$got = $session->query_safe($sql);
+		chomp $got;
 		return $got if $got eq $want;
 		usleep($poll_delay);
 	}
