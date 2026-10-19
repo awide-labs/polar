@@ -444,6 +444,8 @@ static bool polar_check_wal_pipeline_recent_written_array_size(int *newval, void
 
 static bool polar_session_guc_need_save(struct config_generic *gconf);
 static void polar_session_guc_save(struct config_generic *gconf, config_var_value *prior_val);
+static const char *polar_session_last_reported(const char *name);
+static void polar_session_set_last_reported(const char *name, const char *val);
 
 static bool polar_check_dedicated_names(char **newval, void **extra, GucSource source);
 static void polar_assign_dedicated_guc_names(const char *newval, void *extra);
@@ -1359,6 +1361,14 @@ typedef struct PolarSessionGUC
 	GucSource	source;
 	GucContext	scontext;
 } PolarSessionGUC;
+
+/* A GUC_REPORT value last sent to a shared session's client */
+typedef struct PolarReportedGUC
+{
+	dlist_node	node;
+	char	   *value;			/* points into name[] */
+	char		name[FLEXIBLE_ARRAY_MEMBER];
+} PolarReportedGUC;
 
 typedef struct PolarName
 {
@@ -10042,6 +10052,13 @@ ReportChangedGUCOptions(void)
 		SetConfigOption("in_hot_standby", "false",
 						PGC_INTERNAL, PGC_S_OVERRIDE);
 
+	/*
+	 * Each backend does that once, for whichever session it serves then;
+	 * another session's client may still have "on".
+	 */
+	if (IS_POLAR_SESSION_SHARED())
+		ReportGUCOption(find_option("in_hot_standby", false, false, ERROR));
+
 	/* Quick exit if no values have been changed */
 	if (!report_needed)
 		return;
@@ -10068,9 +10085,14 @@ static void
 ReportGUCOption(struct config_generic *record)
 {
 	char	   *val = _ShowOption(record, false);
+	const char *last_reported = record->last_reported;
 
-	if (record->last_reported == NULL ||
-		strcmp(val, record->last_reported) != 0)
+	/* Kept in the session, which moves */
+	if (IS_POLAR_SESSION_SHARED())
+		last_reported = polar_session_last_reported(record->name);
+
+	if (last_reported == NULL ||
+		strcmp(val, last_reported) != 0)
 	{
 		StringInfoData msgbuf;
 
@@ -10084,9 +10106,14 @@ ReportGUCOption(struct config_generic *record)
 		 * set last_reported to NULL and thereby possibly make a duplicate
 		 * report later.
 		 */
-		if (record->last_reported)
-			free(record->last_reported);
-		record->last_reported = strdup(val);
+		if (IS_POLAR_SESSION_SHARED())
+			polar_session_set_last_reported(record->name, val);
+		else
+		{
+			if (record->last_reported)
+				free(record->last_reported);
+			record->last_reported = strdup(val);
+		}
 	}
 
 	pfree(val);
@@ -11084,9 +11111,13 @@ set_config_option_ext(const char *name, const char *value,
 		elog(LOG, "polar shared server set dedicated from session private guc '%s'", record->name);
 	}
 
-	/* POLAR: Shared Server */
+	/*
+	 * A PGC_INTERNAL default is the server's, not the session's:
+	 * in_hot_standby going off after a promotion.
+	 */
 	if (POLAR_SS_NOT_DEDICATED() &&
 		makeDefault &&
+		record->context != PGC_INTERNAL &&
 		polar_current_session->info->is_inited &&
 		polar_private_session->info->is_inited &&
 		source >= PGC_S_GLOBAL)
@@ -17683,3 +17714,61 @@ px_get_num_guc_variables(void)
 }
 
 /* POLAR end */
+
+/*
+ * What ReportGUCOption() last sent the current shared session's client for
+ * the named variable, or NULL.
+ */
+static const char *
+polar_session_last_reported(const char *name)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &polar_session_info()->m_reported_guc_list)
+	{
+		PolarReportedGUC *rg = dlist_container(PolarReportedGUC, node, iter.cur);
+
+		if (strcmp(rg->name, name) == 0)
+			return rg->value;
+	}
+	return NULL;
+}
+
+/*
+ * Record val as what the current shared session's client was last sent for
+ * the named variable.  Out of session memory the old record is dropped rather
+ * than raising an error at the idle point; like a failed strdup() of
+ * last_reported, that only costs a duplicate report.
+ */
+static void
+polar_session_set_last_reported(const char *name, const char *val)
+{
+	dlist_head *list = &polar_session_info()->m_reported_guc_list;
+	dlist_mutable_iter iter;
+	Size		namelen = strlen(name) + 1;
+	PolarReportedGUC *rg;
+
+	dlist_foreach_modify(iter, list)
+	{
+		rg = dlist_container(PolarReportedGUC, node, iter.cur);
+
+		if (strcmp(rg->name, name) == 0)
+		{
+			dlist_delete(&rg->node);
+			pfree(rg);
+			break;
+		}
+	}
+
+	rg = MemoryContextAllocExtended(polar_session()->memory_context,
+									offsetof(PolarReportedGUC, name) +
+									namelen + strlen(val) + 1,
+									MCXT_ALLOC_NO_OOM);
+	if (rg == NULL)
+		return;
+
+	memcpy(rg->name, name, namelen);
+	rg->value = rg->name + namelen;
+	strcpy(rg->value, val);
+	dlist_push_tail(list, &rg->node);
+}

@@ -67,6 +67,8 @@ typedef struct PolarSessionInfo
 	int			saved_guc_count;
 	bool		m_ConfigReloadPending;
 	bool		m_reporting_enabled;
+	dlist_head	m_reported_guc_list;	/* GUC_REPORT values sent to the
+										 * client */
 
 	/* other local variables */
 	LocalTransactionId m_nextLocalTransactionId;

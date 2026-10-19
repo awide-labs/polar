@@ -5009,6 +5009,12 @@ PostgresMain(const char *dbname, const char *username)
 				}
 			}
 
+			/*
+			 * Report any recently-changed GUC options.  Before leaving the
+			 * session, which resets its settings.
+			 */
+			ReportChangedGUCOptions();
+
 			if (polar_need_switch_session())
 			{
 				/* POLAR: Shared Server */
@@ -5016,9 +5022,6 @@ PostgresMain(const char *dbname, const char *username)
 				pg_write_barrier();
 				/* POLAR end */
 			}
-
-			/* Report any recently-changed GUC options */
-			ReportChangedGUCOptions();
 
 			ReadyForQuery(whereToSendOutput);
 			send_ready_for_query = false;

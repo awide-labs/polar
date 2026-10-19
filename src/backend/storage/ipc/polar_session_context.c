@@ -67,6 +67,7 @@ polar_session_info_create(MemoryContext mctx)
 	/* prepared statement */
 	dlist_init(&info->m_saved_plan_list);
 	dlist_init(&info->m_saved_guc_list);
+	dlist_init(&info->m_reported_guc_list);
 
 	return info;
 }

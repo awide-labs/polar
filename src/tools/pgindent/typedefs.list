@@ -2166,6 +2166,7 @@ PolarNodeType
 PolarProcIOStat
 PolarProcStatm
 PolarReleaseAssertLevel
+PolarReportedGUC
 PolarRfqSplitState
 PolarSessionAcl
 PolarSessionContext
