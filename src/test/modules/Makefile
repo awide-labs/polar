@@ -37,7 +37,8 @@ SUBDIRS = \
 		  test_polar_datamax \
 		  test_wal_pipeline \
 		  test_csn \
-		  test_csn_xact
+		  test_csn_xact \
+		  test_polar_ss_memory
 
 # POLAR
 SUBDIRS += test_buffer

@@ -1702,7 +1702,8 @@ shmaset_dsa_alloc(ShmAsetCtl *ctl, size_t size, const char *name)
 
 	if (!DsaPointerIsValid(dsa_p))
 	{
-		ereport(LOG,
+		/* the caller reports the failure, after its last attempt */
+		ereport(DEBUG1,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
 				 errdetail("Failed while creating ShmAllocSet \"%s\", %lu.", name, size)));

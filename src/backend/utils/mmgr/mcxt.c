@@ -103,6 +103,75 @@ static const MemoryContextData AlignedRedirectContext = {
 #define AssertNotInCriticalSection(context) \
 	Assert(CritSectionCount == 0 || (context)->allowInCritSection)
 
+/*
+ * A dedicated backend allocates a shared session's memory from each shared
+ * context's private fallback.  The type is tested first: no session exists
+ * yet when the first contexts are created.  The shared context stops counting
+ * as reset, so that a reset reaches the fallback.
+ */
+#define POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context) \
+	do { \
+		if ((context)->type == T_ShmAllocSetContext && \
+			IS_POLAR_SESSION_SHARED() && \
+			!IS_POLAR_BACKEND_SHARED() && \
+			polar_get_local_memory_context(context)) \
+		{ \
+			(context)->isReset = false; \
+			(context) = (context)->fallback.mcxt; \
+		} \
+	} while (0)
+
+/*
+ * Running out of shared memory dedicates the backend and retries from the
+ * fallback.  A dump of TopMemoryContext does not reach the session's
+ * contexts, so it is written only for a private one.
+ */
+#define POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context) \
+	do { \
+		if ((context)->type != T_ShmAllocSetContext) \
+			MemoryContextStats(TopMemoryContext); \
+		else if (polar_set_dedicate_from_oom(context) && \
+				 polar_get_local_memory_context(context)) \
+		{ \
+			(context) = (context)->fallback.mcxt; \
+			goto HEAD; \
+		} \
+	} while (0)
+
+/*
+ * The same for a shared chunk being resized: it moves to the fallback, in a
+ * dedicated backend before the pool is tried.  The chunk belongs to the
+ * shared context, so the call cannot be redirected as an allocation is.
+ */
+#define POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, flags) \
+	do { \
+		if ((context)->type == T_ShmAllocSetContext && \
+			IS_POLAR_SESSION_SHARED() && \
+			!IS_POLAR_BACKEND_SHARED() && \
+			(ret = polar_realloc_to_local(context, pointer, size, flags)) != NULL) \
+			return ret; \
+	} while (0)
+
+#define POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, flags) \
+	do { \
+		if ((context)->type != T_ShmAllocSetContext) \
+			MemoryContextStats(TopMemoryContext); \
+		else if ((ret = polar_realloc_to_local(context, pointer, size, flags)) != NULL) \
+			return ret; \
+	} while (0)
+
+/*
+ * A fallback holds chunks of its shared context and is reset and deleted with
+ * it.  It is private memory of the dedicated backend that made it; the
+ * dispatcher deletes a session's contexts after that backend has exited.
+ */
+#define POLAR_SS_OWN_FALLBACK(context) \
+	((context)->type == T_ShmAllocSetContext && !IsPolarDispatcher ? \
+	 (context)->fallback.mcxt : NULL)
+
+static void *polar_realloc_to_local(MemoryContext context, void *pointer,
+									Size size, int flags);
+
 
 /*****************************************************************************
  *	  EXPORTED ROUTINES														 *
@@ -209,6 +278,8 @@ MemoryContextResetOnly(MemoryContext context)
 		 */
 
 		context->methods->reset(context);
+		if (POLAR_SS_OWN_FALLBACK(context) != NULL)
+			MemoryContextReset(context->fallback.mcxt);
 		context->isReset = true;
 		VALGRIND_DESTROY_MEMPOOL(context);
 		VALGRIND_CREATE_MEMPOOL(context, 0, false);
@@ -278,6 +349,12 @@ MemoryContextDelete(MemoryContext context)
 	 * (already unlinked) context, which is unlikely, but let's be safe.
 	 */
 	context->ident = NULL;
+
+	if (POLAR_SS_OWN_FALLBACK(context) != NULL)
+	{
+		MemoryContextDelete(context->fallback.mcxt);
+		context->fallback.mcxt = NULL;
+	}
 
 	context->methods->delete_context(context);
 
@@ -437,6 +514,8 @@ MemoryContextSetParent(MemoryContext context, MemoryContext new_parent)
  * POLAR: Shared Server
  * MemoryContextSetParentWithFallback
  *		Set parent with fallback info for shared session contexts.
+ *
+ * A fallback already made is kept: chunks of the context may be in it.
  */
 void
 MemoryContextSetParentWithFallback(MemoryContext context,
@@ -449,7 +528,6 @@ MemoryContextSetParentWithFallback(MemoryContext context,
 		MemoryContextSetParent(context, polar_session()->memory_context);
 		context->fallback.parent_name = new_parent->name;
 		context->fallback.parent_ident = new_parent->ident;
-		context->fallback.mcxt = NULL;
 	}
 }
 
@@ -884,6 +962,8 @@ MemoryContextCreate(MemoryContext node,
 	node->name = name;
 	node->ident = NULL;
 	node->reset_cbs = NULL;
+	/* MemoryContextDelete() reads it */
+	memset(&node->fallback, 0, sizeof(node->fallback));
 
 	/* OK to link node into context tree */
 	if (parent)
@@ -925,12 +1005,15 @@ MemoryContextAlloc(MemoryContext context, Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+
+HEAD:
 	context->isReset = false;
 
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		MemoryContextStats(TopMemoryContext);
+		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 		/*
 		 * Here, and elsewhere in this module, we show the target context's
@@ -971,12 +1054,16 @@ MemoryContextAllocZero(MemoryContext context, Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+
+HEAD:
 	context->isReset = false;
 
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		MemoryContextStats(TopMemoryContext);
+		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
@@ -1012,12 +1099,16 @@ MemoryContextAllocZeroAligned(MemoryContext context, Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+
+HEAD:
 	context->isReset = false;
 
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		MemoryContextStats(TopMemoryContext);
+		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
@@ -1051,6 +1142,9 @@ MemoryContextAllocExtended(MemoryContext context, Size size, int flags)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+
+HEAD:
 	context->isReset = false;
 
 	ret = context->methods->alloc(context, size);
@@ -1058,7 +1152,8 @@ MemoryContextAllocExtended(MemoryContext context, Size size, int flags)
 	{
 		if ((flags & MCXT_ALLOC_NO_OOM) == 0)
 		{
-			MemoryContextStats(TopMemoryContext);
+			POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
 					 errmsg("out of memory"),
@@ -1164,12 +1259,16 @@ palloc(Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+
+HEAD:
 	context->isReset = false;
 
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		MemoryContextStats(TopMemoryContext);
+		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
@@ -1198,12 +1297,16 @@ palloc0(Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+
+HEAD:
 	context->isReset = false;
 
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		MemoryContextStats(TopMemoryContext);
+		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
@@ -1235,6 +1338,9 @@ palloc_extended(Size size, int flags)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+
+HEAD:
 	context->isReset = false;
 
 	ret = context->methods->alloc(context, size);
@@ -1242,7 +1348,8 @@ palloc_extended(Size size, int flags)
 	{
 		if ((flags & MCXT_ALLOC_NO_OOM) == 0)
 		{
-			MemoryContextStats(TopMemoryContext);
+			POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
 					 errmsg("out of memory"),
@@ -1296,10 +1403,13 @@ repalloc(void *pointer, Size size)
 	/* isReset must be false already */
 	Assert(!context->isReset);
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, 0);
+
 	ret = context->methods->realloc(context, pointer, size);
 	if (unlikely(ret == NULL))
 	{
-		MemoryContextStats(TopMemoryContext);
+		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, 0);
+
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
@@ -1335,12 +1445,15 @@ repalloc_extended(void *pointer, Size size, int flags)
 	/* isReset must be false already */
 	Assert(!context->isReset);
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, flags);
+
 	ret = context->methods->realloc(context, pointer, size);
 	if (unlikely(ret == NULL))
 	{
 		if ((flags & MCXT_ALLOC_NO_OOM) == 0)
 		{
-			MemoryContextStats(TopMemoryContext);
+			POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, flags);
+
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
 					 errmsg("out of memory"),
@@ -1501,12 +1614,16 @@ MemoryContextAllocHuge(MemoryContext context, Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
+	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+
+HEAD:
 	context->isReset = false;
 
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		MemoryContextStats(TopMemoryContext);
+		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
@@ -1712,3 +1829,30 @@ MemoryContextGetPeakSpace(MemoryContext context)
 }
 
 /* POLAR end */
+
+/*
+ * Move a shared session's chunk to its context's fallback, dedicating the
+ * backend as an allocation would.  NULL if there is no fallback, or if
+ * MCXT_ALLOC_NO_OOM is given and the fallback has no room either.
+ */
+static void *
+polar_realloc_to_local(MemoryContext context, void *pointer, Size size,
+					   int flags)
+{
+	void	   *ret;
+
+	if (!IS_POLAR_SESSION_SHARED())
+		return NULL;
+
+	polar_set_dedicate_from_oom(context);
+	if (!polar_get_local_memory_context(context))
+		return NULL;
+
+	ret = MemoryContextAllocExtended(context->fallback.mcxt, size, flags);
+	if (ret == NULL)
+		return NULL;
+	memcpy(ret, pointer, Min(size, polar_malloc_usable_size(context, pointer)));
+	pfree(pointer);
+
+	return ret;
+}

@@ -448,81 +448,30 @@ polar_set_dedicate_from_oom(MemoryContext context)
 	return false;
 }
 
+/*
+ * The private context that stands in for a shared one once the backend is
+ * dedicated.  It goes under TopMemoryContext rather than under a context of
+ * the fallback parent's name, which can be a statement's context, reset while
+ * the shared one lives on.  It is reset and deleted with the shared one.
+ */
 bool
 polar_get_local_memory_context(MemoryContext context)
 {
-	MemoryContext local_context = TopMemoryContext;
-
 	if (context->fallback.mcxt != NULL)
 		return true;
 
-	if (context->fallback.parent_name == NULL)
+	if (IsPolarDispatcher || context->fallback.parent_name == NULL)
 		return false;
 
-	while (NULL != local_context && MemoryContextIsValid(local_context))
-	{
-		if (local_context->type == T_AllocSetContext &&
-			local_context->name != NULL &&
-			strcmp(local_context->name, context->name) == 0 &&
-			((context->ident == NULL && local_context->ident == NULL) ||
-			 (context->ident != NULL &&
-			  local_context->ident != NULL &&
-			  strcmp(local_context->ident, context->ident) == 0))
-			)
-		{
-			context->fallback.mcxt = local_context;
-			elog(LOG, "polar shared server use falllback memory %p, (%d-%s-%s)(%d-%s-%s), %s",
-				 context->fallback.mcxt,
-				 local_context->type, local_context->name, local_context->ident ? local_context->ident : "null",
-				 context->type, context->name, context->ident ? context->ident : "null",
-				 polar_get_backtrace()
-				);
-			return true;
-		}
-		local_context = polar_get_next_memory_context(local_context);
-	}
-
-	if (!IsPolarDispatcher &&
-		context->fallback.initBlockSize > 0)
-	{
-		local_context = TopMemoryContext;
-		while (NULL != local_context && MemoryContextIsValid(local_context))
-		{
-			if (local_context->type == T_AllocSetContext &&
-				local_context->name != NULL &&
-				strcmp(local_context->name, context->fallback.parent_name) == 0 &&
-				((context->fallback.parent_ident == NULL && local_context->ident == NULL) ||
-				 (context->fallback.parent_ident != NULL &&
-				  local_context->ident != NULL &&
-				  strcmp(local_context->ident, context->fallback.parent_ident) == 0))
-				)
-			{
-				context->fallback.mcxt = AllocSetContextCreateExtended(local_context,
-																	   context->name,
-																	   context->fallback.minContextSize,
-																	   context->fallback.initBlockSize,
-																	   context->fallback.maxBlockSize);
-				elog(LOG, "polar shared server use falllback memory from new %p,(%d-%s-%s)(%s-%s)(%d-%s-%s), %s",
-					 context->fallback.mcxt,
-					 context->type, context->name, context->ident ? context->ident : "null",
-					 context->fallback.parent_name, context->fallback.parent_ident ? context->fallback.parent_ident : "null",
-					 local_context->type, local_context->name, local_context->ident ? local_context->ident : "null",
-					 polar_get_backtrace()
-					);
-				return true;
-			}
-			local_context = polar_get_next_memory_context(local_context);
-		}
-	}
-
-	elog(LOG, "not find context with given falllback memory(%d-%s-%s)(%s-%s), %s",
-		 context->type, context->name, context->ident ? context->ident : "null",
-		 context->fallback.parent_name, context->fallback.parent_ident ? context->fallback.parent_ident : "null",
-		 polar_get_backtrace()
-		);
-
-	context->fallback.parent_name = NULL;
-	return false;
+	context->fallback.mcxt = AllocSetContextCreateExtended(TopMemoryContext,
+														   context->name,
+														   context->fallback.minContextSize,
+														   context->fallback.initBlockSize,
+														   context->fallback.maxBlockSize);
+	elog(DEBUG1, "polar shared server use fallback memory %p for (%d-%s-%s)",
+		 context->fallback.mcxt,
+		 context->type, context->name, context->ident ? context->ident : "null");
+	return true;
 }
 
 void

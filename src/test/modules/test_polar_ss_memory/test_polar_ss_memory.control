@@ -1,0 +1,4 @@
+comment = 'Test code for Shared Server session memory'
+default_version = '1.0'
+module_pathname = '$libdir/test_polar_ss_memory'
+relocatable = true

@@ -558,13 +558,15 @@ SaveCachedPlan(CachedPlanSource *plansource)
 	 * CacheMemoryContext plays for the process, and the plan is already under
 	 * it, so there is nothing to move; the call only records
 	 * CacheMemoryContext as the context to fall back to if the session memory
-	 * runs out.
+	 * runs out.  What decides is the context's type, not whether the backend
+	 * has been dedicated since: a shared context moved out of the session is
+	 * never freed with it, and its memory is lost to the pool.
 	 */
 	if (plansource->polar_on_session_context)
 	{
 		MemoryContextSetParentWithFallback(plansource->context,
 										   CacheMemoryContext,
-										   POLAR_SS_NOT_DEDICATED());
+										   plansource->context->type == T_ShmAllocSetContext);
 
 		/*
 		 * Add the entry to the session's list of cached plans.
@@ -1303,7 +1305,7 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 				MemoryContextSetParentWithFallback(plan->context,
 												   CacheMemoryContext,
 												   plansource->polar_on_session_context &&
-												   POLAR_SS_NOT_DEDICATED());
+												   plan->context->type == T_ShmAllocSetContext);
 				plan->is_saved = true;
 			}
 			else
@@ -1370,7 +1372,7 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 		MemoryContextSetParentWithFallback(plan->context,
 										   CacheMemoryContext,
 										   plansource->polar_on_session_context &&
-										   POLAR_SS_NOT_DEDICATED());
+										   plan->context->type == T_ShmAllocSetContext);
 		plan->is_saved = true;
 	}
 

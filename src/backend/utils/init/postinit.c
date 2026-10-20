@@ -1441,6 +1441,14 @@ ShutdownPostgres(int code, Datum arg)
 #endif
 
 	/*
+	 * The dispatcher frees the session's memory once this process is gone,
+	 * and must not find a context of this process in it.  Terminate does the
+	 * same before answering.
+	 */
+	if (IS_POLAR_SESSION_SHARED())
+		polar_delete_local_memory_context(polar_session()->memory_context);
+
+	/*
 	 * Shared Server exit callback function that must be called before release
 	 * lock, because dsa_free still need the lock.
 	 */
