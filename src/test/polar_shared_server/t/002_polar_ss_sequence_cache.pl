@@ -140,7 +140,7 @@ for my $i (1 .. $sessions)
 
 	$node->psql(
 		'postgres',
-		"SELECT pg_backend_pid()",
+		"SELECT $backend_pid_sql",
 		stdout => \$stdout,
 		stderr => \$stderr);
 	chomp $stdout;

@@ -111,6 +111,7 @@ typedef struct PolarSessionContext
 extern PolarSessionContext *polar_session_contexts;
 extern PolarSessionContext *polar_current_session;
 extern PolarSessionContext *polar_private_session;
+extern bool polar_restoring_backend_gucs;
 extern bool polar_enable_shared_server;
 extern bool polar_enable_shared_server_log;
 extern bool polar_enable_shared_server_testmode;
@@ -155,8 +156,13 @@ extern void polar_private_session_initialize(void);
 extern void polar_session_info_init(struct PolarSessionContext *session, PolarSessionContext *old_session);
 extern bool polar_need_switch_session(void);
 extern void polar_switch_to_session(PolarSessionContext *session);
-extern bool polar_get_session_roleid(int pid, Oid *roleid);
+extern bool polar_get_session_roleid(int pid, Oid *roleid, int *cancel_key);
 extern bool polar_send_signal(int pid, int *cancelAuthCode, int sig);
+extern bool polar_is_session_id(int id);
+extern int	polar_get_session_backend_pid(int session_id);
+extern bool polar_session_exists(int session_id);
+extern bool polar_session_exists_with_key(int session_id, int cancel_key);
+extern int	polar_process_session_pid(int pid);
 extern uint32 polar_murmurhash2(const void *key, int32_t len, uint32 seed);
 extern MemoryContext polar_shmem_alloc_set_context_create_extended(MemoryContext parent,
 																   MemoryContext parent_fallback,

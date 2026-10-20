@@ -559,6 +559,10 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	client->backend->backend_is_ready = true;
 	backend_reschedule(client->backend);
 
+	/* a SIGTERM during the handshake only resumed one of its waits */
+	if (unlikely(client->is_signal_terminating))
+		goto error;
+
 	/*----------------------------------------------------------------
 	 * 2. main loop, async read/write of client and backend
 	 *----------------------------------------------------------------
@@ -2432,10 +2436,23 @@ check_session_signal()
 			}
 			else if (session->signal == SIGTERM)
 			{
-				session->info->client->is_terminating = true;
+				ClientChannel *client = session->info->client;
+
+				session->signal = -1;
 				SpinLockRelease(&session->holding_lock);
 
-				fiber_client_main(session->info->client, CLIENT_TERMINATING);
+				/* already ending on its Terminate or an earlier signal */
+				if (client->is_terminating || client->is_signal_terminating)
+					continue;
+
+				/*
+				 * Idle does not mean unbound: a backend may not have switched
+				 * in yet, or have switched out with output still pending.
+				 * The epilogue sends it a Terminate as for a client EOF.
+				 */
+				client->is_signal_terminating = true;
+				fiber_client_main(client, CLIENT_TERMINATING);
+				continue;
 			}
 			else if (session->signal > __SIGRTMAX)
 			{

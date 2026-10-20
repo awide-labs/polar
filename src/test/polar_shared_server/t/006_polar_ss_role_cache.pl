@@ -221,7 +221,7 @@ foreach my $i (1 .. $sessions)
 	$node->psql(
 		'postgres',
 		"SELECT pg_has_role('grp', 'member'), pg_has_role('grp', 'usage'); "
-		  . 'SELECT pg_backend_pid()',
+		  . "SELECT $backend_pid_sql",
 		stdout => \$stdout,
 		stderr => \$stderr,
 		extra_params => [ '-U', 'pooled' ]);

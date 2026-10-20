@@ -25,12 +25,18 @@
 #include "postmaster/polar_dispatcher.h"
 #include "nodes/bitmapset.h"
 #include "access/xact.h"
+#include "storage/proc.h"
+#include "storage/procarray.h"
+#include "utils/faultinjector.h"
 
 #define SESSION_MAGIC    0xDEFA1234U
 
 /* Pointer to the active session */
 PolarSessionContext *polar_current_session = NULL;
 PolarSessionContext *polar_private_session = NULL;
+
+/* Set while a backend leaving a shared session restores its own settings */
+bool		polar_restoring_backend_gucs = false;
 
 static Bitmapset *session_id_bitmapset = NULL;
 PolarSessionContext *polar_session_contexts = NULL;
@@ -145,6 +151,7 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 	int			id = GET_ID_FROM_SESSION_ID(pid);
 	int			status;
 	PolarSessionContext *session = &polar_session_contexts[id];
+	PolarSessionInfo *info;
 
 	if (!POLAR_IS_SESSION_ID(pid))
 		return false;
@@ -152,10 +159,11 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 	if (pg_atomic_read_u32(&session->status) > PSSE_ACTIVE)
 		return true;
 
-	if (!session->info)
+	info = session->info;
+	if (!info)
 		return true;
 
-	if (cancelAuthCode != NULL && *cancelAuthCode != session->info->cancel_key)
+	if (cancelAuthCode != NULL && *cancelAuthCode != info->cancel_key)
 		return false;
 
 	SpinLockAcquire(&session->holding_lock);
@@ -211,21 +219,99 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 	return true;
 }
 
+/*
+ * The cancel key tells polar_send_signal() whether the slot still holds the
+ * session whose role was checked.
+ */
 bool
-polar_get_session_roleid(int pid, Oid *roleid)
+polar_get_session_roleid(int pid, Oid *roleid, int *cancel_key)
 {
 	int			id = GET_ID_FROM_SESSION_ID(pid);
 	PolarSessionContext *session = &polar_session_contexts[id];
+	PolarSessionInfo *info;
 
 	if (!POLAR_IS_SESSION_ID(pid))
 		return false;
 
-	if (!session->info || pg_atomic_read_u32(&session->status) > PSSE_ACTIVE)
+	info = session->info;
+	if (!info || pg_atomic_read_u32(&session->status) > PSSE_ACTIVE)
 		return false;
 
-	*roleid = session->info->roleid;
+	*roleid = info->roleid;
+	*cancel_key = info->cancel_key;
 
 	return true;
+}
+
+/*
+ * A shared session's id is the pid it shows wherever a client or a view
+ * sees it, whichever backend runs it.
+ */
+bool
+polar_is_session_id(int id)
+{
+	return id >= POLAR_MAX_PROCESS_COUNT &&
+		id < POLAR_MAX_PROCESS_COUNT + MaxPolarSessions;
+}
+
+/* The pid of the backend running a session, or 0 while it runs on none. */
+int
+polar_get_session_backend_pid(int session_id)
+{
+	PolarSessionContext *session;
+
+	Assert(polar_is_session_id(session_id));
+	session = &polar_session_contexts[GET_ID_FROM_SESSION_ID(session_id)];
+
+	if (session->session_id != session_id ||
+		pg_atomic_read_u32(&session->status) != PSSE_ACTIVE)
+		return 0;
+	/* pairs with the barrier in polar_switch_to_session() */
+	pg_read_barrier();
+	return session->current_pid;
+}
+
+bool
+polar_session_exists(int session_id)
+{
+	PolarSessionContext *session;
+
+	Assert(polar_is_session_id(session_id));
+	session = &polar_session_contexts[GET_ID_FROM_SESSION_ID(session_id)];
+
+	return session->session_id == session_id &&
+		pg_atomic_read_u32(&session->status) < PSSE_RELEASED;
+}
+
+/*
+ * Whether the slot still holds the session with this cancel key: once that
+ * session is released, a later one can take its slot and so its id.
+ */
+bool
+polar_session_exists_with_key(int session_id, int cancel_key)
+{
+	PolarSessionInfo *info;
+
+	if (!polar_session_exists(session_id))
+		return false;
+
+	info = polar_session_contexts[GET_ID_FROM_SESSION_ID(session_id)].info;
+	return info && info->cancel_key == cancel_key;
+}
+
+/* The pid a process shows: the session it is running, or its own. */
+int
+polar_process_session_pid(int pid)
+{
+	PGPROC	   *proc;
+
+	if (pid == MyProcPid)
+		return MySessionPid;
+	if (MaxPolarSessions == 0)
+		return pid;
+
+	proc = BackendPidGetProc(pid);
+	return proc ? proc->polar_session_pid : pid;
 }
 
 void
@@ -625,24 +711,43 @@ polar_switch_to_session(PolarSessionContext *session)
 
 			if (old_session->is_shared)
 			{
-				if (!old_session->will_close &&
-					!polar_session_guc_restore(old_session, false))
+				bool		restored;
+
+				polar_restoring_backend_gucs = true;
+				restored = old_session->will_close ||
+					polar_session_guc_restore(old_session, false);
+				polar_restoring_backend_gucs = false;
+
+				if (!restored)
 				{
 					SpinLockRelease(&old_session->holding_lock);
 					return;
 				}
 				session->current_pid = -1;
 				MySessionPid = MyProcPid;
+				MyProc->polar_session_pid = MySessionPid;
 			}
 
 			polar_current_session = session;
 			pg_atomic_write_u32(&old_session->status, PSSE_IDLE);
+
+			/*
+			 * polar_get_session_backend_pid() takes no lock, so an active
+			 * session must already name this backend.
+			 */
+			if (session->is_shared)
+			{
+				session->current_pid = MyProcPid;
+				pg_write_barrier();
+			}
 			pg_atomic_write_u32(&session->status, PSSE_ACTIVE);
 
 			if (session->is_shared)
 			{
-				session->current_pid = MyProcPid;
+				SIMPLE_FAULT_INJECTOR("polar_ss_session_activated");
+
 				MySessionPid = session->session_id;
+				MyProc->polar_session_pid = MySessionPid;
 
 				polar_session_info_init(session, old_session);
 				polar_session_guc_restore(session, true);
@@ -668,6 +773,7 @@ polar_switch_to_session(PolarSessionContext *session)
 		}
 		PG_CATCH();
 		{
+			polar_restoring_backend_gucs = false;
 			if (old_session->is_shared)
 				SpinLockRelease(&old_session->holding_lock);
 			else

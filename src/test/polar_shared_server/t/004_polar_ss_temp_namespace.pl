@@ -321,7 +321,7 @@ foreach my $i (1 .. $sessions)
 	$node->psql(
 		'postgres',
 		'BEGIN; CREATE TEMP TABLE oc(i int) ON COMMIT DROP; COMMIT; '
-		  . 'SELECT pg_backend_pid()',
+		  . "SELECT $backend_pid_sql",
 		stdout => \$stdout,
 		stderr => \$stderr);
 	chomp $stdout;

@@ -15,6 +15,7 @@
 #include "libpq/pqcomm.h"
 #include "miscadmin.h"			/* for BackendType */
 #include "utils/backend_progress.h"
+#include "storage/polar_session_context.h"
 
 
 /* ----------
@@ -335,6 +336,8 @@ extern void CreateSharedBackendStatus(void);
 extern void pgstat_beinit(void);
 extern void pgstat_bestart(void);
 extern void polar_pgstat_beshutdown(int id);	/* POLAR: Shared Server */
+extern void polar_pgstat_report_session_backend(void);
+extern int	polar_pgstat_get_backend_pid(PgBackendStatus *beentry);
 
 extern void pgstat_clear_backend_activity_snapshot(void);
 
@@ -367,6 +370,8 @@ extern char *pgstat_clip_activity(const char *raw_activity);
  *	Pid is the processs id, which is from OS
  *	Session id is the id identifies a session, which shows up in all kinds of views
  *	Proxy session id, is the session id used in proxy.
+ *	A Shared Server session shows its own session id as its pid instead of
+ *	the pid of the backend running it.
  *
  * So, session id can be a pid or a proxy session id depends on the display method.
  *
@@ -375,7 +380,8 @@ extern char *pgstat_clip_activity(const char *raw_activity);
  */
 #define POLAR_BASE_PROXY_SID		10000000
 #define POLAR_IS_PID(pid)			((pid) > 0 && (pid) < POLAR_BASE_PROXY_SID)
-#define POLAR_IS_PROXY_SID(pid)		((pid) > POLAR_BASE_PROXY_SID)
+/* Shared Server session ids share the range; they are never proxy sids */
+#define POLAR_IS_PROXY_SID(pid)		((pid) > POLAR_BASE_PROXY_SID && !polar_is_session_id(pid))
 #define POLAR_IS_VALID_SID(pid)		(POLAR_IS_PID(pid) || POLAR_IS_PROXY_SID(pid))
 
 typedef enum polar_session_id_display_enum

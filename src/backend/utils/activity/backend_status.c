@@ -362,6 +362,10 @@ pgstat_bestart(void)
 		   unvolatize(PgBackendStatus *, vbeentry),
 		   sizeof(PgBackendStatus));
 
+	/* A pooled backend that used this slot before may have hidden it */
+	if (!IS_POLAR_SESSION_SHARED())
+		lbeentry.session_local_id = 0;
+
 	/* These structs can just start from zeroes each time, though */
 #ifdef USE_SSL
 	memset(&lsslstatus, 0, sizeof(lsslstatus));
@@ -374,7 +378,7 @@ pgstat_bestart(void)
 	 * Now fill in all the fields of lbeentry, except for strings that are
 	 * out-of-line data.  Those have to be handled separately, below.
 	 */
-	lbeentry.st_procpid = MyProcPid;
+	lbeentry.st_procpid = MySessionPid;
 	lbeentry.st_backendType = MyBackendType;
 	lbeentry.st_proc_start_timestamp = MyStartTimestamp;
 	lbeentry.st_activity_start_timestamp = 0;
@@ -574,6 +578,44 @@ polar_pgstat_beshutdown(int id)
 	beentry->saved_guc_count = 0;
 	PGSTAT_END_WRITE_ACTIVITY(beentry);
 	ELOG_PSS(DEBUG1, "polar_pgstat_beshutdown %d", id);
+}
+
+/*
+ * The current session, started on another backend, has moved to this one.
+ * This backend's own entry is hidden, as pgstat_bestart() does for a new
+ * session; the session's keeps its pid.
+ */
+void
+polar_pgstat_report_session_backend(void)
+{
+	volatile PgBackendStatus *beentry = MyBEEntry;
+
+	Assert(IS_POLAR_SESSION_SHARED());
+
+	if (beentry->session_local_id >= 0)
+	{
+		PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
+		beentry->session_local_id = -1;
+		PGSTAT_END_WRITE_ACTIVITY(beentry);
+	}
+
+	beentry = &BackendStatusArray[polar_session()->id + NumBackendStatSlots_base];
+
+	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
+	beentry->last_backend_pid = MyProcPid;
+	PGSTAT_END_WRITE_ACTIVITY(beentry);
+}
+
+/*
+ * The pid of the process an entry describes: for a shared session the backend
+ * running it, or 0 while it runs on none.
+ */
+int
+polar_pgstat_get_backend_pid(PgBackendStatus *beentry)
+{
+	if (polar_is_session_id(beentry->st_procpid))
+		return polar_get_session_backend_pid(beentry->st_procpid);
+	return beentry->st_procpid;
 }
 
 /*
@@ -805,7 +847,8 @@ pgstat_report_appname(const char *appname)
 	int			len;
 	int			saved_guc_count = 0;
 
-	if (IS_POLAR_SESSION_SHARED())
+	/* A backend leaving its session gets its own name back */
+	if (IS_POLAR_SESSION_SHARED() && !polar_restoring_backend_gucs)
 	{
 		beentry = &BackendStatusArray[polar_session()->id + NumBackendStatSlots_base];
 		saved_guc_count = polar_session_info()->saved_guc_count;
@@ -1047,8 +1090,11 @@ pgstat_get_backend_current_activity(int pid, bool checkUser)
 	PgBackendStatus *beentry;
 	int			i;
 
+	/* The session's entry has what its backend runs */
+	pid = polar_process_session_pid(pid);
+
 	beentry = BackendStatusArray;
-	for (i = 1; i <= MaxBackends; i++)
+	for (i = 1; i <= NumBackendStatSlots; i++)
 	{
 		/*
 		 * Although we expect the target backend's entry to be stable, that
@@ -1412,7 +1458,7 @@ polar_pgstat_get_node_metrics(PolarNodeMetrics *out)
 
 		out->active_backends++;
 
-		proc = BackendPidGetProc(beentry->st_procpid);
+		proc = BackendPidGetProc(polar_pgstat_get_backend_pid(beentry));
 		if (proc == NULL)
 			continue;
 
@@ -1803,6 +1849,18 @@ polar_proxy_get_sid(int pid, int32 *cancel_key)
 int
 polar_get_session_id(int sid)
 {
+	/* A backend shows the session it is running */
+	if (POLAR_IS_PID(sid))
+		sid = polar_process_session_pid(sid);
+	if (polar_is_session_id(sid))
+	{
+		PgBackendStatus *beentry =
+			&BackendStatusArray[GET_ID_FROM_SESSION_ID(sid) + NumBackendStatSlots_base];
+
+		return beentry->st_procpid == sid ?
+			polar_get_session_id_by_beentry(beentry) : sid;
+	}
+
 	if (!POLAR_IS_VALID_SID(sid))
 		return sid;
 

@@ -163,8 +163,8 @@ my $told;
 
 is($at_start->{told}{in_hot_standby},
 	'on', 'standby client: told in_hot_standby on');
-is( raw_query($waiter, 'SELECT pg_backend_pid()')->{rows}[0],
-	raw_query($taker, 'SELECT pg_backend_pid()')->{rows}[0],
+is( raw_query($waiter, "SELECT $backend_pid_sql")->{rows}[0],
+	raw_query($taker, "SELECT $backend_pid_sql")->{rows}[0],
 	'both standby clients served by one backend');
 
 $standby->promote;

@@ -185,6 +185,8 @@ typedef struct ClientChannel
 	bool		is_idle;		/* no activity on this channel */
 	bool		is_backend_error;
 	bool		is_terminating;
+	bool		is_signal_terminating;	/* SIGTERM ended the session; the
+										 * client sent no Terminate */
 	bool		is_read_finished;	/* client socket will never be read again;
 									 * read interest must stay off */
 	bool		is_write_finished;	/* a client write failed; never write

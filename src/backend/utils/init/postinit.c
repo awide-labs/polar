@@ -1644,6 +1644,8 @@ polar_session_info_init(PolarSessionContext *session, PolarSessionContext *old_s
 	}
 	else
 	{
+		polar_pgstat_report_session_backend();
+
 		if (session->is_shared && session->info->is_inited && !old_session->info->is_inited)
 		{
 			char		remote_ps_data[NI_MAXHOST];

@@ -103,6 +103,7 @@ main(int argc, char *argv[])
 	 * anywhere but stderr until GUC settings get loaded.
 	 */
 	MyProcPid = getpid();
+	MySessionPid = MyProcPid;
 	MemoryContextInit();
 
 	/*

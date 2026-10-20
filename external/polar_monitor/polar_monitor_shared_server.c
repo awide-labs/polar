@@ -205,7 +205,9 @@ polar_stat_session(PG_FUNCTION_ARGS)
 
 		/* POLAR: return virtual pid if available */
 		if (get_real_pid)
-			values[1] = Int32GetDatum(beentry->st_procpid);
+			values[1] = Int32GetDatum(polar_is_session_id(beentry->st_procpid) ?
+									  beentry->last_backend_pid :
+									  beentry->st_procpid);
 		else
 			values[1] = Int32GetDatum(polar_get_session_id_by_beentry(beentry));
 
@@ -304,7 +306,7 @@ polar_stat_session(PG_FUNCTION_ARGS)
 			values[5] = CStringGetTextDatum(clipped_activity);
 			pfree(clipped_activity);
 
-			proc = BackendPidGetProc(beentry->st_procpid);
+			proc = BackendPidGetProc(polar_pgstat_get_backend_pid(beentry));
 			if (proc != NULL)
 			{
 				uint32		raw_wait_event;
@@ -475,7 +477,8 @@ polar_dispatcher_pid(PG_FUNCTION_ARGS)
 Datum
 polar_session_backend_pid(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_INT32(polar_get_session_id(MyProcPid));
+	/* the backend, not the session pg_backend_pid() shows */
+	PG_RETURN_INT32(MyProcPid);
 }
 
 Datum

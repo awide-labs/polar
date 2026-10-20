@@ -11,6 +11,7 @@ use Test::More;
 use Time::HiRes qw(usleep);
 
 our @EXPORT = qw(
+  $backend_pid_sql
   backend_pid
   query_fails
   run_per_path_generation
@@ -77,16 +78,22 @@ sub psql_session
 	return $self->{node}->background_psql($dbname, on_error_stop => 0, %opt);
 }
 
-# Returns the pid of the backend currently serving this session.
+# SQL for the pid of the backend process running the statement.
 #
-# The built-in pg_backend_pid() is polar_get_session_id(MyProcPid), the same
-# value polar_monitor's polar_session_backend_pid() returns, and reading it
-# loads no library -- loading one with a _PG_init() would dedicate the pooled
-# backend and destroy the co-location every file in this suite depends on.
+# pg_backend_pid() is the session's id, which stays the same when the session
+# moves.  pg_stat_get_activity(-2) shows each row's backend pid instead, and
+# the row wanted is the one running this very statement, so the statement must
+# fit in track_activity_query_size.  It is core SQL and loads no library --
+# loading one with a _PG_init() would dedicate the pooled backend and destroy
+# the co-location every file in this suite depends on.
+our $backend_pid_sql = q{(SELECT pid FROM pg_stat_get_activity(-2)
+  WHERE state = 'active' AND query = current_query())};
+
+# Returns the pid of the backend currently serving this session.
 sub backend_pid
 {
 	my ($session) = @_;
-	my $pid = $session->query_safe('SELECT pg_backend_pid()');
+	my $pid = $session->query_safe("SELECT $backend_pid_sql");
 
 	chomp $pid;
 	return $pid;

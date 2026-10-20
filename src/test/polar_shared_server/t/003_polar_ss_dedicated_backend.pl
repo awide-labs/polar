@@ -73,13 +73,12 @@ $node->append_conf('postgresql.conf',
 $node->start;
 
 # Only section 12 needs polar_monitor.  Everything else reads the backend pid
-# with the built-in pg_backend_pid(), which lives in the server binary and
-# loads nothing.  That is deliberate: internal_load_library() dedicates a
-# pooled backend as soon as it loads a library with a _PG_init() (section 7),
-# so a co-location check that had to call into an extension would stop proving
-# anything the day that extension gained one.  pg_backend_pid() here returns
-# exactly what polar_session_backend_pid() would -- both are
-# polar_get_session_id(MyProcPid) -- so nothing is lost by not depending on it.
+# with backend_pid(), which is core SQL and loads nothing.  That is
+# deliberate: internal_load_library() dedicates a pooled backend as soon as it
+# loads a library with a _PG_init() (section 7), so a co-location check that
+# had to call into an extension would stop proving anything the day that
+# extension gained one.  In section 12 polar_session_backend_pid() would even
+# be one of the calls under test.
 #
 # Section 12 has no such choice: it has to call a function out of a real
 # library.  polar_monitor is named in shared_preload_libraries above, so the

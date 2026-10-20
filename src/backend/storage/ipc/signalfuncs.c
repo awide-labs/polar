@@ -25,6 +25,7 @@
 #include "storage/procarray.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/faultinjector.h"
 
 
 /*
@@ -45,10 +46,53 @@
 #define SIGNAL_BACKEND_ERROR 1
 #define SIGNAL_BACKEND_NOPERMISSION 2
 #define SIGNAL_BACKEND_NOSUPERUSER 3
+
+/*
+ * A session is signalled in the backend running it, or by its dispatcher
+ * while it runs on none.  On success, *cancel_key, if given, is the key of
+ * the session signalled.
+ */
 static int
-pg_signal_backend(int pid, int sig)
+polar_signal_session(int pid, int sig, int *cancel_key)
+{
+	Oid			roleId;
+	int			cancelKey;
+
+	if (!polar_get_session_roleid(pid, &roleId, &cancelKey))
+	{
+		ereport(WARNING,
+				(errmsg("PID %d is not a PostgreSQL backend process", pid)));
+		return SIGNAL_BACKEND_ERROR;
+	}
+
+	if ((!OidIsValid(roleId) || superuser_arg(roleId)) && !superuser())
+		return SIGNAL_BACKEND_NOSUPERUSER;
+
+	if (!has_privs_of_role(GetUserId(), roleId) &&
+		!has_privs_of_role(GetUserId(), ROLE_PG_SIGNAL_BACKEND))
+		return SIGNAL_BACKEND_NOPERMISSION;
+
+	SIMPLE_FAULT_INJECTOR("polar_ss_session_signal_permitted");
+
+	/* fails if a later session has taken the slot since the checks */
+	if (!polar_send_signal(pid, &cancelKey, sig))
+	{
+		ereport(WARNING,
+				(errmsg("PID %d is not a PostgreSQL backend process", pid)));
+		return SIGNAL_BACKEND_ERROR;
+	}
+	if (cancel_key)
+		*cancel_key = cancelKey;
+	return SIGNAL_BACKEND_SUCCESS;
+}
+
+static int
+pg_signal_backend(int pid, int sig, int *cancel_key)
 {
 	PGPROC	   *proc;
+
+	if (polar_is_session_id(pid))
+		return polar_signal_session(pid, sig, cancel_key);
 
 	/* POLAR: try to get pid if it's proxy sid */
 	if (POLAR_IS_PROXY_SID(pid))
@@ -126,7 +170,7 @@ pg_signal_backend(int pid, int sig)
 Datum
 pg_cancel_backend(PG_FUNCTION_ARGS)
 {
-	int			r = pg_signal_backend(PG_GETARG_INT32(0), SIGINT);
+	int			r = pg_signal_backend(PG_GETARG_INT32(0), SIGINT, NULL);
 
 	if (r == SIGNAL_BACKEND_NOSUPERUSER)
 		ereport(ERROR,
@@ -144,9 +188,12 @@ pg_cancel_backend(PG_FUNCTION_ARGS)
 /*
  * Wait until there is no backend process with the given PID and return true.
  * On timeout, a warning is emitted and false is returned.
+ *
+ * A shared session is waited for by the cancel key it was signalled with, as
+ * a later session can take its id.
  */
 static bool
-pg_wait_until_termination(int pid, int64 timeout)
+pg_wait_until_termination(int pid, int64 timeout, int cancel_key)
 {
 	/*
 	 * Wait in steps of waittime milliseconds until this function exits or
@@ -174,7 +221,14 @@ pg_wait_until_termination(int pid, int64 timeout)
 		if (remainingtime < waittime)
 			waittime = remainingtime;
 
-		if (kill(pid, 0) == -1)
+		/* A session ends when it is released */
+		if (polar_is_session_id(pid))
+		{
+			SIMPLE_FAULT_INJECTOR("polar_ss_terminate_wait");
+			if (!polar_session_exists_with_key(pid, cancel_key))
+				return true;
+		}
+		else if (kill(pid, 0) == -1)
 		{
 			if (errno == ESRCH)
 				return true;
@@ -223,6 +277,7 @@ pg_terminate_backend(PG_FUNCTION_ARGS)
 	int			pid;
 	int			r;
 	int			timeout;		/* milliseconds */
+	int			cancel_key = 0;
 
 	pid = PG_GETARG_INT32(0);
 	timeout = PG_GETARG_INT64(1);
@@ -232,7 +287,7 @@ pg_terminate_backend(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 				 errmsg("\"timeout\" must not be negative")));
 
-	r = pg_signal_backend(pid, SIGTERM);
+	r = pg_signal_backend(pid, SIGTERM, &cancel_key);
 
 	if (r == SIGNAL_BACKEND_NOSUPERUSER)
 		ereport(ERROR,
@@ -246,7 +301,7 @@ pg_terminate_backend(PG_FUNCTION_ARGS)
 
 	/* Wait only on success and if actually requested */
 	if (r == SIGNAL_BACKEND_SUCCESS && timeout > 0)
-		PG_RETURN_BOOL(pg_wait_until_termination(pid, timeout));
+		PG_RETURN_BOOL(pg_wait_until_termination(pid, timeout, cancel_key));
 	else
 		PG_RETURN_BOOL(r == SIGNAL_BACKEND_SUCCESS);
 }

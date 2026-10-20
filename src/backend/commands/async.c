@@ -1400,7 +1400,7 @@ asyncQueueNotificationToEntry(Notification *n, AsyncQueueEntry *qe)
 	qe->length = entryLength;
 	qe->dboid = MyDatabaseId;
 	qe->xid = GetCurrentTransactionId();
-	qe->srcPid = MyProcPid;
+	qe->srcPid = MySessionPid;
 	memcpy(qe->data, n->data, channellen + payloadlen + 2);
 }
 

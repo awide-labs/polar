@@ -190,7 +190,7 @@ foreach my $i (1 .. $sessions)
 
 	$node->psql(
 		'postgres',
-		"SELECT pg_backend_pid(), count(*) FROM pg_prepared_statements",
+		"SELECT $backend_pid_sql, count(*) FROM pg_prepared_statements",
 		stdout => \$stdout,
 		stderr => \$stderr);
 	chomp $stdout;
