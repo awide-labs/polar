@@ -200,7 +200,7 @@ backend_reschedule(BackendChannel* backend)
 			}
 		}
 
-		if (polar_ss_session_schedule_policy == SESSION_SCHEDULE_DISPOSABLE && backend->n_transactions > 1)
+		if (backend && polar_ss_session_schedule_policy == SESSION_SCHEDULE_DISPOSABLE && backend->n_transactions > 1)
 		{
 			ELOG_PSS(DEBUG1, "Destory disposable shared backend %d(%lu) after session %d used",
 					backend->backend_pid, backend->n_transactions, last_session_id);
