@@ -10,7 +10,7 @@
 #-------------------------------------------------------------------------
 
 EXTRA_INSTALL=contrib/hstore external/polar_monitor external/faultinjector \
-	src/test/modules/test_polar_ss_memory
+	src/test/modules/test_polar_ss_encoding src/test/modules/test_polar_ss_memory
 
 subdir = src/test/polar_shared_server
 top_builddir = ../../..

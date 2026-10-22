@@ -686,10 +686,15 @@ polar_need_switch_session(void)
 	return true;
 }
 
-
-void
+/*
+ * Returns false if the settings of the session switched to could not all be
+ * made again in this backend, which the session cannot go on without.
+ */
+bool
 polar_switch_to_session(PolarSessionContext *session)
 {
+	bool		session_restored = true;
+
 	if (polar_current_session != session)
 	{
 		PolarSessionContext *old_session = polar_current_session;
@@ -721,7 +726,7 @@ polar_switch_to_session(PolarSessionContext *session)
 				if (!restored)
 				{
 					SpinLockRelease(&old_session->holding_lock);
-					return;
+					return true;
 				}
 				session->current_pid = -1;
 				MySessionPid = MyProcPid;
@@ -750,9 +755,10 @@ polar_switch_to_session(PolarSessionContext *session)
 				MyProc->polar_session_pid = MySessionPid;
 
 				polar_session_info_init(session, old_session);
-				polar_session_guc_restore(session, true);
+				session_restored = polar_session_guc_restore(session, true);
 
-				if (polar_ss_session_schedule_policy == SESSION_SCHEDULE_DEDICATED &&
+				if (session_restored &&
+					polar_ss_session_schedule_policy == SESSION_SCHEDULE_DEDICATED &&
 					POLAR_SS_NOT_DEDICATED())
 				{
 					MyProc->polar_is_backend_dedicated = true;
@@ -764,7 +770,8 @@ polar_switch_to_session(PolarSessionContext *session)
 				 * on when it was loaded, because the backend had no client
 				 * yet.  This is the first moment it has one.
 				 */
-				polar_ss_dedicate_for_preloaded_library();
+				if (session_restored)
+					polar_ss_dedicate_for_preloaded_library();
 			}
 			if (old_session->is_shared)
 				SpinLockRelease(&old_session->holding_lock);
@@ -783,4 +790,6 @@ polar_switch_to_session(PolarSessionContext *session)
 		PG_END_TRY();
 
 	}
+
+	return session_restored;
 }

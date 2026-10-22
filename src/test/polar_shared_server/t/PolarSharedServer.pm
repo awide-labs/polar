@@ -6,7 +6,10 @@ use strict;
 use warnings;
 
 use Exporter 'import';
+use IO::Select;
+use IO::Socket::UNIX;
 use PostgreSQL::Test::Utils;
+use Socket qw(SOCK_STREAM);
 use Test::More;
 use Time::HiRes qw(usleep);
 
@@ -17,6 +20,19 @@ our @EXPORT = qw(
   run_per_path_generation
   ss_conf
 );
+
+our @EXPORT_OK = qw(
+  wire_bind
+  wire_connect
+  wire_exchange
+  wire_execute
+  wire_msg
+  wire_parse
+  wire_query
+  wire_reply
+  wire_sync
+);
+our %EXPORT_TAGS = (wire => \@EXPORT_OK);
 
 sub new
 {
@@ -354,6 +370,119 @@ sub hold_backend
 	my $holder = pop @clients;
 	$_->query_safe('ROLLBACK') foreach @clients;
 	return ($holder, @clients);
+}
+
+# A client that speaks the protocol itself, for what psql cannot send: Bind,
+# Execute, and a statement used in a later round trip than its Parse.  The
+# wire_* names are exported on request, with the :wire tag.
+
+sub _read_bytes
+{
+	my ($sock, $n) = @_;
+	my $sel = IO::Select->new($sock);
+	my $buf = '';
+
+	while (length($buf) < $n)
+	{
+		$sel->can_read($PostgreSQL::Test::Utils::timeout_default)
+		  or die 'timed out waiting for the server';
+		sysread($sock, $buf, $n - length($buf), length($buf))
+		  or die "connection lost: $!";
+	}
+	return $buf;
+}
+
+# Reads up to ReadyForQuery, or to an error that closes the connection
+# instead.  Returns the error and the last notice message, and the rows with
+# their columns joined by '|' and a NULL as an empty one.
+sub wire_reply
+{
+	my ($sock) = @_;
+	my %res = (rows => []);
+
+	while (1)
+	{
+		my ($type, $len) = unpack('a N', _read_bytes($sock, 5));
+		my $body = _read_bytes($sock, $len - 4);
+
+		if ($type eq 'E' || $type eq 'N')
+		{
+			my %field = $body =~ /(.)([^\0]*)\0/g;
+
+			$res{ $type eq 'E' ? 'error' : 'notice' } = $field{M};
+			return \%res if $type eq 'E' && $field{V} =~ /^(?:FATAL|PANIC)$/;
+		}
+		elsif ($type eq 'D')
+		{
+			my @cols;
+			my $pos = 2;
+
+			foreach (1 .. unpack('n', $body))
+			{
+				my $collen = unpack('l>', substr($body, $pos, 4));
+
+				$collen = 0 if $collen < 0;
+				push @cols, substr($body, $pos + 4, $collen);
+				$pos += 4 + $collen;
+			}
+			push @{ $res{rows} }, join('|', @cols);
+		}
+		return \%res if $type eq 'Z';
+	}
+}
+
+sub wire_exchange
+{
+	my ($sock, $msg) = @_;
+
+	defined syswrite($sock, $msg) or die "could not send: $!";
+	return wire_reply($sock);
+}
+
+sub wire_msg
+{
+	my ($type, $body) = @_;
+
+	return $type . pack('N', length($body) + 4) . $body;
+}
+
+# These address the unnamed statement and the unnamed portal.
+sub wire_parse   { return wire_msg('P', "\0$_[0]\0" . pack('n', 0)); }
+sub wire_execute { return wire_msg('E', "\0" . pack('N', 0)); }
+sub wire_sync    { return wire_msg('S', ''); }
+sub wire_query   { return wire_msg('Q', "$_[0]\0"); }
+
+sub wire_bind
+{
+	my (@params) = @_;
+
+	return wire_msg('B',
+		    "\0\0"
+		  . pack('n n', 0, scalar @params)
+		  . join('', map { pack('N/a', $_) } @params)
+		  . pack('n', 0));
+}
+
+# Logs in to the postgres database, or to the one given as "database".  The
+# startup packet is what the pool is chosen by, so clients with the same
+# options share one.
+sub wire_connect
+{
+	my ($node, $user, %startup) = @_;
+	my $sock = IO::Socket::UNIX->new(
+		Type => SOCK_STREAM,
+		Peer => $node->host . '/.s.PGSQL.' . $node->port
+	) or die "could not connect to the node: $!";
+
+	$startup{database} //= 'postgres';
+	my $packet =
+	    pack('N', 3 << 16)
+	  . "user\0$user\0"
+	  . join('', map { "$_\0$startup{$_}\0" } sort keys %startup) . "\0";
+	my $res = wire_exchange($sock, pack('N', length($packet) + 4) . $packet);
+
+	die "could not log in: $res->{error}" if defined $res->{error};
+	return $sock;
 }
 
 1;

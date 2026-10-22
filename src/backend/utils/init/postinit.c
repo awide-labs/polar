@@ -1248,11 +1248,13 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	 * settings passed in the startup packet.   We couldn't do this before
 	 * because we didn't know if client is a superuser.
 	 */
+	polar_applying_backend_settings = true;
 	if (MyProcPort != NULL)
 		process_startup_options(MyProcPort, am_superuser);
 
 	/* Process pg_db_role_setting options */
 	process_settings(MyDatabaseId, GetSessionUserId());
+	polar_applying_backend_settings = false;
 
 	/* Apply PostAuthDelay as soon as we've read all options */
 	if (PostAuthDelay > 0)
@@ -1364,10 +1366,20 @@ polar_process_startup_options(struct Port *port, bool am_superuser)
 {
 	SetCurrentStatementStartTimestamp();
 
-	process_startup_options(port, am_superuser);
+	/* the backend's own settings, though the client's session is current */
+	polar_applying_backend_settings = true;
+	PG_TRY();
+	{
+		process_startup_options(port, am_superuser);
 
-	/* Process pg_db_role_setting options */
-	process_settings(MyDatabaseId, GetSessionUserId());
+		/* Process pg_db_role_setting options */
+		process_settings(MyDatabaseId, GetSessionUserId());
+	}
+	PG_FINALLY();
+	{
+		polar_applying_backend_settings = false;
+	}
+	PG_END_TRY();
 
 	/* set default namespace search path */
 	InitializeSearchPath();

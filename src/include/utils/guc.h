@@ -265,7 +265,15 @@ typedef enum
 
 #define GUC_UNIT				(GUC_UNIT_MEMORY | GUC_UNIT_TIME)
 
+/*
+ * Every bit is taken, counting POLAR_GUC_IS_* below and GUC_PX_NEED_SYNC and
+ * GUC_PX_NO_SYNC further down.
+ */
+
 /* POLAR: Shared Server */
+#define GUC_CHECK_ON_RESTORE	  0x800000	/* extra is valid only in the
+											 * backend that checked it;
+											 * strings only */
 #define GUC_SESSION_DEDICATED   0x10000000	/* guc need in dedicated mode */
 #define GUC_ASSIGN_IN_TRANS		0x20000000	/* assign need in trans */
 /* POLAR end */
@@ -790,7 +798,7 @@ extern bool px_enable_check_workers;
 #define OPTIMIZER_GPDB_CALIBRATED	1	/* GPDB's calibrated cost model */
 #define OPTIMIZER_POLARDB			2	/* PolarDB's cost model */
 
-/*  TODO: pg15_px: adjust it to future Shared Server related options */
+/* The top two bits of a GUC's flags; the others are defined near GUC_UNIT. */
 #define GUC_PX_NEED_SYNC		0x40000000	/* guc value is synced between
 											 * master and primary */
 #define GUC_PX_NO_SYNC			0x80000000	/* guc value is not synced between

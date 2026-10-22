@@ -1362,6 +1362,9 @@ typedef struct PolarSessionGUC
 	GucContext	scontext;
 } PolarSessionGUC;
 
+/* the setting polar_session_guc_restore() could not make again */
+static const char *polar_unrestored_guc = NULL;
+
 /* A GUC_REPORT value last sent to a shared session's client */
 typedef struct PolarReportedGUC
 {
@@ -6936,7 +6939,7 @@ static struct config_string ConfigureNamesString[] =
 		{"client_encoding", PGC_USERSET, CLIENT_CONN_LOCALE,
 			gettext_noop("Sets the client's character set encoding."),
 			NULL,
-			GUC_IS_NAME | GUC_REPORT | GUC_ASSIGN_IN_TRANS
+			GUC_IS_NAME | GUC_REPORT | GUC_ASSIGN_IN_TRANS | GUC_CHECK_ON_RESTORE
 		},
 		&client_encoding_string,
 		"SQL_ASCII",
@@ -7263,7 +7266,7 @@ static struct config_string ConfigureNamesString[] =
 		{"TimeZone", PGC_USERSET, CLIENT_CONN_LOCALE,
 			gettext_noop("Sets the time zone for displaying and interpreting time stamps."),
 			NULL,
-			GUC_REPORT | POLAR_GUC_IS_VISIBLE,
+			GUC_REPORT | POLAR_GUC_IS_VISIBLE | GUC_CHECK_ON_RESTORE,
 			gettext_noop("(((UTC)(-){0,1}(\\d|[1-9]\\d|1([0-5]\\d|6[0-7])))|((GMT)(-){0,1}(\\d|[1-9]\\d|1([0-5]\\d|6[0-7])))|Asia/Saigon|Asia/Manila|Asia/Bangkok|Asia/Jakarta|CST6CDT|Poland|Kwajalein|MST|NZ|Universal|Libya|Turkey|EST5EDT|Greenwich|NZ-CHAT|MET|Portugal|GMT-0|CET|Eire|PST8PDT|Jamaica|GMT|Zulu|Japan|ROC|GB-Eire|ROK|Navajo|Singapore|posixrules|GB|EST|GMT0|Hongkong|PRC|Iran|MST7MDT|WET|W-SU|UCT|Cuba|Egypt|EET|Israel|UTC|HST|Iceland)")
 		},
 		&timezone_string,
@@ -7273,7 +7276,8 @@ static struct config_string ConfigureNamesString[] =
 	{
 		{"timezone_abbreviations", PGC_USERSET, CLIENT_CONN_LOCALE,
 			gettext_noop("Selects a file of time zone abbreviations."),
-			NULL
+			NULL,
+			GUC_CHECK_ON_RESTORE
 		},
 		&timezone_abbreviations_string,
 		NULL,
@@ -17354,6 +17358,53 @@ get_config_from_array(const enum config_array_type polar_array_type, const int p
 	return ret;
 }
 
+/*
+ * Makes the extra of a GUC_CHECK_ON_RESTORE setting again, in the backend its
+ * session moved to.  client_encoding is set up with the conversion functions
+ * saved in place of its extra.
+ */
+static bool
+polar_session_guc_check_again(struct config_string *conf, PolarSessionGUC *sg,
+							  PolarSessionGUC *new_value)
+{
+	const Oid  *procs = (const Oid *) sg->extra;
+	volatile bool ok = false;
+
+	if (conf->check_hook != check_client_encoding)
+		return call_string_check_hook(conf, &new_value->val.stringval,
+									  &new_value->extra, new_value->source,
+									  LOG);
+
+	Assert(procs != NULL);
+
+	/*
+	 * The value is a malloc'd copy and the catalog lookups can throw: free it
+	 * on the way out, as call_string_check_hook() does.
+	 */
+	PG_TRY();
+	{
+		ok = polar_check_client_encoding_again(new_value->val.stringval,
+											   &new_value->extra,
+											   procs[0], procs[1]);
+	}
+	PG_CATCH();
+	{
+		free(new_value->val.stringval);
+		new_value->val.stringval = NULL;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (ok)
+		return true;
+
+	ereport(LOG,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("invalid value for parameter \"%s\": \"%s\"",
+					conf->gen.name, new_value->val.stringval),
+			 errdetail("A conversion function it was set up with no longer exists.")));
+	return false;
+}
+
 bool
 polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 {
@@ -17551,11 +17602,13 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 			case PGC_STRING:
 				{
 					struct config_string *conf = (struct config_string *) gconf;
+					bool		check_on_restore = is_session_check_on_restore_guc(gconf);
 
 					if (to_session)
 					{
 						polar_session_guc_copy_string(&new_value.val.stringval, NULL, sg->val.stringval);
-						polar_session_guc_copy_extra(&new_value.extra, NULL, sg->extra, session->memory_context);
+						if (!check_on_restore)
+							polar_session_guc_copy_extra(&new_value.extra, NULL, sg->extra, session->memory_context);
 						new_value.source = sg->source;
 						new_value.scontext = sg->scontext;
 					}
@@ -17564,10 +17617,30 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 						/* deep copy */
 						if (!polar_session_guc_copy_string(&sg->val.stringval, session->memory_context, *conf->variable))
 							return false;
-						if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
+						if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context,
+														  check_on_restore ? NULL : gconf->extra, NULL))
 							return false;
+
+						/*
+						 * In place of its extra, client_encoding keeps the
+						 * conversion functions it is set up with.
+						 */
+						if (conf->check_hook == check_client_encoding)
+						{
+							Oid		   *procs;
+
+							procs = MemoryContextAlloc(session->memory_context,
+													   2 * sizeof(Oid));
+							polar_get_client_conversion_procs(&procs[0],
+															  &procs[1]);
+							sg->extra = procs;
+						}
 						sg->source = gconf->source;
 						sg->scontext = gconf->scontext;
+
+						/* its conversion functions leave with the session */
+						if (conf->check_hook == check_client_encoding)
+							polar_forget_session_client_encoding_procs();
 
 						new_value.val.stringval = conf->reset_val;
 						new_value.extra = conf->reset_extra;
@@ -17579,6 +17652,27 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 					{
 						StartTransactionCommand();
 						PushActiveSnapshot(GetTransactionSnapshot());
+					}
+
+					/*
+					 * The saved extra is no good in this backend, so make it
+					 * again.  If that fails, the session cannot go on: the
+					 * command its client sent was written for the saved
+					 * value.
+					 */
+					if (to_session && check_on_restore &&
+						(new_value.val.stringval == NULL ||
+						 !polar_session_guc_check_again(conf, sg, &new_value)))
+					{
+						free(new_value.val.stringval);
+						free(new_value.extra);
+						if (need_in_trans)
+						{
+							PopActiveSnapshot();
+							CommitTransactionCommand();
+						}
+						polar_unrestored_guc = gconf->name;
+						return false;
 					}
 
 					/* free old */
@@ -17665,6 +17759,21 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 		}
 	}
 	return true;
+}
+
+/*
+ * Ends the backend that could not finish polar_session_guc_restore() for the
+ * session it switched to.
+ */
+void
+polar_session_guc_report_unrestored(void)
+{
+	Assert(polar_unrestored_guc != NULL);
+
+	ereport(FATAL,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("terminating connection because parameter \"%s\" could not be restored",
+					polar_unrestored_guc)));
 }
 
 void

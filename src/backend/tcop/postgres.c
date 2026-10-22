@@ -4881,6 +4881,7 @@ PostgresMain(const char *dbname, const char *username)
 	{
 		int			firstchar;
 		StringInfoData input_message;
+		bool		session_unrestored = false;
 
 		/*
 		 * At top of loop, reset extended-query-message flag, so that any
@@ -5048,10 +5049,14 @@ PostgresMain(const char *dbname, const char *username)
 			 * polar_shared_session
 			 */
 			pg_read_barrier();
-			if (MyProc->polar_shared_session != NULL)
-				polar_switch_to_session(MyProc->polar_shared_session);
-			else
+			if (MyProc->polar_shared_session == NULL)
 				polar_switch_to_session(polar_private_session);
+			else if (!polar_switch_to_session(MyProc->polar_shared_session))
+			{
+				/* drop the command, and end the session as Terminate does */
+				session_unrestored = true;
+				firstchar = 'X';
+			}
 		}
 		/* POLAR end */
 
@@ -5581,6 +5586,17 @@ PostgresMain(const char *dbname, const char *username)
 					SpinLockAcquire(&current_session->holding_lock);
 					pg_atomic_write_u32(&current_session->status, PSSE_CLOSED);
 					SpinLockRelease(&current_session->holding_lock);
+
+					/*
+					 * The client's next commands may be in the socket
+					 * already.  Exit, which drops them unread.
+					 */
+					if (session_unrestored)
+					{
+						/* the dispatcher waits for it to close the client */
+						pg_atomic_write_u32(&current_session->is_shared_backend_exit, 1);
+						polar_session_guc_report_unrestored();
+					}
 
 					pq_putemptymessage('X');
 					pq_flush();

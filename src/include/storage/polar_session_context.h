@@ -155,7 +155,7 @@ extern void polar_session_delete(PolarSessionContext *session);
 extern void polar_private_session_initialize(void);
 extern void polar_session_info_init(struct PolarSessionContext *session, PolarSessionContext *old_session);
 extern bool polar_need_switch_session(void);
-extern void polar_switch_to_session(PolarSessionContext *session);
+extern bool polar_switch_to_session(PolarSessionContext *session);
 extern bool polar_get_session_roleid(int pid, Oid *roleid, int *cancel_key);
 extern bool polar_send_signal(int pid, int *cancelAuthCode, int sig);
 extern bool polar_is_session_id(int id);
@@ -185,6 +185,7 @@ extern struct PolarSessionSuperUser *polar_session_superuser_create(MemoryContex
 extern struct PolarSessionAcl *polar_session_acl_create(MemoryContext mctx);
 
 extern bool polar_session_guc_restore(PolarSessionContext *session, bool to_session);
+extern void polar_session_guc_report_unrestored(void) pg_attribute_noreturn();
 extern void polar_session_guc_release(PolarSessionContext *session);
 extern void polar_check_extention_dedicated(const char *extention_name);
 extern void polar_ss_note_resolved_library(const char *probin);
