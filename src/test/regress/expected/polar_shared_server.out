@@ -237,7 +237,8 @@ select pg_reload_conf();
 (1 row)
 
 -- test polar_ss_dedicated_dbuser_names
-\c regression postgres
+\set superuser :USER
+\c regression :superuser
 DROP DATABASE IF EXISTS d1;
 NOTICE:  database "d1" does not exist, skipping
 CREATE DATABASE d1;
@@ -253,7 +254,7 @@ select polar_is_dedicated_backend();
  f
 (1 row)
 
-\c regression postgres
+\c regression :superuser
 alter system set polar_ss_dedicated_dbuser_names ='d1/*';
 select pg_reload_conf();
  pg_reload_conf 
@@ -261,21 +262,21 @@ select pg_reload_conf();
  t
 (1 row)
 
-\c d1 postgres
+\c d1 :superuser
 select polar_is_dedicated_backend();
  polar_is_dedicated_backend 
 ----------------------------
  t
 (1 row)
 
-\c regression postgres
+\c regression :superuser
 select polar_is_dedicated_backend();
  polar_is_dedicated_backend 
 ----------------------------
  f
 (1 row)
 
-\c regression postgres
+\c regression :superuser
 alter system set polar_ss_dedicated_dbuser_names ='*/u1';
 select pg_reload_conf();
  pg_reload_conf 
@@ -290,14 +291,14 @@ select polar_is_dedicated_backend();
  t
 (1 row)
 
-\c regression postgres
+\c regression :superuser
 select polar_is_dedicated_backend();
  polar_is_dedicated_backend 
 ----------------------------
  f
 (1 row)
 
-\c regression postgres
+\c regression :superuser
 alter system set polar_ss_dedicated_dbuser_names ='d1/u1';
 select pg_reload_conf();
  pg_reload_conf 
@@ -312,7 +313,7 @@ select polar_is_dedicated_backend();
  t
 (1 row)
 
-\c d1 postgres
+\c d1 :superuser
 select polar_is_dedicated_backend();
  polar_is_dedicated_backend 
 ----------------------------
@@ -326,7 +327,7 @@ select polar_is_dedicated_backend();
  f
 (1 row)
 
-\c regression postgres
+\c regression :superuser
 alter system set polar_ss_dedicated_dbuser_names ='';
 select pg_reload_conf();
  pg_reload_conf 
@@ -337,6 +338,6 @@ select pg_reload_conf();
 DROP DATABASE IF EXISTS d1;
 DROP ROLE IF EXISTS u1;
 -- end
-\c regression postgres
+\c regression :superuser
 drop extension polar_monitor;
 drop extension polar_monitor_preload;
