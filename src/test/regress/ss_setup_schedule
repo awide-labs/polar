@@ -1,0 +1,6 @@
+# ----------
+# src/test/regress/ss_setup_schedule
+#
+# What ss_schedule needs when parallel_schedule does not run before it.
+#
+test: test_setup

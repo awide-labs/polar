@@ -123,7 +123,8 @@ check_ss_fifo: all | temp-install
 	$(pg_regress_check) $(REGRESS_OPTS) \
 		--temp-instance=./tmp_check_ss_fifo --outputdir=./output_ss_fifo \
 		--temp-config=$(srcdir)/ss_fifo.conf \
-		--schedule=$(srcdir)/ss_schedule $(MAXCONNOPT) $(EXTRA_TESTS)
+		--schedule=$(srcdir)/ss_setup_schedule --schedule=$(srcdir)/ss_schedule \
+		$(MAXCONNOPT) $(EXTRA_TESTS)
 
 check_ss_disposable: all | temp-install
 	$(pg_regress_check) $(REGRESS_OPTS) \
