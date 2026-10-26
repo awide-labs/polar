@@ -17419,7 +17419,10 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 	{
 		PolarSessionGUC *sg = dlist_container(PolarSessionGUC, node, iter.cur);
 		struct config_generic *gconf = get_config_from_array(sg->array_type, sg->array_index);
-		bool		need_in_trans = is_session_in_trans_guc(gconf) && !IsInTransactionBlock(true);
+
+		/* a transaction of its own unless one is open */
+		bool		need_in_trans = is_session_in_trans_guc(gconf) &&
+			!IsTransactionOrTransactionBlock();
 		PolarSessionGUC new_value;
 
 		memset(&new_value, 0, sizeof(PolarSessionGUC));

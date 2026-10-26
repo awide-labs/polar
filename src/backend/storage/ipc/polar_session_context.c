@@ -675,7 +675,13 @@ polar_need_switch_session(void)
 		if (!IS_POLAR_BACKEND_SHARED())
 			return false;
 
-		if (IsInTransactionBlock(true))
+		/*
+		 * The test behind the idle status of ReadyForQuery, on which the
+		 * dispatcher frees the backend.  Not IsInTransactionBlock(): an
+		 * extended-protocol Execute keeps that true until the next
+		 * transaction starts.
+		 */
+		if (IsTransactionBlock())
 			return false;
 
 		polar_check_memory_context(polar_session());
