@@ -89,6 +89,37 @@ $node->start;
 # _PG_init() rule itself is still checked.
 $node->safe_psql('postgres', 'CREATE EXTENSION polar_monitor');
 
+# The co-location checks need a pool of exactly one backend.  psql quits
+# before its backend has closed the session, and a dedicated backend is counted
+# until it exits.  A client that arrives in that window finds no idle backend,
+# the dispatcher starts another one, and from then on the pool hands its
+# clients to both in turn.  settle() waits the window out.
+#
+# The watcher gets a pool of its own, because the pool key includes
+# application_name.  It dedicates its backend first, so it never queues and
+# none of the rules below logs an escalation for it.
+my $watcher;
+{
+	local $ENV{PGAPPNAME} = 'ss_watcher';
+	$watcher = $ss->psql_session();
+}
+$watcher->query_safe('SET polar_enable_shared_server = off');
+
+# Nobody is queued, and every backend but the watcher's is idle.
+sub settle
+{
+	is( $ss->wait_for_in_session(
+			$watcher,
+			'SELECT n_pending_clients = 0 AND n_backends - n_idle_backends = 1 '
+			  . 'FROM polar_stat_dispatcher()',
+			't'),
+		't',
+		'the pool is idle');
+	return;
+}
+
+settle();
+
 #
 # 0. Control: with none of these actions, consecutive clients do share one
 #    backend.  Every case below says "a different backend", which would be
@@ -97,11 +128,13 @@ $node->safe_psql('postgres', 'CREATE EXTENSION polar_monitor');
 my $control = $ss->psql_session();
 my $pooled_pid = backend_pid($control);
 $control->quit;
+settle();
 
 my $control2 = $ss->psql_session();
 is(backend_pid($control2), $pooled_pid,
 	'control: a client that needs nothing private reuses the pooled backend');
 $control2->quit;
+settle();
 
 # Runs $action in a fresh client and checks that its backend left the pool.
 # Returns the pid the pool serves from afterwards, so the next case can assert
@@ -123,6 +156,7 @@ sub dedicates
 	is($ss->wait_log_count($log_re, $before + 1), $before + 1,
 		"$name: escalation logged exactly once");
 	$doer->quit;
+	settle();
 
 	my $next = $ss->psql_session();
 	my $next_pid = backend_pid($next);
@@ -131,6 +165,7 @@ sub dedicates
 
 	$check->($next, $name) if defined $check;
 	$next->quit;
+	settle();
 
 	return $next_pid;
 }
@@ -194,11 +229,13 @@ $ss->log_barrier($oncommit);
 is($ss->log_count($temp_re), $before_oncommit,
 	'ON COMMIT DROP temp table did not escalate');
 $oncommit->quit;
+settle();
 
 my $after_oncommit = $ss->psql_session();
 is(backend_pid($after_oncommit), $pooled_pid,
 	'ON COMMIT DROP left the backend in the pool');
 $after_oncommit->quit;
+settle();
 
 #
 # 4. LISTEN.  The channel list is process state that outlives the transaction.
@@ -221,6 +258,7 @@ $ss->log_barrier($listen);
 is($ss->log_count($listen_re), $before_listen + 1,
 	'LISTEN: the second LISTEN did not log again');
 $listen->quit;
+settle();
 
 my $after_listen = $ss->psql_session();
 $pooled_pid = backend_pid($after_listen);
@@ -229,6 +267,7 @@ isnt($pooled_pid, $listen_pid,
 is($after_listen->query_safe('SELECT count(*) FROM pg_listening_channels()'),
 	'0', 'LISTEN: the next client is subscribed to nothing');
 $after_listen->quit;
+settle();
 
 #
 # 5. A session-level advisory lock.  It is held until the client releases it,
@@ -247,6 +286,7 @@ $lock->query_safe('SELECT pg_advisory_lock(4242)');
 is($ss->wait_log_count($adv_re, $before_lock + 1), $before_lock + 1,
 	'session advisory lock: escalation logged exactly once');
 $lock->quit;
+settle();
 
 my $after_lock = $ss->psql_session();
 $pooled_pid = backend_pid($after_lock);
@@ -264,11 +304,13 @@ $after_lock->query_safe('BEGIN; SELECT pg_advisory_xact_lock(4243); COMMIT');
 $ss->log_barrier($after_lock);
 is($ss->log_count($adv_re), $before_xact, 'xact advisory lock did not escalate');
 $after_lock->quit;
+settle();
 
 my $after_xact = $ss->psql_session();
 is(backend_pid($after_xact), $pooled_pid,
 	'xact advisory lock left the backend in the pool');
 $after_xact->quit;
+settle();
 
 # VACUUM takes session-level locks on the table and on its TOAST table, but
 # releases them before the command ends, so it must not escalate either.
@@ -282,11 +324,13 @@ $vacuum->query_safe('VACUUM vac_probe');
 $ss->log_barrier($vacuum);
 is($ss->log_count($adv_re), $before_vacuum, 'VACUUM did not escalate');
 $vacuum->quit;
+settle();
 
 my $after_vacuum = $ss->psql_session();
 is(backend_pid($after_vacuum), $pooled_pid,
 	'VACUUM left the backend in the pool');
 $after_vacuum->quit;
+settle();
 
 #
 # 6. DECLARE ... WITH HOLD.  The cursor outlives the transaction that made it.
@@ -303,6 +347,7 @@ $hold->query_safe('BEGIN; DECLARE c CURSOR WITH HOLD FOR SELECT 1; COMMIT');
 is($ss->wait_log_count($hold_re, $before_hold + 1), $before_hold + 1,
 	'WITH HOLD cursor: escalation logged exactly once');
 $hold->quit;
+settle();
 
 my $after_hold = $ss->psql_session();
 $pooled_pid = backend_pid($after_hold);
@@ -311,6 +356,7 @@ isnt($pooled_pid, $hold_pid,
 is($after_hold->query_safe('SELECT count(*) FROM pg_cursors'),
 	'0', 'WITH HOLD cursor: the next client has no cursors');
 $after_hold->quit;
+settle();
 
 # A cursor without WITH HOLD dies with its transaction and must not escalate.
 my $before_nohold = $ss->log_count($hold_re);
@@ -322,11 +368,13 @@ $nohold->query_safe('BEGIN; DECLARE c_nohold CURSOR FOR SELECT 1; COMMIT');
 $ss->log_barrier($nohold);
 is($ss->log_count($hold_re), $before_nohold, 'plain cursor did not escalate');
 $nohold->quit;
+settle();
 
 my $after_nohold = $ss->psql_session();
 is(backend_pid($after_nohold), $pooled_pid,
 	'plain cursor left the backend in the pool');
 $after_nohold->quit;
+settle();
 
 #
 # The four above are the ones this test was written for.  The rest already
@@ -392,6 +440,7 @@ $pooled_pid = dedicates(
 #     not carried across a handover, so setting it costs the pool the backend.
 #
 $ss->reload_setting('polar_ss_dedicated_guc_names', 'statement_timeout');
+settle();
 
 $pooled_pid = dedicates(
 	'guc in polar_ss_dedicated_guc_names',
@@ -424,6 +473,7 @@ is($ss->log_count($ext_re), $before_warm,
 	'dedicated extension: nothing escalates while the list is empty');
 my $ext_w_pid = backend_pid($ext_w);
 $ext_w->quit;
+settle();
 
 # 12b. Warm backend, held across the reload so reload_setting()'s connections
 #      go elsewhere.  The next command must escalate without calling the
@@ -441,6 +491,7 @@ is($ss->wait_log_count($ext_re, $before_hit + 1), $before_hit + 1,
 	'dedicated extension: escalation logged before the next command');
 $ext_a->query_safe('ROLLBACK');
 $_->quit foreach ($ext_a, @ext_a_others);
+settle();
 
 # One transaction, so the pid read is the backend that resolves.
 my $ext_b = $ss->psql_session();
@@ -456,22 +507,26 @@ is($ss->wait_log_count($ext_re, $before_miss + 1), $before_miss + 1,
 	'dedicated extension: escalation logged on first resolution');
 $ext_b->query_safe('COMMIT');
 $ext_b->quit;
+settle();
 
 my $ext_c = $ss->psql_session();
 isnt(backend_pid($ext_c), $ext_b_pid,
 	'dedicated extension: that backend left the pool too');
 $ext_c->quit;
+settle();
 
 # 12d. Empty list: neither a first resolution nor a warm backend escalates,
 #      so the checks above are not passing vacuously.  The flag is never
 #      cleared, hence clients that arrive after the reload.
 $ss->reload_setting('polar_ss_dedicated_extension_names', '');
+settle();
 
 my $before_off = $ss->log_count($ext_re);
 my $ext_d = $ss->psql_session();
 my $ext_d_pid = backend_pid($ext_d);
 $ext_d->query_safe('SELECT polar_node_type()');
 $ext_d->quit;
+settle();
 
 my $ext_e = $ss->psql_session();
 is(backend_pid($ext_e), $ext_d_pid,
@@ -481,6 +536,7 @@ $ss->log_barrier($ext_e);
 is($ss->log_count($ext_re), $before_off,
 	'dedicated extension: and escalates on neither');
 $ext_e->quit;
+settle();
 
 # 12e. Library reached only through the type cache: array_eq() calls
 #      hstore's equality via its cached FmgrInfo.  hstore has no _PG_init(),
@@ -497,6 +553,7 @@ $hs_w->query_safe(
 	    VALUES (ARRAY['x=>1'::hstore], ARRAY['x=>2'::hstore])});
 $hs_w->query_safe('SELECT a = b FROM hs_probe');
 $hs_w->quit;
+settle();
 
 my ($hs_a, @hs_a_others) = $ss->hold_backend($hs_w_pid);
 is(backend_pid($hs_a), $hs_w_pid,
@@ -528,6 +585,13 @@ my $policy_re =
   qr/polar shared server set dedicated from polar_ss_session_schedule_policy/;
 $ss->reload_setting('polar_ss_session_schedule_policy', 'dedicated');
 
+# reload_setting()'s own connections were dedicated too, and their lines can
+# still be on the way.  A marker logged after they answered lands behind them,
+# and so does the barrier session's own escalation.
+my $pol_barrier = $ss->psql_session();
+$ss->log_barrier($pol_barrier);
+$pol_barrier->quit;
+
 my $before_policy = $ss->log_count($policy_re);
 my $pol_a = $ss->psql_session();
 my $pol_a_pid = backend_pid($pol_a);
@@ -550,8 +614,13 @@ my $dbuser_re =
   qr{polar shared server set dedicated from dedicated dbuser 'postgres/\*'};
 $ss->reload_setting('polar_ss_dedicated_dbuser_names', q{"postgres/*"});
 
-# Counted after the reload: reload_setting() connects to read the new value
-# back, and that connection already matches.
+# Counted after the reload and a barrier: reload_setting() connects to read the
+# new value back, that connection already matches, and its line can still be
+# on the way.
+my $dbu_barrier = $ss->psql_session();
+$ss->log_barrier($dbu_barrier);
+$dbu_barrier->quit;
+
 my $before_dbuser = $ss->log_count($dbuser_re);
 
 my $dbu_a = $ss->psql_session();
@@ -571,6 +640,7 @@ $dbu_b->quit;
 is($node->safe_psql('postgres', 'SELECT 1'), '1', 'node is still up');
 $ss->assert_clean_log();
 
+$watcher->quit;
 $node->stop;
 
 done_testing();
