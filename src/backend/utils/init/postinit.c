@@ -62,6 +62,7 @@
 #include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/pg_locale.h"
+#include "utils/plancache.h"
 #include "utils/portal.h"
 #include "utils/ps_status.h"
 #include "utils/snapmgr.h"
@@ -1454,11 +1455,19 @@ ShutdownPostgres(int code, Datum arg)
 
 	/*
 	 * The dispatcher frees the session's memory once this process is gone,
-	 * and must not find a context of this process in it.  Terminate does the
-	 * same before answering.
+	 * and must not find a context of this process in it, nor a pointer into
+	 * one.  Terminate does the same before answering.  The unnamed statement
+	 * stays in this process's memory until the backend leaves the session,
+	 * which a transaction block prevents.
 	 */
 	if (IS_POLAR_SESSION_SHARED())
+	{
+		CachedPlanSource *psrc = POLAR_SESSION(unnamed_stmt_psrc);
+
+		if (psrc != NULL && !psrc->polar_on_session_context)
+			POLAR_SESSION(unnamed_stmt_psrc) = NULL;
 		polar_delete_local_memory_context(polar_session()->memory_context);
+	}
 
 	/*
 	 * Shared Server exit callback function that must be called before release

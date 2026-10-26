@@ -2268,7 +2268,7 @@ _SPI_prepare_plan(const char *src, SPIPlanPtr plan)
 		plansource = CreateCachedPlan(parsetree,
 									  src,
 									  CreateCommandTag(parsetree->stmt),
-									  false);
+									  false, NULL);
 
 		/*
 		 * Parameter datatypes are driven by parserSetup hook if provided,
@@ -3255,7 +3255,7 @@ _SPI_save_plan(SPIPlanPtr plan)
 		CachedPlanSource *plansource = (CachedPlanSource *) lfirst(lc);
 		CachedPlanSource *newsource;
 
-		newsource = CopyCachedPlan(plansource);
+		newsource = CopyCachedPlan(plansource, NULL);
 		newplan->plancache_list = lappend(newplan->plancache_list, newsource);
 	}
 

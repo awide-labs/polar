@@ -192,8 +192,12 @@ static bool ignore_till_sync = false;
  * If an unnamed prepared statement exists, it's stored here.
  * We keep it separate from the hashtable kept by commands/prepare.c
  * in order to reduce overhead for short-lived queries.
+ *
+ * Shared Server: the session holds it.  It stays in the memory of the backend
+ * that parsed it until that backend leaves the session, which moves it into
+ * session memory for the next one (polar_move_unnamed_stmt()).
  */
-static CachedPlanSource *unnamed_stmt_psrc = NULL;
+#define unnamed_stmt_psrc	POLAR_SESSION(unnamed_stmt_psrc)
 
 /* assorted command-line switches */
 static const char *userDoption = NULL;	/* -D switch */
@@ -273,6 +277,9 @@ static void exec_px_query(const char *query_string,
 						  const char *serializedQueryDispatchDesc, int serializedQueryDispatchDesclen);
 
 /* POLAR end */
+
+static MemoryContext polar_unnamed_stmt_context(void);
+static void polar_move_unnamed_stmt(void);
 
 /* ----------------------------------------------------------------
  *		routines to obtain user input
@@ -1511,6 +1518,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	List	   *querytree_list;
 	CachedPlanSource *psrc;
 	bool		is_named;
+	MemoryContext raw_context = NULL;
 	bool		save_log_statement_stats = log_statement_stats;
 	char		msec_str[32];
 
@@ -1571,6 +1579,12 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	{
 		/* Unnamed prepared statement --- release any prior unnamed stmt */
 		drop_unnamed_stmt();
+		/* Shared Server: the raw parse tree goes where the move will copy to */
+		if (POLAR_SS_NOT_DEDICATED())
+		{
+			raw_context = polar_unnamed_stmt_context();
+			MemoryContextReset(raw_context);
+		}
 		/* Create context for parsing */
 		unnamed_stmt_context = AllocSetContextCreateExtended(MessageContext,
 															 "unnamed prepared statement",
@@ -1622,7 +1636,8 @@ exec_parse_message(const char *query_string,	/* string to execute */
 		 */
 		psrc = CreateCachedPlan(raw_parse_tree, query_string,
 								CreateCommandTag(raw_parse_tree->stmt),
-								POLAR_SS_NOT_DEDICATED() && is_named);
+								POLAR_SS_NOT_DEDICATED() && is_named,
+								raw_context);
 
 		/*
 		 * Set up a snapshot if parse analysis will need one.
@@ -1654,7 +1669,8 @@ exec_parse_message(const char *query_string,	/* string to execute */
 		raw_parse_tree = NULL;
 		psrc = CreateCachedPlan(raw_parse_tree, query_string,
 								CMDTAG_UNKNOWN,
-								POLAR_SS_NOT_DEDICATED() && is_named);
+								POLAR_SS_NOT_DEDICATED() && is_named,
+								raw_context);
 		querytree_list = NIL;
 	}
 
@@ -3108,6 +3124,44 @@ drop_unnamed_stmt(void)
 		unnamed_stmt_psrc = NULL;
 		DropCachedPlan(psrc);
 	}
+}
+
+/*
+ * Shared Server: the next backend must find the unnamed statement as Parse
+ * left it, not parse its text again under other settings.  It goes into a
+ * context the session keeps: the raw parse tree at Parse, the rest when the
+ * backend leaves.  Each unnamed Parse resets it, so a statement that fits the
+ * first block takes none of the shared allocator's locks.
+ */
+#define POLAR_UNNAMED_STMT_CONTEXT_SIZE	(16 * 1024)
+
+static MemoryContext
+polar_unnamed_stmt_context(void)
+{
+	if (POLAR_SESSION(unnamed_stmt_context) == NULL)
+		POLAR_SESSION(unnamed_stmt_context) =
+			polar_session_alloc_set_context_create(polar_session()->memory_context,
+												   TopMemoryContext,
+												   "unnamed prepared statement",
+												   POLAR_UNNAMED_STMT_CONTEXT_SIZE,
+												   ALLOCSET_DEFAULT_INITSIZE,
+												   ALLOCSET_DEFAULT_MAXSIZE);
+	return POLAR_SESSION(unnamed_stmt_context);
+}
+
+static void
+polar_move_unnamed_stmt(void)
+{
+	CachedPlanSource *psrc = unnamed_stmt_psrc;
+	CachedPlanSource *copy;
+
+	if (psrc == NULL || psrc->polar_on_session_context)
+		return;
+
+	copy = CopyCachedPlan(psrc, polar_unnamed_stmt_context());
+	SaveCachedPlan(copy);
+	unnamed_stmt_psrc = copy;
+	DropCachedPlan(psrc);
 }
 
 
@@ -5019,8 +5073,14 @@ PostgresMain(const char *dbname, const char *username)
 			if (polar_need_switch_session())
 			{
 				/* POLAR: Shared Server */
-				polar_switch_to_session(polar_private_session);
-				pg_write_barrier();
+				if (IS_POLAR_SESSION_SHARED())
+					polar_move_unnamed_stmt();
+				/* the move can dedicate the backend, which then stays */
+				if (polar_need_switch_session())
+				{
+					polar_switch_to_session(polar_private_session);
+					pg_write_barrier();
+				}
 				/* POLAR end */
 			}
 
@@ -5049,6 +5109,10 @@ PostgresMain(const char *dbname, const char *username)
 			 * polar_shared_session
 			 */
 			pg_read_barrier();
+			/* a session left behind holds its entry in its own memory */
+			Assert(unnamed_stmt_psrc == NULL || !IS_POLAR_SESSION_SHARED() ||
+				   unnamed_stmt_psrc->polar_on_session_context ||
+				   polar_current_session == MyProc->polar_shared_session);
 			if (MyProc->polar_shared_session == NULL)
 				polar_switch_to_session(polar_private_session);
 			else if (!polar_switch_to_session(MyProc->polar_shared_session))
@@ -5575,6 +5639,13 @@ PostgresMain(const char *dbname, const char *username)
 						}
 					}
 
+					/* before the session's private contexts go */
+					drop_unnamed_stmt();
+					if (POLAR_SESSION(unnamed_stmt_context))
+					{
+						MemoryContextDelete(POLAR_SESSION(unnamed_stmt_context));
+						POLAR_SESSION(unnamed_stmt_context) = NULL;
+					}
 					polar_delete_local_memory_context(polar_session()->memory_context);
 					current_session->will_close = 1;
 					polar_switch_to_session(polar_private_session);

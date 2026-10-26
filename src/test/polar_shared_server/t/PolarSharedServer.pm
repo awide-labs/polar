@@ -23,7 +23,9 @@ our @EXPORT = qw(
 
 our @EXPORT_OK = qw(
   wire_bind
+  wire_close
   wire_connect
+  wire_describe
   wire_exchange
   wire_execute
   wire_msg
@@ -393,8 +395,10 @@ sub _read_bytes
 }
 
 # Reads up to ReadyForQuery, or to an error that closes the connection
-# instead.  Returns the error and the last notice message, and the rows with
-# their columns joined by '|' and a NULL as an empty one.
+# instead.  Returns the error and the last notice message, the rows with their
+# columns joined by '|' and a NULL as an empty one, the command tag, the
+# parameter types of a ParameterDescription and the name:type columns of a
+# RowDescription.
 sub wire_reply
 {
 	my ($sock) = @_;
@@ -427,6 +431,23 @@ sub wire_reply
 			}
 			push @{ $res{rows} }, join('|', @cols);
 		}
+		elsif ($type eq 'C')
+		{
+			($res{tag}) = unpack('Z*', $body);
+		}
+		elsif ($type eq 't')
+		{
+			my (undef, @types) = unpack('n N*', $body);
+
+			$res{params} = join(',', @types);
+		}
+		elsif ($type eq 'T')
+		{
+			my (undef, %types) = unpack('n (Z* x6 N x8)*', $body);
+
+			$res{columns} =
+			  join(',', map { "$_:$types{$_}" } sort keys %types);
+		}
 		return \%res if $type eq 'Z';
 	}
 }
@@ -447,10 +468,12 @@ sub wire_msg
 }
 
 # These address the unnamed statement and the unnamed portal.
-sub wire_parse   { return wire_msg('P', "\0$_[0]\0" . pack('n', 0)); }
-sub wire_execute { return wire_msg('E', "\0" . pack('N', 0)); }
-sub wire_sync    { return wire_msg('S', ''); }
-sub wire_query   { return wire_msg('Q', "$_[0]\0"); }
+sub wire_parse    { return wire_msg('P', "\0$_[0]\0" . pack('n', 0)); }
+sub wire_describe { return wire_msg('D', "S\0"); }
+sub wire_close    { return wire_msg('C', "S\0"); }
+sub wire_execute  { return wire_msg('E', "\0" . pack('N', 0)); }
+sub wire_sync     { return wire_msg('S', ''); }
+sub wire_query    { return wire_msg('Q', "$_[0]\0"); }
 
 sub wire_bind
 {

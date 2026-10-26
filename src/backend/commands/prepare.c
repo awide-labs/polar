@@ -97,7 +97,7 @@ PrepareQuery(ParseState *pstate, PrepareStmt *stmt,
 	 */
 	plansource = CreateCachedPlan(rawstmt, pstate->p_sourcetext,
 								  CreateCommandTag(stmt->query),
-								  POLAR_SS_NOT_DEDICATED());
+								  POLAR_SS_NOT_DEDICATED(), NULL);
 
 	/* Transform list of TypeNames to array of type OIDs */
 	nargs = list_length(stmt->argtypes);

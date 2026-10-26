@@ -42,6 +42,11 @@ typedef struct PolarSessionInfo
 	/* parepared statement, from prepare.c, postgres.c */
 	struct HTAB *m_prepared_queries;
 
+	/* unnamed prepared statement, from postgres.c */
+	struct CachedPlanSource *m_unnamed_stmt_psrc;
+	/* the context that holds it between backends, from postgres.c */
+	MemoryContext m_unnamed_stmt_context;
+
 	/* portal, from portalmem.c */
 	/* struct PolarSessionPortalMem *portalmem; */
 
