@@ -810,7 +810,15 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 		ELOG_PSS(DEBUG5, "%p is_backend_error  %d,%d", 
 			client, client->session ? client->session->id : -1, 
 				client->session ? client->session->session_id : -1);
-		PT_WAIT_UNTIL(&client->pt, pg_atomic_read_u32(&client->session->is_shared_backend_exit) == 1);
+
+		/*
+		 * Only a backend running the session marks its exit; one bound to it
+		 * before switching in or after switching out never does.  Its socket
+		 * closes only at exit, so it is gone either way.
+		 */
+		if (pg_atomic_read_u32(&client->session->status) == PSSE_ACTIVE &&
+			client->session->current_pid == client->backend->backend_pid)
+			PT_WAIT_UNTIL(&client->pt, pg_atomic_read_u32(&client->session->is_shared_backend_exit) == 1);
 		backend_channel_hangout(client->backend);
 		Assert(NULL == client->backend);
 		/* drop all remaining client input */

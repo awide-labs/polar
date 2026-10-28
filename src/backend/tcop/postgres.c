@@ -5663,11 +5663,7 @@ PostgresMain(const char *dbname, const char *username)
 					 * already.  Exit, which drops them unread.
 					 */
 					if (session_unrestored)
-					{
-						/* the dispatcher waits for it to close the client */
-						pg_atomic_write_u32(&current_session->is_shared_backend_exit, 1);
 						polar_session_guc_report_unrestored();
-					}
 
 					pq_putemptymessage('X');
 					pq_flush();

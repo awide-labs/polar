@@ -280,6 +280,19 @@ sub wait_for_in_session
 	return $got;
 }
 
+# Whether process $pid is gone, which it is once the postmaster reaped it.
+sub wait_gone
+{
+	my ($self, $pid) = @_;
+
+	foreach my $i (1 .. $poll_tries)
+	{
+		return 1 unless kill(0, $pid);
+		usleep($poll_delay);
+	}
+	return 0;
+}
+
 # Which backend a client that does nothing special is served by right now.
 # Ask again after anything that dedicates a backend: that one is out of the
 # pool for good, and the pool then settles on a different one.
