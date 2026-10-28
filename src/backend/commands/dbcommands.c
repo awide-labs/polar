@@ -1680,6 +1680,10 @@ dropdb(const char *dbname, bool missing_ok, bool force)
 	 * Check for other backends in the target database.  (Because we hold the
 	 * database lock, no new ones can start after this.)
 	 *
+	 * Except a session on a pooled backend already in the database, which
+	 * takes no lock.  CountOtherDBBackends() succeeds only once no such
+	 * backend is left.
+	 *
 	 * As in CREATE DATABASE, check this after other error conditions.
 	 */
 	if (CountOtherDBBackends(db_id, &notherbackends, &npreparedxacts))
@@ -2006,6 +2010,10 @@ movedb(const char *dbname, const char *tblspcname)
 	/*
 	 * Check for other backends in the target database.  (Because we hold the
 	 * database lock, no new ones can start after this.)
+	 *
+	 * Except a session on a pooled backend already in the database, which
+	 * takes no lock.  CountOtherDBBackends() succeeds only once no such
+	 * backend is left.
 	 *
 	 * As in CREATE DATABASE, check this after other error conditions.
 	 */

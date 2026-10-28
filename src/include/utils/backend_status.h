@@ -338,6 +338,8 @@ extern void pgstat_bestart(void);
 extern void polar_pgstat_beshutdown(int id);	/* POLAR: Shared Server */
 extern void polar_pgstat_report_session_backend(void);
 extern int	polar_pgstat_get_backend_pid(PgBackendStatus *beentry);
+extern struct Bitmapset *polar_pgstat_get_db_sessions(Oid databaseId);
+extern bool polar_pgstat_session_in_db(int id, Oid databaseId);
 
 extern void pgstat_clear_backend_activity_snapshot(void);
 

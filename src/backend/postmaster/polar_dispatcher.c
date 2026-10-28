@@ -29,6 +29,7 @@
 #include "storage/sinvaladt.h"
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
+#include "utils/faultinjector.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
@@ -133,6 +134,10 @@ PolarDispatcherSISeg *polar_my_dispatcher_siseg_buffer = NULL;
 
 static char terminate_message[5] = {'X', 0, 0, 0, 4};
 #define terminate_message_len (5)
+
+/* die()'s ErrorResponse fields; the string's own NUL ends the list */
+static const char termination_fields[] = "SFATAL\0VFATAL\0C57P01\0"
+	"Mterminating connection due to administrator command\0";
 
 static dsa_area *area = NULL;
 
@@ -942,6 +947,34 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	}
 
 	Assert(NULL == client->backend);
+
+	/*
+	 * Tell a terminated client why, as die() does: after everything the
+	 * session owed it, through the writer that waits out a full socket.
+	 */
+	if (client->is_signal_terminating && !client->is_write_finished)
+	{
+		uint32		len = pg_hton32(4 + sizeof(termination_fields));
+
+		Assert(client->buf_size >= 5 + sizeof(termination_fields));
+		client->buf[0] = 'E';
+		memcpy(client->buf + 1, &len, sizeof(len));
+		memcpy(client->buf + 5, termination_fields, sizeof(termination_fields));
+		client->rx_pos = client->tx_size = 5 + sizeof(termination_fields);
+		client->tx_pos = 0;
+
+		/* a backend freed while the write waits must not take the client */
+		if (!list_empty(&client->pending_list_node))
+		{
+			list_del_init(&client->pending_list_node);
+			client->pool->n_pending_clients -= 1;
+			client->pool->dispatcher->proc->n_pending_clients -= 1;
+		}
+
+		/* a client that is gone does without */
+		PT_WAIT_THREAD(&client->pt, client_channel_write_self(client));
+	}
+
 	client_channel_hangout(client);
 
 	PT_END(&client->pt);
@@ -1071,7 +1104,23 @@ PT_THREAD(fiber_backend_main(BackendChannel* backend, ScheduleSource schedule_so
 		}
 		memcpy(&msg_len, msg + 5, sizeof(msg_len));
 		backend->backend_pid = pg_ntoh32(msg_len);
-		backend->backend_proc = BackendPidGetProc(backend->backend_pid);
+
+		SIMPLE_FAULT_INJECTOR("polar_ss_mark_pooled_locking");
+
+		/*
+		 * Found and marked under one hold of ProcArrayLock: a backend leaves
+		 * the ProcArray, under the lock, before its PGPROC can go to another
+		 * process, which must not get the mark.  Held shared, the lock orders
+		 * neither this store nor those to polar_shared_session against
+		 * CountOtherDBBackends().  A stale value only makes it count more,
+		 * except that a session not started yet can go unseen and end with
+		 * its backend, as after the last scan.
+		 */
+		LWLockAcquire(ProcArrayLock, LW_SHARED);
+		backend->backend_proc = BackendPidGetProcWithLock(backend->backend_pid);
+		if (backend->backend_proc)
+			backend->backend_proc->polar_is_pooled_backend = true;
+		LWLockRelease(ProcArrayLock);
 		backend->handshake_response_pid_pos = (backend->handshake_response + (msg + 5 - source));
 		backend->handshake_response_key_pos = (backend->handshake_response + (msg + 9 - source));
 	}
@@ -2421,16 +2470,10 @@ check_session_signal()
 		{
 			int kill_result;
 			if (session->signal > __SIGRTMAX)
-				kill_result = SendProcSignal(session->current_pid, 
+				kill_result = SendProcSignal(session->current_pid,
 					session->signal - __SIGRTMAX, InvalidBackendId);
 			else
-			{
-#ifdef HAVE_SETSID
-				kill_result = kill(-session->current_pid, session->signal);
-#else
-				kill_result = kill(session->current_pid, session->signal);
-#endif
-			}
+				kill_result = polar_ss_kill(session->current_pid, session->signal);
 			session->signal = -1;
 			if (kill_result)
 				ereport(WARNING,
@@ -2445,19 +2488,44 @@ check_session_signal()
 			else if (session->signal == SIGTERM)
 			{
 				ClientChannel *client = session->info->client;
+				BackendChannel *backend = client->backend;
 
 				session->signal = -1;
-				SpinLockRelease(&session->holding_lock);
 
 				/* already ending on its Terminate or an earlier signal */
 				if (client->is_terminating || client->is_signal_terminating)
+				{
+					SpinLockRelease(&session->holding_lock);
 					continue;
+				}
 
 				/*
-				 * Idle does not mean unbound: a backend may not have switched
-				 * in yet, or have switched out with output still pending.
-				 * The epilogue sends it a Terminate as for a client EOF.
+				 * Idle does not mean unbound.  A bound backend that has not
+				 * finished the client's last command has it unread in its
+				 * socket: terminate the backend, as for an active session,
+				 * so that the command never runs.  Its FATAL reaches the
+				 * client and its exit ends the session, so nothing is added
+				 * here.  One that has finished everything gets a Terminate
+				 * from the epilogue as for a client EOF.  The counters say
+				 * which, not backend_is_ready: the backend counts a command
+				 * finished before it leaves the session, while the flag
+				 * waits for its ReadyForQuery to be read.
 				 */
+				if (backend != NULL &&
+					client->received_command_count !=
+					pg_atomic_read_u64(&session->finished_command_count))
+				{
+					int			kill_result;
+
+					kill_result = polar_ss_kill(backend->backend_pid, SIGTERM);
+					SpinLockRelease(&session->holding_lock);
+					if (kill_result)
+						ereport(WARNING,
+								(errmsg("could not send signal to process %d: %m",
+										backend->backend_pid)));
+					continue;
+				}
+				SpinLockRelease(&session->holding_lock);
 				client->is_signal_terminating = true;
 				fiber_client_main(client, CLIENT_TERMINATING);
 				continue;

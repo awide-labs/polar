@@ -15,6 +15,9 @@
 #define POLAR_SESSION_CONTEXT_H
 
 #include "postgres.h"
+
+#include <signal.h>
+
 #include "lib/ilist.h"
 #include "storage/lwlock.h"
 #include "storage/s_lock.h"
@@ -205,6 +208,20 @@ extern void polar_session_id_free(int id);
 extern bool polar_set_dedicate_from_oom(MemoryContext context);
 extern bool polar_get_local_memory_context(MemoryContext context);
 extern void polar_delete_local_memory_context(MemoryContext context);
+
+/*
+ * Signals a backend by process group where setsid() is available, as
+ * pg_signal_backend() does.  Returns kill()'s result.
+ */
+static inline int
+polar_ss_kill(int pid, int sig)
+{
+#ifdef HAVE_SETSID
+	return kill(-pid, sig);
+#else
+	return kill(pid, sig);
+#endif
+}
 
 struct config_generic;
 

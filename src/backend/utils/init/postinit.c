@@ -74,6 +74,7 @@
 #include "storage/polar_rsc.h"
 #include "storage/polar_session_context.h"
 #include "postmaster/polar_dispatcher.h"
+#include "utils/faultinjector.h"
 
 /* POLAR: GUC */
 bool		polar_apply_global_guc_for_super;
@@ -1657,9 +1658,11 @@ polar_session_info_init(PolarSessionContext *session, PolarSessionContext *old_s
 
 	if (!session->info->is_inited)
 	{
-		pgstat_bestart();
-
+		/* before pgstat_bestart() lists the session for FORCE to check */
 		session->info->roleid = GetSessionUserId();
+		pgstat_bestart();
+		SIMPLE_FAULT_INJECTOR("polar_ss_session_slot_published");
+
 		ELOG_PSS(DEBUG1, "polar_session_info_init session %p, %d",
 				 session, session->session_id);
 	}

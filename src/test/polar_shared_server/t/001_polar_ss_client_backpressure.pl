@@ -21,11 +21,12 @@
 #  7. the same on a pooled backend;
 #  8. mid COPY FROM STDIN, with neither CopyDone nor CopyFail.
 #
-# pg_terminate_backend() of an idle session must close it once it has been
-# answered, also while the session is bound to a backend not running it:
+# pg_terminate_backend() of an idle session must close it, also while the
+# session is bound to a backend not running it:
 #
-#  9. a slow reader's, whose backend has left it;
-#  10. one whose backend has not switched to it yet.
+#  9. a slow reader's, whose backend has left it: once it has been answered;
+#  10. one whose backend has not switched to it yet: with the statement
+#      unanswered, as the backend is terminated before it reads it.
 
 use strict;
 use warnings;
@@ -458,7 +459,8 @@ check_terminated($sock, 'slow_terminated', $sid);
 #
 # 10. A database of its own has a pool of its own, whose one backend is
 #     stopped.  The dispatcher reads the statement before the killer's, and
-#     binds the session to that backend.
+#     binds the session to that backend, which is then terminated with the
+#     statement unread.
 #
 $node->safe_psql('postgres', 'CREATE DATABASE unswitched');
 ($sock, $sid) = raw_named_session('unswitched', 'unswitched');
@@ -472,7 +474,18 @@ kill 'STOP', $backend;
 syswrite($sock, fe_query('SELECT 42')) or die "could not send the query: $!";
 terminate_session('unswitched', $sid);
 kill 'CONT', $backend;
-check_terminated($sock, 'unswitched', $sid);
+my $res = pump($sock, '');
+is($res->{count}{D} // 0, 0, 'unswitched: the statement was not answered');
+like(
+	$res->{errors},
+	qr/terminating connection/,
+	'unswitched: the FATAL arrived');
+ok($res->{closed}, 'unswitched: then the server closed the connection');
+is( $ss->wait_for(
+		"SELECT count(*) FROM pg_stat_activity WHERE pid = $sid", '0'),
+	'0',
+	'unswitched: the session was released');
+close($sock);
 
 #
 # 11. No crashes.

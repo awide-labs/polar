@@ -35,6 +35,7 @@
 #include "tcop/tcopprot.h"
 
 /* POLAR: Shared Server */
+#include "nodes/bitmapset.h"
 #include "postmaster/polar_dispatcher.h"
 #include "storage/polar_session_context.h"
 
@@ -539,7 +540,11 @@ pgstat_beshutdown_hook(int code, Datum arg)
 {
 	volatile PgBackendStatus *beentry = MyBEEntry;
 
-	/* POLAR: Shared Server - use session's backend status entry */
+	/*
+	 * Use session's backend status entry.  Cleared before ProcKill, so
+	 * CountOtherDBBackends() loses the session here; it stays bound to this
+	 * backend, and its client is closed after the exit.
+	 */
 	if (IS_POLAR_SESSION_SHARED())
 		beentry = &BackendStatusArray[polar_session()->id + NumBackendStatSlots_base];
 
@@ -616,6 +621,65 @@ polar_pgstat_get_backend_pid(PgBackendStatus *beentry)
 	if (polar_is_session_id(beentry->st_procpid))
 		return polar_get_session_backend_pid(beentry->st_procpid);
 	return beentry->st_procpid;
+}
+
+/* The session in slot id and its database */
+static void
+polar_pgstat_read_session(int id, int *pid, Oid *dbid)
+{
+	volatile PgBackendStatus *beentry =
+		&BackendStatusArray[id + NumBackendStatSlots_base];
+
+	for (;;)
+	{
+		int			before_changecount;
+		int			after_changecount;
+
+		pgstat_begin_read_activity(beentry, before_changecount);
+		*pid = beentry->st_procpid;
+		*dbid = beentry->st_databaseid;
+		pgstat_end_read_activity(beentry, after_changecount);
+
+		if (pgstat_read_activity_complete(before_changecount,
+										  after_changecount))
+			break;
+
+		CHECK_FOR_INTERRUPTS();
+	}
+}
+
+/*
+ * The slot ids of the sessions in a database, other than the caller's.  A
+ * session keeps its slot while it runs on no backend.
+ */
+Bitmapset *
+polar_pgstat_get_db_sessions(Oid databaseId)
+{
+	Bitmapset  *result = NULL;
+	int			id;
+
+	for (id = 0; id < MaxPolarSessions; id++)
+	{
+		int			pid;
+		Oid			dbid;
+
+		polar_pgstat_read_session(id, &pid, &dbid);
+		if (pid != 0 && pid != MySessionPid && dbid == databaseId)
+			result = bms_add_member(result, id);
+	}
+
+	return result;
+}
+
+/* Whether slot id still holds a session in the database */
+bool
+polar_pgstat_session_in_db(int id, Oid databaseId)
+{
+	int			pid;
+	Oid			dbid;
+
+	polar_pgstat_read_session(id, &pid, &dbid);
+	return pid != 0 && dbid == databaseId;
 }
 
 /*

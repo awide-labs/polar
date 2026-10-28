@@ -341,6 +341,8 @@ struct PGPROC
 
 	/* POLAR: Shared Server */
 	bool		isPolarDispatcher;	/* true if polar dispatcher worker */
+	/* Backend is in a dispatcher's pool; set by the dispatcher */
+	volatile bool polar_is_pooled_backend;
 	/* Backend is bound to 1 session and serves only that session */
 	volatile bool polar_is_backend_dedicated;
 	struct PolarSessionContext *volatile polar_shared_session;

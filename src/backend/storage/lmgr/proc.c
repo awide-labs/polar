@@ -467,6 +467,7 @@ InitProcess(void)
 
 	/* POLAR: Shared Server */
 	MyProc->isPolarDispatcher = IsPolarDispatcher;
+	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
 	MyProc->polar_session_pid = MyProcPid;
@@ -679,6 +680,7 @@ InitAuxiliaryProcess(void)
 
 	/* POLAR: Shared Server */
 	MyProc->isPolarDispatcher = IsPolarDispatcher;
+	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
 	MyProc->polar_session_pid = MyProcPid;

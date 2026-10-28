@@ -177,13 +177,7 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 			ret = SendProcSignal(session->current_pid, sig - __SIGRTMAX, InvalidBackendId);
 		}
 		else
-		{
-#ifdef HAVE_SETSID
-			ret = (kill(-session->current_pid, sig) == 0);
-#else
-			ret = (kill(session->current_pid, sig) == 0);
-#endif
-		}
+			ret = (polar_ss_kill(session->current_pid, sig) == 0);
 		SpinLockRelease(&session->holding_lock);
 		ELOG_PSS(LOG, "polar_send_signal active %d %d, %d", pid, session->current_pid, sig);
 		return ret;

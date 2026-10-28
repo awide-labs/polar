@@ -93,6 +93,7 @@
 #include "libpq/polar_network_stats.h"
 #include "postmaster/syslogger.h"
 #include "storage/polar_session_context.h"
+#include "utils/faultinjector.h"
 
 /* POLAR px */
 #include "px/px_vars.h"
@@ -5080,6 +5081,7 @@ PostgresMain(const char *dbname, const char *username)
 				{
 					polar_switch_to_session(polar_private_session);
 					pg_write_barrier();
+					SIMPLE_FAULT_INJECTOR("polar_ss_left_session");
 				}
 				/* POLAR end */
 			}
