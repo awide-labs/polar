@@ -301,6 +301,12 @@ shmem_exit(int code)
 	LWLockReleaseAll();
 
 	/*
+	 * Likewise a session's switch lock, which others would spin on while the
+	 * callbacks run.
+	 */
+	polar_release_switch_lock();
+
+	/*
 	 * Call before_shmem_exit callbacks.
 	 *
 	 * These should be things that need most of the system to still be up and

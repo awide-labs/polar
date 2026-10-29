@@ -3526,6 +3526,7 @@ ProcessInterrupts(void)
 		ProcDiePending = false;
 		QueryCancelPending = false; /* ProcDie trumps QueryCancel */
 		LockErrorCleanup();
+		SIMPLE_FAULT_INJECTOR("polar_proc_die_processing");
 		/* As in quickdie, don't risk sending to client during auth */
 		if (ClientAuthInProgress && whereToSendOutput == DestRemote)
 			whereToSendOutput = DestNone;

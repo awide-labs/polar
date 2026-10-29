@@ -164,6 +164,7 @@ extern void polar_private_session_initialize(void);
 extern void polar_session_info_init(struct PolarSessionContext *session, PolarSessionContext *old_session);
 extern bool polar_need_switch_session(void);
 extern bool polar_switch_to_session(PolarSessionContext *session);
+extern void polar_release_switch_lock(void);
 extern bool polar_get_session_roleid(int pid, Oid *roleid, int *cancel_key);
 extern bool polar_send_signal(int pid, int *cancelAuthCode, int sig);
 extern bool polar_is_session_id(int id);

@@ -38,6 +38,12 @@ PolarSessionContext *polar_private_session = NULL;
 /* Set while a backend leaving a shared session restores its own settings */
 bool		polar_restoring_backend_gucs = false;
 
+/*
+ * The session lock polar_switch_to_session() holds.  A FATAL under it skips
+ * PG_CATCH, so shmem_exit() releases it through polar_release_switch_lock().
+ */
+static slock_t *held_switch_lock = NULL;
+
 static Bitmapset *session_id_bitmapset = NULL;
 PolarSessionContext *polar_session_contexts = NULL;
 
@@ -698,6 +704,8 @@ polar_switch_to_session(PolarSessionContext *session)
 	if (polar_current_session != session)
 	{
 		PolarSessionContext *old_session = polar_current_session;
+		slock_t    *lock = old_session->is_shared ?
+			&old_session->holding_lock : &session->holding_lock;
 
 		ELOG_PSS(DEBUG1, "polar_switch_to_session %p->%p, %d->%d, ntrans:%lu->%lu",
 				 old_session, session,
@@ -707,27 +715,46 @@ polar_switch_to_session(PolarSessionContext *session)
 
 		PG_TRY();
 		{
-			if (old_session->is_shared)
-				SpinLockAcquire(&old_session->holding_lock);
-			else
-				SpinLockAcquire(&session->holding_lock);
+			/*
+			 * No interrupt may be pending once the lock is held, so that a
+			 * cancel sent to the session being left is raised before it is
+			 * left.  It is raised without the lock: a FATAL is reported to a
+			 * client that may not be reading, while signallers spin.
+			 */
+			for (;;)
+			{
+				SpinLockAcquire(lock);
+				held_switch_lock = lock;
 
-			CHECK_FOR_INTERRUPTS();
+				/*
+				 * Inside the lock on purpose: t/018 holds a backend here to
+				 * test exiting with it held.  A hold past the stuck-spinlock
+				 * timeout, about two minutes, PANICs whoever spins on it.
+				 */
+				SIMPLE_FAULT_INJECTOR("polar_ss_switch_locked");
+
+				if (!INTERRUPTS_PENDING_CONDITION() ||
+					!INTERRUPTS_CAN_BE_PROCESSED())
+					break;
+
+				polar_release_switch_lock();
+				CHECK_FOR_INTERRUPTS();
+			}
 
 			if (old_session->is_shared)
 			{
-				bool		restored;
+				bool		restored PG_USED_FOR_ASSERTS_ONLY;
 
+				/*
+				 * It fails only if a copy into the session's memory returns
+				 * NULL, which MemoryContextAlloc() never does.
+				 */
 				polar_restoring_backend_gucs = true;
 				restored = old_session->will_close ||
 					polar_session_guc_restore(old_session, false);
 				polar_restoring_backend_gucs = false;
+				Assert(restored);
 
-				if (!restored)
-				{
-					SpinLockRelease(&old_session->holding_lock);
-					return true;
-				}
 				session->current_pid = -1;
 				MySessionPid = MyProcPid;
 				MyProc->polar_session_pid = MySessionPid;
@@ -773,18 +800,12 @@ polar_switch_to_session(PolarSessionContext *session)
 				if (session_restored)
 					polar_ss_dedicate_for_preloaded_library();
 			}
-			if (old_session->is_shared)
-				SpinLockRelease(&old_session->holding_lock);
-			else
-				SpinLockRelease(&session->holding_lock);
+			polar_release_switch_lock();
 		}
 		PG_CATCH();
 		{
 			polar_restoring_backend_gucs = false;
-			if (old_session->is_shared)
-				SpinLockRelease(&old_session->holding_lock);
-			else
-				SpinLockRelease(&session->holding_lock);
+			polar_release_switch_lock();
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -792,4 +813,19 @@ polar_switch_to_session(PolarSessionContext *session)
 	}
 
 	return session_restored;
+}
+
+/*
+ * Releases the session lock polar_switch_to_session() holds, if any.
+ */
+void
+polar_release_switch_lock(void)
+{
+	slock_t    *lock = held_switch_lock;
+
+	if (lock != NULL)
+	{
+		held_switch_lock = NULL;
+		SpinLockRelease(lock);
+	}
 }
