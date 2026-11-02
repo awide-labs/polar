@@ -2087,11 +2087,6 @@ client_channel_create(PolarDispatcher* dispatcher, pgsocket client_sock)
 	client->session->info->client_port->gss = (pg_gssinfo *)MemoryContextAllocZero(client->session->memory_context, sizeof(pg_gssinfo));
 #endif
 
-	if (!RandomCancelKey(&client->session->info->cancel_key))
-	{
-		ereport(LOG, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("could not generate random cancel key")));
-		client->session->info->cancel_key = MyCancelKey;
-	}
 	ELOG_PSS(DEBUG1, "client_channel_create %p:%d", client, client->session->session_id);
 	return client;
 }
@@ -3187,6 +3182,7 @@ polar_ss_session_context_shmem_init(void)
 			pg_atomic_init_u32(&polar_session_contexts[i].status, PSSE_RELEASED);
 			pg_atomic_init_u32(&polar_session_contexts[i].is_shared_backend_exit, 0);
 			pg_atomic_init_u64(&polar_session_contexts[i].finished_command_count, 0);
+			SpinLockInit(&polar_session_contexts[i].holding_lock);
 		}
 	}
 }

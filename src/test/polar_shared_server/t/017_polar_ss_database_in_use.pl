@@ -456,13 +456,22 @@ SKIP:
 		q[SELECT wait_until_triggered_fault('polar_ss_session_slot_published', 1)]
 	);
 
+	# The activation holds the session's lock, which FORCE takes to read
+	# the role.
+	$watch->query_safe(
+		q[SELECT inject_fault('polar_ss_get_roleid_locking', 'skip')]);
 	start_force_drop($watch, $dropper, 'd_unset');
-	is(force_held($watch, $dropper),
-		'', 'FORCE: the role of a session just started is checked');
-
-	# Off its backend before FORCE terminates it.
+	$watch->query_safe(
+		q[SELECT wait_until_triggered_fault('polar_ss_get_roleid_locking', 1)]
+	);
 	$watch->query_safe(
 		q[SELECT inject_fault('polar_ss_session_slot_published', 'reset')]);
+	is(force_held($watch, $dropper),
+		'', 'FORCE: the role of a session just started is checked');
+	$watch->query_safe(
+		q[SELECT inject_fault('polar_ss_get_roleid_locking', 'reset')]);
+
+	# Off its backend before FORCE terminates it.
 	$new->query_safe('SELECT 1');
 
 	is(release_force_drop($watch, $dropper),

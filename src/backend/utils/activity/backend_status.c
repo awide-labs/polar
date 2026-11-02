@@ -564,7 +564,8 @@ pgstat_beshutdown_hook(int code, Datum arg)
 }
 
 /*
- * POLAR: Shared Server - shutdown backend status for a specific session slot
+ * Shutdown backend status for a specific session slot.  Called under the
+ * session's spinlock.
  */
 void
 polar_pgstat_beshutdown(int id)
@@ -582,7 +583,6 @@ polar_pgstat_beshutdown(int id)
 	beentry->dispatcher_pid = 0;
 	beentry->saved_guc_count = 0;
 	PGSTAT_END_WRITE_ACTIVITY(beentry);
-	ELOG_PSS(DEBUG1, "polar_pgstat_beshutdown %d", id);
 }
 
 /*

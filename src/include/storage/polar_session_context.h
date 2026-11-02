@@ -102,7 +102,6 @@ typedef struct PolarSessionContext
 	int			signal;
 	int			will_close;
 
-	pg_atomic_uint32 status;
 	pg_atomic_uint32 is_shared_backend_exit;
 	pg_atomic_uint64 finished_command_count;
 
@@ -112,8 +111,16 @@ typedef struct PolarSessionContext
 	 */
 	MemoryContext memory_context;
 
-	slock_t		holding_lock;
 	PolarSessionInfo *info;
+
+	/*
+	 * Last: polar_session_create() resets the fields above, and a shared slot
+	 * keeps these from one session to the next.  A signaller may hold the
+	 * lock while the slot is reused, and finds it released until the new
+	 * session is complete.
+	 */
+	pg_atomic_uint32 status;
+	slock_t		holding_lock;
 } PolarSessionContext;
 
 extern PolarSessionContext *polar_session_contexts;

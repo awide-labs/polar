@@ -28,7 +28,9 @@ our @EXPORT_OK = qw(
   wire_describe
   wire_exchange
   wire_execute
+  wire_login
   wire_msg
+  wire_open
   wire_parse
   wire_query
   wire_reply
@@ -499,16 +501,33 @@ sub wire_bind
 		  . pack('n', 0));
 }
 
-# Logs in to the postgres database, or to the one given as "database".  The
-# startup packet is what the pool is chosen by, so clients with the same
-# options share one.
+# wire_open() and wire_login() in one.
 sub wire_connect
 {
 	my ($node, $user, %startup) = @_;
+
+	return wire_login(wire_open($node), $user, %startup);
+}
+
+# Connects without logging in.  The postmaster passes the socket on to a
+# dispatcher, which creates the client's session, before any startup packet.
+sub wire_open
+{
+	my ($node) = @_;
 	my $sock = IO::Socket::UNIX->new(
 		Type => SOCK_STREAM,
 		Peer => $node->host . '/.s.PGSQL.' . $node->port
 	) or die "could not connect to the node: $!";
+
+	return $sock;
+}
+
+# Logs in to the postgres database, or to the one given as "database".  The
+# startup packet is what the pool is chosen by, so clients with the same
+# options share one.
+sub wire_login
+{
+	my ($sock, $user, %startup) = @_;
 
 	$startup{database} //= 'postgres';
 	my $packet =

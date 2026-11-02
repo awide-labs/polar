@@ -23,6 +23,7 @@
 #include "pgstat.h"
 #include "miscadmin.h"
 #include "postmaster/polar_dispatcher.h"
+#include "postmaster/postmaster.h"
 #include "nodes/bitmapset.h"
 #include "access/xact.h"
 #include "storage/proc.h"
@@ -99,13 +100,20 @@ polar_session_create(bool is_shared)
 		Assert(mctx != NULL);
 		session = &polar_session_contexts[id];
 		Assert(pg_atomic_read_u32(&session->status) == PSSE_RELEASED);
-		memset(session, 0, sizeof(PolarSessionContext));
+		memset(session, 0, offsetof(PolarSessionContext, status));
 
 		session->id = id;
 		session->session_id = POLAR_MAX_PROCESS_COUNT + id;
 
 		session->info = polar_session_info_create(mctx);
 		session->info->id = id;
+		if (!RandomCancelKey(&session->info->cancel_key))
+		{
+			ereport(LOG,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("could not generate random cancel key")));
+			session->info->cancel_key = MyCancelKey;
+		}
 	}
 	else
 	{
@@ -116,6 +124,7 @@ polar_session_create(bool is_shared)
 			mctx = TopMemoryContext;
 		session = (PolarSessionContext *) malloc(sizeof(PolarSessionContext));
 		memset(session, 0, sizeof(PolarSessionContext));
+		SpinLockInit(&session->holding_lock);
 		session->id = -1;
 		session->session_id = MyProcPid;
 
@@ -124,14 +133,26 @@ polar_session_create(bool is_shared)
 
 	}
 
-	pg_atomic_write_u32(&session->status, PSSE_IDLE);
 	pg_atomic_write_u32(&session->is_shared_backend_exit, 0);
 	pg_atomic_write_u64(&session->finished_command_count, 0);
 
 	session->is_shared = is_shared;
 	session->memory_context = mctx;
 	session->current_pid = MyProcPid;
-	SpinLockInit(&session->holding_lock);
+
+	/*
+	 * A signaller passes over a released slot and matches a session by its
+	 * key: a shared session becomes idle only once it has one.
+	 */
+	if (is_shared)
+	{
+		SIMPLE_FAULT_INJECTOR("polar_ss_session_create_locking");
+		SpinLockAcquire(&session->holding_lock);
+		pg_atomic_write_u32(&session->status, PSSE_IDLE);
+		SpinLockRelease(&session->holding_lock);
+	}
+	else
+		pg_atomic_write_u32(&session->status, PSSE_IDLE);
 	return session;
 }
 
@@ -141,13 +162,23 @@ polar_session_delete(PolarSessionContext *session)
 	if (session->is_shared)
 	{
 		polar_session_id_free(session->id);
+
+		/*
+		 * A signaller holding the lock is done with info and signal before
+		 * they go, and one taking it once pg_stat_activity has dropped the
+		 * session finds the slot released.
+		 */
+		SpinLockAcquire(&session->holding_lock);
 		polar_pgstat_beshutdown(session->id);
-		MemoryContextDelete(session->memory_context);
 		pg_atomic_write_u32(&session->status, PSSE_RELEASED);
 		session->session_id = 0;
 		session->info = NULL;
-		session->memory_context = NULL;
 		session->signal = -1;
+		SpinLockRelease(&session->holding_lock);
+		ELOG_PSS(DEBUG1, "polar_pgstat_beshutdown %d", session->id);
+
+		MemoryContextDelete(session->memory_context);
+		session->memory_context = NULL;
 	}
 }
 
@@ -162,19 +193,30 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 	if (!POLAR_IS_SESSION_ID(pid))
 		return false;
 
-	if (pg_atomic_read_u32(&session->status) > PSSE_ACTIVE)
-		return true;
+	SIMPLE_FAULT_INJECTOR("polar_ss_send_signal_locking");
 
+	/*
+	 * The key is compared under the lock the delete takes, so the session it
+	 * matched is the one signalled, and its info is not yet freed.
+	 */
+	SpinLockAcquire(&session->holding_lock);
+	status = pg_atomic_read_u32(&session->status);
 	info = session->info;
-	if (!info)
-		return true;
+	if (status > PSSE_ACTIVE || !info)
+	{
+		SpinLockRelease(&session->holding_lock);
+		/* a closing session ends anyway; a released or new slot has none */
+		return status == PSSE_CLOSED;
+	}
 
 	if (cancelAuthCode != NULL && *cancelAuthCode != info->cancel_key)
+	{
+		SpinLockRelease(&session->holding_lock);
 		return false;
+	}
 
-	SpinLockAcquire(&session->holding_lock);
 	/* fast handle */
-	if ((status = pg_atomic_read_u32(&session->status)) == PSSE_ACTIVE)
+	if (status == PSSE_ACTIVE)
 	{
 		bool		ret = true;
 
@@ -229,18 +271,25 @@ polar_get_session_roleid(int pid, Oid *roleid, int *cancel_key)
 	int			id = GET_ID_FROM_SESSION_ID(pid);
 	PolarSessionContext *session = &polar_session_contexts[id];
 	PolarSessionInfo *info;
+	bool		found;
 
 	if (!POLAR_IS_SESSION_ID(pid))
 		return false;
 
+	SIMPLE_FAULT_INJECTOR("polar_ss_get_roleid_locking");
+
+	/* the delete frees info only after it has held the lock */
+	SpinLockAcquire(&session->holding_lock);
 	info = session->info;
-	if (!info || pg_atomic_read_u32(&session->status) > PSSE_ACTIVE)
-		return false;
+	found = info && pg_atomic_read_u32(&session->status) <= PSSE_ACTIVE;
+	if (found)
+	{
+		*roleid = info->roleid;
+		*cancel_key = info->cancel_key;
+	}
+	SpinLockRelease(&session->holding_lock);
 
-	*roleid = info->roleid;
-	*cancel_key = info->cancel_key;
-
-	return true;
+	return found;
 }
 
 /*
@@ -290,13 +339,20 @@ polar_session_exists(int session_id)
 bool
 polar_session_exists_with_key(int session_id, int cancel_key)
 {
-	PolarSessionInfo *info;
+	PolarSessionContext *session;
+	bool		found;
 
 	if (!polar_session_exists(session_id))
 		return false;
 
-	info = polar_session_contexts[GET_ID_FROM_SESSION_ID(session_id)].info;
-	return info && info->cancel_key == cancel_key;
+	session = &polar_session_contexts[GET_ID_FROM_SESSION_ID(session_id)];
+
+	/* the delete frees info only after it has held the lock */
+	SpinLockAcquire(&session->holding_lock);
+	found = session->info && session->info->cancel_key == cancel_key;
+	SpinLockRelease(&session->holding_lock);
+
+	return found;
 }
 
 /* The pid a process shows: the session it is running, or its own. */

@@ -3297,10 +3297,15 @@ processCancelRequest(Port *port, void *pkt)
 	{
 		if (!polar_send_signal(backendPID, &cancelAuthCode, SIGINT))
 		{
-			/* Right PID, wrong key: no way, Jose */
-			ereport(LOG,
-					(errmsg("wrong key in cancel request for process %d",
-							backendPID)));
+			if (polar_session_exists(backendPID))
+				/* Right PID, wrong key: no way, Jose */
+				ereport(LOG,
+						(errmsg("wrong key in cancel request for process %d",
+								backendPID)));
+			else
+				ereport(LOG,
+						(errmsg("PID %d in cancel request did not match any process",
+								backendPID)));
 		}
 		else
 		{

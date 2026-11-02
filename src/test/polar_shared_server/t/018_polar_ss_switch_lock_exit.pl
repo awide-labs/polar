@@ -5,7 +5,7 @@
 #      the session waits for the lock; the request returns before the backend
 #      raises FATAL;
 #   2. switching in, the backend is terminated while DROP DATABASE ... WITH
-#      (FORCE) waits for the lock to signal the session;
+#      (FORCE) waits for the lock to read the session's role;
 #   3. a FATAL raised under the lock: exit empties the session's temporary
 #      schema, which a client has locked before waiting for the lock.
 
@@ -100,9 +100,7 @@ sub terminate_in_switch
 #
 my $c = $ss->psql_session(dbname => 'd1');
 my $sid = $c->query_safe('SELECT pg_backend_pid()');
-my ($out) = terminate_in_switch(
-	$c, 2,
-	'polar_ss_session_signal_permitted',
+my ($out) = terminate_in_switch($c, 2, 'polar_ss_get_roleid_locking',
 	"SELECT pg_cancel_backend($sid)", 1);
 like($out, qr/^[tf]$/,
 	'switch out: the cancel request returns before FATAL is raised');
@@ -113,7 +111,7 @@ like($out, qr/^[tf]$/,
 $c = $ss->psql_session(dbname => 'd2');
 $c->query_safe('SELECT 1');
 my (undef, $stderr) =
-  terminate_in_switch($c, 1, 'polar_ss_db_sessions_listed',
+  terminate_in_switch($c, 1, 'polar_ss_get_roleid_locking',
 	'DROP DATABASE d2 WITH (FORCE)');
 is($stderr, '', 'switch in: DROP DATABASE ... WITH (FORCE)');
 
