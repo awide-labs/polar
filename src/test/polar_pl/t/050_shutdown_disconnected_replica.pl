@@ -254,20 +254,11 @@ sub shutdown_primary_ok
 }
 
 # Scan the primary's log for the *bug-pattern* "Checkpoint blocked"
-# warning. The warning itself can fire transiently even with the fix
-# in place: once polar_compute_and_set_replica_lsn(skip_inactive=true)
-# drops a stale slot, oldest_apply_lsn becomes Invalid (printed as
-# "0/0"); on subsequent iterations of polar_flush_buffer_for_shutdown
-# the loop-condition polar_is_checkpoint_legal() will still log
-# "Checkpoint blocked. ... consistent lsn 0/X, oldest apply lsn 0/0"
-# until consistent_lsn catches up to redo. Those messages are
-# informational ("we are still flushing"), NOT the regression.
-#
-# The PRE-fix bug, in contrast, emits a warning with a NON-ZERO
-# oldest_apply_lsn (the stale L_seed value pinned by the inactive
-# slot): "... oldest apply lsn 0/40BE15A8" (or similar). That is the
-# exact pattern the fix eliminates. We therefore search for a
-# warning whose oldest_apply_lsn does NOT begin with "0/0 ".
+# warning. It is logged only while a replica's apply lsn holds the
+# checkpoint back, so the PRE-fix bug shows up as a warning with the
+# stale L_seed value pinned by the inactive slot: "... oldest apply lsn
+# 0/40BE15A8" (or similar). Once the fix stops counting that slot,
+# oldest_apply_lsn is invalid (0/0) and no warning is logged.
 #
 # This is also why we disable logging_collector on every test
 # primary: $primary->logfile is otherwise just the pre-collector
@@ -280,47 +271,57 @@ sub assert_no_checkpoint_blocked
 	my $logtext = PostgreSQL::Test::Utils::slurp_file($primary->logfile);
 	unlike(
 		$logtext,
-		qr{Checkpoint blocked\..*oldest apply lsn 0/[1-9A-Fa-f]},
-		"[$tag] no bug-pattern \"Checkpoint blocked\" (non-zero oldest_apply_lsn) warning emitted during shutdown"
-	);
+		qr/Checkpoint blocked/,
+		"[$tag] no \"Checkpoint blocked\" warning emitted during shutdown");
 }
 
 # v5-specific companion to assert_no_checkpoint_blocked. Variant 5
 # deliberately keeps the slot ACTIVE until the shutdown flush-wait loop is
 # already spinning, then kills the walsender mid-loop. So, unlike v1-v4,
-# the loop's first polar_is_checkpoint_legal() check necessarily logs one
-# or more "Checkpoint blocked. ... oldest apply lsn = L_seed" warnings
-# (non-zero) before our SIGTERM even lands -- those are EXPECTED here, so
-# assert_no_checkpoint_blocked (which flags any non-zero value) does not
-# apply to this variant.
+# the loop may log "Checkpoint blocked. ... oldest apply lsn = L_seed"
+# (non-zero) before our SIGTERM lands -- it warns only while
+# consistent_lsn > oldest_apply_lsn -- so assert_no_checkpoint_blocked
+# (which flags any such warning) does not apply to this variant.
+#
+# The release is read from the line the shutdown checkpoint logs when its
+# recompute releases oldest_apply_lsn to 0/0. Only the log past
+# $log_offset is scanned, so nothing from before the shutdown counts.
 sub assert_checkpoint_apply_lsn_released
 {
-	my ($primary, $tag) = @_;
+	my ($primary, $tag, $log_offset, $walsender_pid, $apply_lsn_seed) = @_;
 
-	my $logtext = PostgreSQL::Test::Utils::slurp_file($primary->logfile);
-	my @apply = $logtext =~ /Checkpoint blocked\..*?oldest apply lsn (\S+)/g;
+	defined $log_offset or die "[$tag] log offset is required";
 
-	ok(@apply > 0,
-		"[$tag] shutdown flush loop logged Checkpoint-blocked progress");
+	my $logtext =
+	  PostgreSQL::Test::Utils::slurp_file($primary->logfile, $log_offset);
 
-	# Index of the first release to the "0/0" invalid marker.
-	my $released_at;
-	for my $i (0 .. $#apply)
+	my $exit_pos;
+	$exit_pos = $-[0]
+	  if $logtext =~
+	  /\[$walsender_pid\] [^\n]*FATAL:  terminating connection due to administrator command/;
+	ok(defined $exit_pos, "[$tag] walsender exited on our SIGTERM");
+
+	# Log position and released value of every release.
+	my @releases;
+	while ($logtext =~
+		/oldest apply lsn (\S+) released during shutdown checkpoint/g)
 	{
-		if ($apply[$i] eq '0/0') { $released_at = $i; last; }
+		push @releases, [ $-[0], $1 ];
 	}
 
-	ok(defined $released_at,
-		"[$tag] oldest_apply_lsn released to 0/0 after the walsender exited "
-		  . "(loop-internal recompute dropped the inactive slot)");
-	return unless defined $released_at;
+	# A second release means a stale value was pinned again in between.
+	is( join(' ', map { $_->[1] } @releases),
+		$apply_lsn_seed,
+		"[$tag] shutdown checkpoint released oldest_apply_lsn once, from L_seed"
+	);
 
-	# Residual-race guard: once released it must stay released -- no later
-	# iteration may re-pin oldest_apply_lsn to a stale non-zero value.
-	my @stale = grep { $_ ne '0/0' } @apply[ $released_at + 1 .. $#apply ];
-	is(scalar @stale, 0,
-		"[$tag] oldest_apply_lsn stays released (no stale non-zero value after 0/0)")
-	  or diag("[$tag] stale apply_lsn after release: @stale");
+	# The walsender logs its FATAL before it clears active_pid, so a
+	# recompute that drops only inactive slots cannot release the slot
+	# ahead of it.
+	my $after_exit =
+	  defined $exit_pos && @releases && $releases[0][0] > $exit_pos;
+	ok($after_exit,
+		"[$tag] oldest_apply_lsn released after the walsender exited");
 }
 
 # Initial seed traffic + verifying that the replica feedback has
@@ -759,11 +760,12 @@ subtest 'walsender exits mid-checkpoint exposes residual race' => sub {
 	}
 
 	# The shutdown checkpoint enters polar_flush_buffer_for_shutdown while
-	# the slot is still ACTIVE, so its flush-wait loop necessarily logs one
-	# or more non-zero "Checkpoint blocked ... oldest apply lsn = L_seed"
-	# warnings before our SIGTERM lands -- expected for v5, unlike v1-v4.
+	# the slot is still ACTIVE, so its flush-wait loop may log non-zero
+	# "Checkpoint blocked ... oldest apply lsn = L_seed" warnings before our
+	# SIGTERM lands -- expected for v5, unlike v1-v4.
 	shutdown_primary_ok($primary, 'fast', $tag);
-	assert_checkpoint_apply_lsn_released($primary, $tag);
+	assert_checkpoint_apply_lsn_released($primary, $tag, $log_offset,
+		$walsender_pid, $apply_lsn_seed);
 
 	# Reap the helper so it doesn't outlive the subtest.
 	waitpid($kill_pid, 0);
