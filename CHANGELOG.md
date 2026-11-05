@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed false "Checkpoint blocked" warnings on a shared-storage primary
+  when no replica held the checkpoint back, for example at startup or
+  during shutdown after the replicas disconnected (XCOM-258)
 - Fixed possible data loss with `polar_csn_xid_snapshot` enabled. An
   incorrect visibility check on concurrent subtransactions marked
   not-yet-committed rows as invalid, making them invisible to all

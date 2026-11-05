@@ -1035,6 +1035,7 @@ static bool polar_should_check_checkpoint(void);
 static bool polar_is_checkpoint_legal(XLogRecPtr check_point_lsn);
 static void polar_wait_consistent_lsn(XLogRecPtr redo, int flags);
 static void polar_flush_buffer_for_shutdown(XLogRecPtr redo, int flags);
+static void polar_recompute_apply_lsn_for_shutdown(void);
 static void polar_accept_signal_for_checkpoint(int flags);
 static void polar_exit_archive_recovery(EndOfWalRecoveryInfo *endOfRecoveryInfo);
 
@@ -12798,7 +12799,12 @@ polar_is_checkpoint_legal(XLogRecPtr redo)
 		return true;
 	}
 
-	if ((consistent_lsn > oldest_apply_lsn))
+	/*
+	 * Warn only when a replica holds the checkpoint back. An invalid
+	 * oldest_apply_lsn means no replica limits page writes.
+	 */
+	if (!XLogRecPtrIsInvalid(oldest_apply_lsn) &&
+		consistent_lsn > oldest_apply_lsn)
 		elog(WARNING,
 			 "Checkpoint blocked. Checkpoint redo lsn %X/%X, consistent lsn %X/%X, oldest apply lsn %X/%X",
 			 LSN_FORMAT_ARGS(redo),
@@ -12852,6 +12858,24 @@ polar_wait_consistent_lsn(XLogRecPtr redo, int flags)
 }
 
 /*
+ * Recompute oldest_apply_lsn without the slots whose walsender has
+ * exited, and log when that releases it.  Other changes go unlogged: a
+ * lagging replica can move the value on every pass of the flush loop.
+ */
+static void
+polar_recompute_apply_lsn_for_shutdown(void)
+{
+	XLogRecPtr	old_lsn = polar_get_oldest_apply_lsn();
+
+	polar_compute_and_set_replica_lsn(true);
+
+	if (!XLogRecPtrIsInvalid(old_lsn) &&
+		XLogRecPtrIsInvalid(polar_get_oldest_apply_lsn()))
+		elog(LOG, "oldest apply lsn %X/%X released during shutdown checkpoint",
+			 LSN_FORMAT_ARGS(old_lsn));
+}
+
+/*
  * When server is shutting down, the bgwriter has already exited, checkpoint
  * process will flush all dirty buffers in the flush list.
  */
@@ -12880,7 +12904,7 @@ polar_flush_buffer_for_shutdown(XLogRecPtr redo, int flags)
 	 * with a frozen polar_replica_apply_lsn that the value computed here no
 	 * longer reflects. We therefore recompute again on every loop iteration.
 	 */
-	polar_compute_and_set_replica_lsn(true);
+	polar_recompute_apply_lsn_for_shutdown();
 
 	/*
 	 * The wal writer process has been terminated, we should flush wal records
@@ -12897,11 +12921,11 @@ polar_flush_buffer_for_shutdown(XLogRecPtr redo, int flags)
 	{
 		/*
 		 * POLAR: Test hook. This point is reached only from inside the
-		 * flush-wait loop, i.e. after the entry-point
-		 * polar_compute_and_set_replica_lsn(true) call above has already run.
-		 * A TAP test can enable this fault and wait for the log line below to
-		 * know, deterministically, that the loop is spinning before it
-		 * perturbs replication slot state -- no timing heuristics needed.
+		 * flush-wait loop, i.e. after the entry-point recompute of
+		 * oldest_apply_lsn above has already run. A TAP test can enable this
+		 * fault and wait for the log line below to know, deterministically,
+		 * that the loop is spinning before it perturbs replication slot state
+		 * -- no timing heuristics needed.
 		 */
 #ifdef FAULT_INJECTOR
 		if (SIMPLE_FAULT_INJECTOR("polar_shutdown_flush_loop") == FaultInjectorTypeEnable)
@@ -12916,7 +12940,7 @@ polar_flush_buffer_for_shutdown(XLogRecPtr redo, int flags)
 		 * on a now-stale apply_lsn and the loop would spin until pg_ctl times
 		 * out.
 		 */
-		polar_compute_and_set_replica_lsn(true);
+		polar_recompute_apply_lsn_for_shutdown();
 
 		/* wake bgwriter */
 		polar_bg_buffer_sync(&wb_context, flags);
