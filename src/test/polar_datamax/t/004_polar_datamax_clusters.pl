@@ -1,6 +1,9 @@
 # Test for build datamax clusters
 use strict;
 use warnings;
+use FindBin;
+use lib $FindBin::RealBin;
+use PolarDatamaxUtils;
 use PostgreSQL::Test::Cluster;
 use Test::More tests=>33;
 
@@ -118,43 +121,45 @@ my $standby1dm_walpid = $node_standby1_datamax->wait_walstreaming_establish_time
 print "walreceiver pid of standby1_datamax: $standby1dm_walpid\n";
 ok($standby1dm_walpid != 0, "walstream between standby1_datamax and standby1 is normal");
 
+# The asynchronous nodes sit on separate branches, and a standby forwards WAL
+# before replaying it, so each one is waited for on its own.
+sub wait_received
+{
+	my ($node, $lsn) = @_;
+
+	return $node->poll_query_until('postgres',
+		"SELECT last_received_lsn >= '$lsn' FROM polar_get_datamax_info()");
+}
+
+sub wait_replayed
+{
+	my ($node, $val) = @_;
+
+	return $node->poll_query_until('postgres',
+		"SELECT EXISTS (SELECT 1 FROM test_table WHERE val = $val)");
+}
+
 # insert data in master and check whether other node received the data
 $node_master->safe_psql('postgres', 'CREATE TABLE test_table(val integer);');
-my $newval = $node_master->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+my ($newval, $commit_lsn) = polar_psql_commit_lsn($node_master,
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 FROM test_table RETURNING val');
 my $result = $node_master->safe_psql('postgres',
 		qq[SELECT 1 FROM test_table WHERE val = $newval]);
 ok($result == 1, "master insert data success");
 
-my $insert_lsn = $node_master->lsn('insert');
-print "insert_lsn: $insert_lsn\n";
-# there may will be new wal after insert action
+print "commit_lsn: $commit_lsn\n";
 $result = 0;
 $result = $node_active_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$insert_lsn' FROM polar_get_datamax_info()");
+		"SELECT last_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()");
 ok($result eq "t", "active_datamax received the wal");
-# wait for async node receive the wal, $stanby1_datamax is the node with longest chain
-$node_standby1->wait_for_catchup($node_standby1_datamax, 'flush', $insert_lsn);
-$result = 0;
-$result = $node_backup_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$insert_lsn' FROM polar_get_datamax_info()");
-ok($result eq "t", "backup_datamax received the wal");
-$result = 0;
-$result = $node_standby->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
-ok($result == 1, "standby replayed the data");
-$result = 0;
-$result = $node_standby1->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
-ok($result == 1, "standby1 replayed the data");
-$result = 0;
-$result = $node_standby_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$insert_lsn' FROM polar_get_datamax_info()");
-ok($result eq "t", "standby_datamax received the wal");
-$result = 0;
-$result = $node_standby1_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$insert_lsn' FROM polar_get_datamax_info()");
-ok($result eq "t", "standby1_datamax received the wal");
+ok(wait_received($node_backup_datamax, $commit_lsn),
+	"backup_datamax received the wal");
+ok(wait_replayed($node_standby, $newval), "standby replayed the data");
+ok(wait_replayed($node_standby1, $newval), "standby1 replayed the data");
+ok(wait_received($node_standby_datamax, $commit_lsn),
+	"standby_datamax received the wal");
+ok(wait_received($node_standby1_datamax, $commit_lsn),
+	"standby1_datamax received the wal");
 
 # 2.promote standby when master stops
 $node_master->stop;
@@ -162,7 +167,7 @@ $node_standby->promote_constraint(0);
 $node_standby->polar_wait_for_startup($wait_time, 0);
 
 # wait for standby_datamax received all wal
-$insert_lsn = $node_standby->lsn('insert');
+my $insert_lsn = $node_standby->lsn('insert');
 $node_standby->wait_for_catchup($node_standby_datamax, 'flush', $insert_lsn);
 $node_standby1->stop;
 $node_standby_datamax->polar_create_slot($node_standby1->name);
@@ -208,41 +213,26 @@ print "walreceiver pid of standby2: $standby2_walpid\n";
 ok($standby1_walpid != 0, "walstream between standby_datamax and standby2 is normal");
 
 # insert data in new master and check whether other node received the data
-$newval = $node_standby->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+($newval, $commit_lsn) = polar_psql_commit_lsn($node_standby,
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 FROM test_table RETURNING val');
 $result = $node_standby->safe_psql('postgres',
 		qq[SELECT 1 FROM test_table WHERE val = $newval]);
 ok($result == 1, "new master insert data success");
 
-$insert_lsn = $node_standby->lsn('insert');
-print "insert_lsn: $insert_lsn\n";
+print "commit_lsn: $commit_lsn\n";
 $result = 0;
 $result = $node_standby_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$insert_lsn' FROM polar_get_datamax_info()");
+		"SELECT last_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()");
 ok($result eq "t", "standby_datamax received the wal");
 
-# wait for receiving wal in async mode,backup_datamax is the node with longest chain
-$node_active_datamax->wait_for_catchup($node_backup_datamax, 'flush', $insert_lsn);
-$result = 0;
-$result = $node_active_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$insert_lsn' FROM polar_get_datamax_info()");
-ok($result eq "t", "active_datamax received the wal");
-$result = 0;
-$result = $node_backup_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$insert_lsn' FROM polar_get_datamax_info()");
-ok($result eq "t", "backup_datamax received the wal");
-$result = 0;
-$result = $node_standby1->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
-ok($result == 1, "standby1 replayed the data");
-$result = 0;
-$result = $node_standby1_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$insert_lsn' FROM polar_get_datamax_info()");
-ok($result eq "t", "standby1_datamax received the wal");
-$result = 0;
-$result = $node_standby2->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
-ok($result == 1, "standby2 replayed the data");
+ok(wait_received($node_active_datamax, $commit_lsn),
+	"active_datamax received the wal");
+ok(wait_received($node_backup_datamax, $commit_lsn),
+	"backup_datamax received the wal");
+ok(wait_replayed($node_standby1, $newval), "standby1 replayed the data");
+ok(wait_received($node_standby1_datamax, $commit_lsn),
+	"standby1_datamax received the wal");
+ok(wait_replayed($node_standby2, $newval), "standby2 replayed the data");
 
 # 3. stop master(which is promoted from original standby), and promote standby2, stop another standby during this time
 # stop standby1 and insert data in master
