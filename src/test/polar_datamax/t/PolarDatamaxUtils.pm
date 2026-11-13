@@ -1,8 +1,9 @@
 package PolarDatamaxUtils;
 
 # Helpers shared by the polar_datamax TAP tests: locating a node's wal
-# directory, listing it, comparing the wal two directories hold, and getting
-# wal for a datamax node from a backup set.
+# directory, listing it, comparing the wal two directories hold, getting wal
+# for a datamax node from a backup set, and getting the commit LSN of a
+# statement.
 #
 # A test loads this module with:
 #
@@ -21,6 +22,7 @@ our @EXPORT = qw(
   polar_get_walfile
   polar_lsn_to_int
   polar_wal_segment_size
+  polar_psql_commit_lsn
   polar_walfile_compare
   get_wal_from_backup
 );
@@ -67,6 +69,23 @@ sub polar_wal_segment_size
 	my ($node) = @_;
 	return $node->safe_psql('postgres',
 		"select setting from pg_settings where name = 'wal_segment_size'");
+}
+
+# Run $sql on $node and return its output lines, followed by the commit LSN
+# of its last transaction.  A proxy connection gets that LSN in
+# ReadyForQuery: it is the LSN COMMIT waited for synchronous replication to
+# confirm.
+sub polar_psql_commit_lsn
+{
+	my ($node, $sql) = @_;
+
+	local $ENV{_polar_proxy_client_host} = '127.0.0.1';
+	local $ENV{_polar_proxy_client_port} = '10000';
+	local $ENV{_polar_proxy_send_lsn} = 'true';
+
+	# Without the ';', psql would run \lsn first and send $sql only at the
+	# end of input.
+	return split /\n/, $node->safe_psql('postgres', "$sql;\n\\lsn");
 }
 
 # Judge whether $waldir2 holds the same wal as $waldir1 up to $end_lsn: every

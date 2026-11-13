@@ -1,7 +1,11 @@
 # Test for datamax feedback standby xmin
 use strict;
 use warnings;
+use FindBin;
+use lib $FindBin::RealBin;
+use PolarDatamaxUtils;
 use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
 use Test::More tests=>13;
 
 # master
@@ -183,16 +187,20 @@ is($master_xmin, '', 'master xmin is null when feedback is enabled on standby bu
 # loop for insert data, so that datamax can update last valid lsn 
 $node_master->safe_psql('postgres', "select pg_switch_wal();");	
 insert_data(10);
+my ($commit_lsn) = polar_psql_commit_lsn($node_master,
+	'INSERT INTO replayed(val) SELECT coalesce(max(val),0) + 1 FROM replayed');
 
 # restart datamax to parse xlog
 $node_datamax->restart;
-my $write_lsn = $node_master->lsn('write');
-print "master write lsn: $write_lsn\n";
-my $datamax_lsn = $node_datamax->safe_psql('postgres',
-		"SELECT last_valid_received_lsn FROM polar_get_datamax_info()");
-chomp($datamax_lsn);
-print "datamax_lsn: $datamax_lsn\n";
-ok($write_lsn le $datamax_lsn, "last_valid_received_lsn of datamax is eaqul to the write lsn of master");
+# WAL streaming starts only after the startup scan has updated
+# last_valid_received_lsn.
+$node_datamax->wait_walstreaming_establish_timeout(
+	$PostgreSQL::Test::Utils::timeout_default)
+  or die "timed out waiting for datamax to stream after restart";
+print "commit_lsn: $commit_lsn\n";
+my $result = $node_datamax->safe_psql('postgres',
+		"SELECT last_valid_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()");
+ok($result eq 't', "last_valid_received_lsn of datamax covers the last commit of master");
 
 $node_standby->stop;
 $node_datamax->stop;

@@ -201,6 +201,10 @@ print "datamax1 copy wal from backup set result: $copy_ret\n";
 ok($copy_ret == 0, "datamax1 copy from backup set success");
 # start datamax1 to reload meta info
 $node_datamax1->start;
+# The meta is loaded before streaming is requested.
+$node_datamax1->wait_walstreaming_establish_timeout(
+	$PostgreSQL::Test::Utils::timeout_default)
+  or die "timed out waiting for datamax1 to stream after restart";
 # check whether datamax1 has gotten the wal which has been removed in master
 $result = 0;
 $result = $node_datamax1->safe_psql('postgres',
