@@ -36,6 +36,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Fixed `pg_ctl stop` hanging when a smart or fast shutdown was
   requested while the server was restarting after a process crash
   (XCOM-273)
+- Fixed a recovery failure that could prevent a standby from restarting after a
+  table's visibility map was truncated. During WAL replay, the standby could
+  report `PANIC: WAL contains references to invalid pages` for a page the
+  truncation had already removed (XCOM-273)
 
 ## [17.12.3] - 2026-12-04
 
