@@ -1471,6 +1471,24 @@ ShutdownPostgres(int code, Datum arg)
 	}
 
 	/*
+	 * A dedicated backend's session ends with it, as an ordinary backend's
+	 * does.  The session can point into this process's memory, so the
+	 * dispatcher must not reattach it to another backend to run Terminate,
+	 * which has nothing left to do: an earlier callback removed the temporary
+	 * relations.  Under the lock, so that no signaller that saw the session
+	 * active can still signal this pid once the process is gone; shmem_exit()
+	 * has released the lock if a switch held it.
+	 */
+	if (IS_POLAR_SESSION_SHARED() && !IS_POLAR_BACKEND_SHARED())
+	{
+		PolarSessionContext *session = polar_session();
+
+		SpinLockAcquire(&session->holding_lock);
+		pg_atomic_write_u32(&session->status, PSSE_CLOSED);
+		SpinLockRelease(&session->holding_lock);
+	}
+
+	/*
 	 * Shared Server exit callback function that must be called before release
 	 * lock, because dsa_free still need the lock.
 	 */

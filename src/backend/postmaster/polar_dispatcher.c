@@ -835,7 +835,8 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	 * session still owns temporary tables, fetch a backend to remove them on.
 	 * The question is about the client's session, not the dispatcher's own:
 	 * this process never runs one.  Sessions that are already closed had their
-	 * temporary tables removed by the Terminate handling.
+	 * temporary tables removed by the Terminate handling, or by their
+	 * dedicated backend as it exited.
 	 */
 	if (NULL == client->backend &&
 		client->session != NULL &&
