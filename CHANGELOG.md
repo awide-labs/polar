@@ -27,6 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed possibly wrong data returned by multi-block reads on PolarFS when
+  the read ended before the requested length (XCOM-277)
 - Fixed a fast shutdown of a shared-storage primary hanging until the
   replicas disconnected when an online checkpoint was still waiting for
   them. WAL written after the checkpoint started, by a transaction the

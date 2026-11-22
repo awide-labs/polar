@@ -403,14 +403,15 @@ polar_pfsd_preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset)
 			aligned_free(buf);
 			return -1;
 		}
-		for (i = 0; i < iovcnt; ++i)
+		for (i = 0; i < iovcnt && count < part; ++i)
 		{
-			if (part >= count + iov[i].iov_len)
-			{
-				memcpy((char *) iov[i].iov_base, src, iov[i].iov_len);
-				count += iov[i].iov_len;
-				src += iov[i].iov_len;
-			}
+			size_t		n = Min(iov[i].iov_len, (size_t) (part - count));
+
+			if (n == 0)
+				continue;
+			memcpy(iov[i].iov_base, src, n);
+			count += n;
+			src += n;
 		}
 		aligned_free(buf);
 	}
