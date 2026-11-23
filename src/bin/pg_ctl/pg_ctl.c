@@ -161,7 +161,7 @@ static void read_post_opts(void);
 
 static WaitPMResult wait_for_postmaster_start(pid_t pm_pid, bool do_checkpoint);
 static bool wait_for_postmaster_stop(void);
-static bool wait_for_postmaster_promote(void);
+static bool wait_for_postmaster_promote(bool read_local_control);
 static bool postmaster_is_alive(pid_t pid);
 
 #if defined(HAVE_GETRLIMIT)
@@ -169,6 +169,7 @@ static void unlimit_core_size(void);
 #endif
 
 static DBState get_control_dbstate(void);
+static DBState get_local_control_dbstate(void);
 
 
 #ifdef WIN32
@@ -754,7 +755,7 @@ wait_for_postmaster_stop(void)
  * To avoid waiting uselessly, we check for postmaster death here too.
  */
 static bool
-wait_for_postmaster_promote(void)
+wait_for_postmaster_promote(bool read_local_control)
 {
 	int			cnt;
 
@@ -768,7 +769,10 @@ wait_for_postmaster_promote(void)
 		if (kill(pid, 0) != 0)
 			return false;		/* postmaster died */
 
-		state = get_control_dbstate();
+		if (read_local_control)
+			state = get_local_control_dbstate();
+		else
+			state = get_control_dbstate();
 		if (state == DB_IN_PRODUCTION)
 			return true;		/* successful promotion */
 
@@ -1201,6 +1205,8 @@ do_promote(void)
 {
 	FILE	   *prmfile;
 	pid_t		pid;
+	DBState		state;
+	bool		replica_local_control;
 
 	pid = get_pgpid(false);
 
@@ -1219,7 +1225,21 @@ do_promote(void)
 		exit(1);
 	}
 
-	if (get_control_dbstate() != DB_IN_ARCHIVE_RECOVERY)
+	/*
+	 * POLAR: a replica has a local pg_control and the shared one. pg_ctl
+	 * chooses between them by replica.signal, but StartupXLOG removes that
+	 * file in polar_exit_archive_recovery(), long before DB_IN_PRODUCTION is
+	 * written to the local pg_control. Sampling the signal again would switch
+	 * the read to the shared pg_control, which may already say
+	 * DB_IN_PRODUCTION from the old primary. Decide once, before signaling
+	 * the postmaster, and keep reading the local file.
+	 */
+	replica_local_control = polar_in_replica_mode_fe(pg_config);
+	if (replica_local_control)
+		state = get_local_control_dbstate();
+	else
+		state = get_control_dbstate();
+	if (state != DB_IN_ARCHIVE_RECOVERY)
 	{
 		write_stderr(_("%s: cannot promote server; "
 					   "server is not in standby mode\n"),
@@ -1267,7 +1287,7 @@ do_promote(void)
 	if (do_wait)
 	{
 		print_msg(_("waiting for server to promote..."));
-		if (wait_for_postmaster_promote())
+		if (wait_for_postmaster_promote(replica_local_control))
 		{
 			print_msg(_(" done\n"));
 			print_msg(_("server promoted\n"));
@@ -2236,6 +2256,32 @@ get_control_dbstate(void)
 	if (pg_config)
 		polar_vfs_destroy_simple_fe();
 
+	return ret;
+}
+
+static DBState
+get_local_control_dbstate(void)
+{
+	DBState		ret;
+	bool		crc_ok;
+	char		control_path[MAXPGPATH];
+	ControlFileData *control_file_data;
+	int			saved_switch = polar_vfs_switch;
+
+	snprintf(control_path, sizeof(control_path), "%s/global/pg_control", pg_data);
+
+	polar_vfs_switch = POLAR_VFS_SWITCH_LOCAL;
+	control_file_data = get_controlfile_by_exact_path(control_path, &crc_ok);
+	polar_vfs_switch = saved_switch;
+
+	if (!crc_ok)
+	{
+		write_stderr(_("%s: local control file appears to be corrupt\n"), progname);
+		exit(1);
+	}
+
+	ret = control_file_data->state;
+	pfree(control_file_data);
 	return ret;
 }
 

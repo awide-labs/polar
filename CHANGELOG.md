@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed `pg_ctl promote` of a shared-storage replica reporting
+  completion too early (XCOM-273)
 - Fixed read-only queries that prune pages or set hint bits keeping the
   following reads of the session on the primary or making replicas wait
   for unneeded WAL (XCOM-273)

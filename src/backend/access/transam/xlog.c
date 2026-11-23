@@ -1001,6 +1001,7 @@ static bool PerformRecoveryXLogAction(bool polar_enable_inc_ckpt);
 static void InitControlFile(uint64 sysidentifier);
 static void WriteControlFile(void);
 static void UpdateControlFile(void);
+static void UpdateLocalControlFile(void);
 static char *str_time(pg_time_t tnow);
 
 static void CopyXLogRecordToWAL(int write_len, bool isLogSwitch,
@@ -6581,6 +6582,19 @@ UpdateControlFile(void)
 }
 
 /*
+ * POLAR: utility wrapper to update the local control file.
+ * Note that the control file gets flushed. Only for replica
+ */
+static void
+UpdateLocalControlFile(void)
+{
+	char		path[MAXPGPATH];
+
+	snprintf(path, MAXPGPATH, "%s/%s", DataDir, XLOG_CONTROL_FILE);
+	update_controlfile_by_exact_path(path, ControlFile, true);
+}
+
+/*
  * Returns the unique system identifier from control file.
  */
 uint64
@@ -8554,6 +8568,15 @@ StartupXLOG(void)
 	SpinLockRelease(&XLogCtl->info_lck);
 
 	UpdateControlFile();
+
+	/*
+	 * POLAR: pg_ctl promote of a replica keeps reading the local pg_control
+	 * chosen before replica.signal was removed. Publish DB_IN_PRODUCTION
+	 * there after recovery is done.
+	 */
+	if (promoted && endOfRecoveryInfo->replica_signal_file_found)
+		UpdateLocalControlFile();
+
 	LWLockRelease(ControlFileLock);
 
 	/*
