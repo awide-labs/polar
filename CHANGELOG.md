@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix a CSN visibility bug on shared-storage replicas that could cause
+  queries to skip an updated row and `count(*)` to undercount (XCOM-264)
+
 ## [17.12.2] - 2026-12-03
 
 ## [17.12.1] - 2026-11-30

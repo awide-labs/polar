@@ -2042,6 +2042,7 @@ static bool
 CommittedXidVisibleInSnapshotCSN(TransactionId xid, Snapshot snapshot)
 {
 	CommitSeqNo csn;
+	bool		trust_commit_hint;
 
 	/*
 	 * With a CSN xid snapshot, consult the precomputed running-xid list.  A
@@ -2073,10 +2074,22 @@ CommittedXidVisibleInSnapshotCSN(TransactionId xid, Snapshot snapshot)
 	if (TransactionIdFollowsOrEquals(xid, snapshot->xmax))
 		return false;
 
-	csn = polar_xact_get_csn(xid, snapshot->polar_snapshot_csn, true);
+	/*
+	 * On a shared-storage replica, the primary may already have hinted the
+	 * tuple while replay still considers the xid in progress. The CSN upper
+	 * bound is valid only for locally committed xids. Look up the actual CSN
+	 * on the replica, just as we do for the unhinted version of the row. A
+	 * cached primary role is stable. Check shared state for other roles so a
+	 * backend can observe promotion.
+	 */
+	trust_commit_hint = polar_local_node_type == POLAR_PRIMARY || !polar_is_replica();
+	csn = polar_xact_get_csn(xid, snapshot->polar_snapshot_csn, trust_commit_hint);
 
 	if (!POLAR_CSN_IS_COMMITTED(csn))
 	{
+		if (!trust_commit_hint)
+			return false;
+
 		/* no cover begin */
 		elog(WARNING, "transaction %u was hinted as committed, but was not marked as committed in the transaction log", xid);
 
