@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `pg_checksums` no longer fails with "invalid segment number 0" on the
+  `global/polar_settings.conf.tmp` file that a crash during
+  `ALTER SYSTEM FOR CLUSTER` can leave on the shared storage (XCOM-258)
 - Fixed a hang on clean shutdown with `archive_mode = on` and the shared
   data directory on PolarFS. The archiver never marked archived WAL
   segments as done, kept archiving the same segment and did not exit.
