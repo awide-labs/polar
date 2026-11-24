@@ -17,6 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed possible data loss with `polar_csn_xid_snapshot` enabled. An
+  incorrect visibility check on concurrent subtransactions marked
+  not-yet-committed rows as invalid, making them invisible to all
+  future queries and eligible for vacuum cleanup. (XCOM-258)
 - Fixed a shutdown hang that could occur in the small window after an
   online promote but before the parallel replay pool had started
   (XCOM-258)
