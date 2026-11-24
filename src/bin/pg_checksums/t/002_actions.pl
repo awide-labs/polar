@@ -114,6 +114,7 @@ mkdir "$pgdata/global/pgsql_tmp";
 append_to_file "$pgdata/global/pgsql_tmp/1.1", "foo";
 append_to_file "$pgdata/global/pg_internal.init", "foo";
 append_to_file "$pgdata/global/pg_internal.init.123", "foo";
+append_to_file "$pgdata/global/polar_settings.conf.tmp", "foo";
 
 # These are non-postgres macOS files, which should be ignored by the scan.
 # Only perform this test on non-macOS systems though as creating incorrect

@@ -118,6 +118,8 @@ static const struct exclude_list_item skip[] = {
 #endif
 	/* POLAR: Do not checksum for polar_settings */
 	{"polar_settings.conf", false},
+	/* left behind in global/ by a crash during ALTER SYSTEM FOR CLUSTER */
+	{"polar_settings.conf.tmp", false},
 	{NULL, false}
 };
 
