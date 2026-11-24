@@ -5069,8 +5069,9 @@ sub stop_child
 	{
 		($out, $err) = $self->run_command([ 'eu-stack', '-p', $pid ]);
 		note "stdout: $out\nstderr: $err\n";
-		# make sure that target process is stopped at right stack
-		if ($out =~ /WaitLatch/)
+		# make sure that target process is stopped at right stack.
+		# Optimized builds may inline WaitLatch into its caller.
+		if ($out =~ /WaitLatch|WaitEventSetWait/)
 		{
 			note "$process_name($pid)'s stack is safe after sigtop.\n";
 			last;
