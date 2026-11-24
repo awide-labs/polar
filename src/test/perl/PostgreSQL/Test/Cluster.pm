@@ -4604,6 +4604,12 @@ sub polar_standby_build_data
 				$root_node->host, '-p',
 				$root_node->port, "-D",
 				$temp_datadir, "--polardata=$dst_polar_datadir");
+			# backup_label lands only in the local part of the backup. Without
+			# it the standby replays from the checkpoint in the pg_control
+			# copied last, which may be newer than the copied data pages.
+			PostgreSQL::Test::Utils::system_or_bail('cp', '-p',
+				"$temp_datadir/backup_label",
+				$self->data_dir . "/backup_label");
 			PostgreSQL::Test::Utils::system_or_bail('rm', '-rf',
 				$temp_datadir);
 		}
