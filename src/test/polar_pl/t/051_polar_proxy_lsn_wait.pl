@@ -252,8 +252,10 @@ ok(
 		\$terminated_waiter->{stderr},
 		qr/terminating connection due to administrator command/),
 	'fatal interrupt: termination reached the wait loop');
-$terminated_waiter->reconnect_and_clear();
-$terminated_waiter->quit();
+
+# The waiter may have already been terminated by pg_terminate_backend().
+# Just finish IPC::Run here and do not send '\q' to a dying process.
+$terminated_waiter->{run}->finish;
 
 # ---------------------------------------------------------------------
 # 6. SET-time parser rejects bad values rather than silently zeroing.
