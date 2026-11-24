@@ -87,6 +87,20 @@ sub set_envs
 	set_env('_polar_proxy_ssl_cipher_name', $ssl_cipher_name, 0);
 }
 
+sub direct_safe_psql
+{
+	my ($node, $sql) = @_;
+
+	# Run the query as a plain direct connection.  Proxy variables are
+	# inherited by every connection made from this process, and a proxy
+	# connection without an explicit SID gets an auto-assigned one on the
+	# primary.  A polling backend doing that would be counted as a proxy
+	# connection and could also hit "already in use" on the poll itself.
+	# The environment is restored when this function returns.
+	delete local @ENV{grep { /^_polar_proxy_/ } keys %ENV};
+	return $node->safe_psql($dbname, $sql);
+}
+
 sub wait_for_sid_gone
 {
 	my ($node, $sid) = @_;
@@ -96,32 +110,28 @@ sub wait_for_sid_gone
 	# before the process fully cleans up BackendStatusArray.  Poll
 	# pg_stat_activity until the slot is released so the next connection
 	# with the same SID does not get "already in use".
-	#
-	# Temporarily clear proxy session env vars so our polling connection is a
-	# plain direct connection: this avoids a false "already in use" error on
-	# the poll itself while still allowing force_proxy to show proxy SIDs in
-	# pg_stat_activity.
-	local $ENV{_polar_proxy_client_host};
-	local $ENV{_polar_proxy_client_port};
-	local $ENV{_polar_proxy_session_id};
-	local $ENV{_polar_proxy_cancel_key};
-	local $ENV{_polar_proxy_send_lsn};
-	local $ENV{_polar_proxy_use_ssl};
-	local $ENV{_polar_proxy_ssl_version};
-	local $ENV{_polar_proxy_ssl_cipher_name};
-	delete $ENV{_polar_proxy_client_host};
-	delete $ENV{_polar_proxy_client_port};
-	delete $ENV{_polar_proxy_session_id};
-	delete $ENV{_polar_proxy_cancel_key};
-	delete $ENV{_polar_proxy_send_lsn};
-	delete $ENV{_polar_proxy_use_ssl};
-	delete $ENV{_polar_proxy_ssl_version};
-	delete $ENV{_polar_proxy_ssl_cipher_name};
-
 	my $wait_sql =
 	  "select count(*) from pg_stat_activity where pid = $sid";
 	while (
-		$node->safe_psql($dbname,
+		direct_safe_psql($node,
+			$display_sql . 'force_proxy;' . $wait_sql) > 0)
+	{
+		sleep(0.1);
+	}
+}
+
+sub wait_for_proxy_sids_gone
+{
+	my ($node) = @_;
+
+	# A proxy connection whose client is already gone can stay in
+	# pg_stat_activity for a while, and on the primary such a backend is
+	# visible by an auto-assigned proxy SID.  Wait until no proxy SIDs are
+	# left so later proxy connection counts see only the expected ones.
+	my $wait_sql =
+	  "select count(*) from pg_stat_activity where pid > $session_id_base";
+	while (
+		direct_safe_psql($node,
 			$display_sql . 'force_proxy;' . $wait_sql) > 0)
 	{
 		sleep(0.1);
@@ -147,13 +157,13 @@ sub start_proxy_backend
 {
 	my ($node) = @_;
 
-	wait_for_sid_gone($node, $proxy_session_id);
+	wait_for_proxy_sids_gone($node);
 
 	Task::start_new_task('proxy sleep', [$node], \&proxy_psql,
 		[ 'select pg_sleep(3);', @client_addr, $proxy_session_id, $cancel_key ],
 		Task::EXEC_ONCE, -3);
 	while (
-		$node->safe_psql($dbname,
+		direct_safe_psql($node,
 			$display_sql . 'force_proxy;' . $wait_proxy_sql) < 1)
 	{
 		sleep(0.1);
