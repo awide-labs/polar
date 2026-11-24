@@ -1,0 +1,20 @@
+Parsed test spec with 2 sessions
+
+starting permutation: w_begin w_savepoint w_insert r_bump r_scan w_commit r_scan2
+step w_begin: BEGIN;
+step w_savepoint: SAVEPOINT sp;
+step w_insert: INSERT INTO csn_subxact_visibility_t VALUES (1);
+step r_bump: INSERT INTO csn_subxact_dummy_t VALUES (1);
+step r_scan: SELECT count(*) FROM csn_subxact_visibility_t;
+count
+-----
+    0
+(1 row)
+
+step w_commit: COMMIT;
+step r_scan2: SELECT count(*) FROM csn_subxact_visibility_t;
+count
+-----
+    1
+(1 row)
+

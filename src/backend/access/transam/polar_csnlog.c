@@ -57,6 +57,7 @@
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "storage/proc.h"
+#include "utils/builtins.h"
 #include "utils/snapmgr.h"
 #include "miscadmin.h"
 #include "pg_trace.h"
@@ -829,13 +830,43 @@ polar_csnlog_get_running_xids(TransactionId start, TransactionId end, CommitSeqN
 #else
 			csn = *csn_ptr;
 #endif
+			if (POLAR_CSN_IS_SUBTRANS(csn))
+			{
+				TransactionId parent_xid = (TransactionId) (csn & ~POLAR_CSN_SUBTRANS_BIT);
+
+				if (bsearch(&parent_xid, xids, *nxids, sizeof(*xids),
+							xidLogicalComparator))
+				{
+					/*
+					 * The child is also in progress relative to this
+					 * snapshot.
+					 */
+					csn = POLAR_CSN_INPROGRESS;
+				}
+				else
+				{
+					csn = polar_csnlog_get_csn_recursive(start);
+					slotno = SimpleLruReadPage_ReadOnly_Locked(csnlog_ctl, pageno, start);
+				}
+			}
+
+			if (POLAR_CSN_IS_COMMITTING(csn))
+			{
+				LWLockRelease(banklock);
+
+				LWLockAcquire(CommitSeqNoLock, LW_EXCLUSIVE);
+				LWLockRelease(CommitSeqNoLock);
+
+				LWLockAcquire(banklock, LW_SHARED);
+				slotno = SimpleLruReadPage_ReadOnly_Locked(csnlog_ctl, pageno, start);
+				csn = polar_csnlog_get_csn_by_itemno(start, slotno, itemno);
+			}
 
 			/*
 			 * In in_progress and committing status, csn must >= ours, see
 			 * these as running also.
 			 */
 			if (POLAR_CSN_IS_INPROGRESS(csn) ||
-				POLAR_CSN_IS_COMMITTING(csn) ||
 				(POLAR_CSN_IS_COMMITTED(csn) && csn >= snapshot_csn))
 			{
 				/* We are overflowed */
