@@ -4838,20 +4838,26 @@ do_start_bgworker(RegisteredBgWorker *rw)
 }
 
 /*
- * Does the current postmaster state require starting a worker with the
- * specified start_time?
+ * Does the current postmaster state require starting the given worker?
  */
 static bool
-bgworker_should_start_now(BgWorkerStartTime start_time)
+bgworker_should_start_now(RegisteredBgWorker *rw)
 {
+	BgWorkerStartTime start_time = rw->rw_worker.bgw_start_time;
+
 	switch (pmState)
 	{
 		case PM_NO_CHILDREN:
 		case PM_WAIT_DEAD_END:
 		case PM_SHUTDOWN_2:
 		case PM_SHUTDOWN:
+			break;
+
 		case PM_WAIT_BACKENDS:
 		case PM_STOP_BACKENDS:
+			if ((rw->rw_worker.bgw_flags & BGWORKER_POLAR_FORCE_START)
+				&& Shutdown < ImmediateShutdown)
+				return true;
 			break;
 
 		case PM_RUN:
@@ -5025,7 +5031,7 @@ maybe_start_bgworkers(void)
 			}
 		}
 
-		if (bgworker_should_start_now(rw->rw_worker.bgw_start_time))
+		if (bgworker_should_start_now(rw))
 		{
 			/* reset crash time before trying to start worker */
 			rw->rw_crashed_at = 0;

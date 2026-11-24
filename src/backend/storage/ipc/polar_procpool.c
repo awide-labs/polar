@@ -1018,13 +1018,17 @@ polar_sub_task_main(Datum main_arg)
 }
 
 static void
-polar_reg_sub_task(polar_task_sched_ctl_t *ctl, uint32 i)
+polar_reg_sub_task(polar_task_sched_ctl_t *ctl, uint32 i, bool force_start)
 {
 	BackgroundWorker worker;
 	BackgroundWorkerHandle *handle = NULL;
 
 	memset(&worker, 0, sizeof(worker));
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_CRASH_ON_ERROR;
+
+	if (force_start)
+		worker.bgw_flags |= BGWORKER_POLAR_FORCE_START;
+
 	worker.bgw_start_time = BgWorkerStart_PostmasterStart;
 	worker.bgw_restart_time = BGW_NEVER_RESTART;
 	sprintf(worker.bgw_library_name, "postgres");
@@ -1044,7 +1048,7 @@ polar_reg_sub_task(polar_task_sched_ctl_t *ctl, uint32 i)
 }
 
 void
-polar_start_proc_pool(polar_task_sched_ctl_t *ctl)
+polar_start_proc_pool(polar_task_sched_ctl_t *ctl, bool force_start)
 {
 	uint32		i;
 	polar_task_sched_t *sched = ctl->sched;
@@ -1055,7 +1059,7 @@ polar_start_proc_pool(polar_task_sched_ctl_t *ctl)
 	POLAR_ASSERT_PANIC(ctl->sched->dispatcher != NULL);
 
 	for (i = 0; i < sched->total_proc; i++)
-		polar_reg_sub_task(ctl, i);
+		polar_reg_sub_task(ctl, i, force_start);
 }
 
 void

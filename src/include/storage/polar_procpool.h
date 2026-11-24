@@ -176,7 +176,7 @@ extern polar_task_sched_ctl_t *polar_create_task_sched_ctl(polar_task_sched_t *s
 extern void polar_sched_ctl_reg_handler(polar_task_sched_ctl_t *ctl, polar_dispatcher_handle_finished handle_finished, void *finished_arg);
 
 extern polar_task_node_t *polar_sched_add_task(polar_task_sched_ctl_t *ctl, polar_task_node_t *task);
-extern void polar_start_proc_pool(polar_task_sched_ctl_t *ctl);
+extern void polar_start_proc_pool(polar_task_sched_ctl_t *ctl, bool force_start);
 extern void polar_release_task_sched_ctl(polar_task_sched_ctl_t *ctl);
 extern int	polar_sched_remove_finished_task(polar_task_sched_ctl_t *ctl);
 extern void polar_sub_task_main(Datum main_arg);
