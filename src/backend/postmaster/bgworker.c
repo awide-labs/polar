@@ -334,7 +334,8 @@ BackgroundWorkerStateChange(bool allow_new_workers)
 		 * Doing this ensures that any process waiting for the worker will get
 		 * awoken, even though the worker will never be allowed to run.
 		 */
-		if (!allow_new_workers)
+		if (!allow_new_workers &&
+			!(slot->worker.bgw_flags & BGWORKER_POLAR_FORCE_START))
 			slot->terminate = true;
 
 		/*
@@ -584,7 +585,8 @@ ForgetUnstartedBackgroundWorkers(void)
 
 		/* If it's not yet started, and there's someone waiting ... */
 		if (slot->pid == InvalidPid &&
-			rw->rw_worker.bgw_notify_pid != 0)
+			rw->rw_worker.bgw_notify_pid != 0 &&
+			!(rw->rw_worker.bgw_flags & BGWORKER_POLAR_FORCE_START))
 		{
 			/* ... then zap it, and notify the waiter */
 			int			notify_pid = rw->rw_worker.bgw_notify_pid;

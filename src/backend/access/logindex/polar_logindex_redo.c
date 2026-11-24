@@ -1223,7 +1223,29 @@ polar_create_bg_redo_ctl(polar_logindex_redo_ctl_t instance, bool enable_process
 	if (enable_processes_pool)
 	{
 		ctl->sched_ctl = polar_create_parallel_replay_sched_ctl(ctl);
-		polar_start_proc_pool(ctl->sched_ctl);
+
+#ifdef USE_INJECTION_POINTS
+		if (polar_injection_point_find("polar_hold_start_proc_pool"))
+		{
+			elog(LOG, "POLAR injection point: polar_hold_start_proc_pool parked before starting the replay process pool");
+
+			while (!ShutdownRequestPending)
+			{
+				int			rc;
+
+				rc = WaitLatch(MyLatch,
+							   WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
+							   1000, WAIT_EVENT_LOGINDEX_BG_MAIN);
+
+				if (rc & WL_LATCH_SET)
+					ResetLatch(MyLatch);
+			}
+
+			elog(LOG, "POLAR injection point: polar_hold_start_proc_pool released after shutdown request");
+		}
+#endif
+
+		polar_start_proc_pool(ctl->sched_ctl, true);
 		elog(LOG, "Create and start PolarDB parallel replay process pool");
 	}
 

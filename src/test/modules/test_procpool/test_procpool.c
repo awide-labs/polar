@@ -213,7 +213,7 @@ test_procpool(PG_FUNCTION_ARGS)
 
 	polar_task_sched_ctl_t *ctl = test_node_create_task_ctl();
 
-	polar_start_proc_pool(ctl);
+	polar_start_proc_pool(ctl, false);
 
 	value = test_multi_calc(ctl, max_calc_num);
 

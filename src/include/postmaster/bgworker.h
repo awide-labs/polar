@@ -66,6 +66,12 @@
 #define BGWORKER_CRASH_ON_ERROR						0x0004
 
 /*
+ * Denying start of some workers can result into lockup.
+ * For those workers, allow start even during shutdown.
+ */
+#define BGWORKER_POLAR_FORCE_START					0x0008
+
+/*
  * This class is used internally for parallel queries, to keep track of the
  * number of active parallel workers and make sure we never launch more than
  * max_parallel_workers parallel workers at the same time.  Third party

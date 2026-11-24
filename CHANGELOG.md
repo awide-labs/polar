@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a shutdown hang that could occur in the small window after an
+  online promote but before the parallel replay pool had started
+  (XCOM-258)
 - `pg_checksums` no longer fails with "invalid segment number 0" on the
   `global/polar_settings.conf.tmp` file that a crash during
   `ALTER SYSTEM FOR CLUSTER` can leave on the shared storage (XCOM-258)
