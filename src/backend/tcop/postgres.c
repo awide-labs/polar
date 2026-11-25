@@ -228,9 +228,6 @@ static char *polar_get_errmsg_params(ParamListInfo params);
 static void polar_audit_log_flush_callback(int code, Datum arg);
 extern bool polar_audit_log_buffer_is_null(void);
 
-/* POLAR: simulated SELECT delay on primary for benchmarking (defined in guc_tables.c) */
-extern int	polar_query_delay_us;
-
 /* ----------------------------------------------------------------
  *		infrastructure for valgrind debugging
  * ----------------------------------------------------------------

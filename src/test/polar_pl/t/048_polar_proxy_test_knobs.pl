@@ -17,7 +17,6 @@
 
 use strict;
 use warnings;
-use Time::HiRes qw(gettimeofday tv_interval);
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
@@ -31,6 +30,19 @@ $node_primary->polar_init_primary;
 my $node_replica = PostgreSQL::Test::Cluster->new('replica');
 $node_replica->polar_init_replica($node_primary);
 
+my $log_conf = q[
+	logging_collector = on
+	log_statement = 'all'
+	log_min_duration_statement = 0
+	polar_enable_syslog_pipe_buffer = false
+	polar_enable_syslog_file_buffer = false
+	polar_enable_multi_syslogger = true
+	polar_syslogger_num = 1
+	log_destination = 'polar_multi_dest'
+];
+$node_primary->append_conf('postgresql.conf', $log_conf);
+$node_replica->append_conf('postgresql.conf', $log_conf);
+
 $node_primary->start;
 $node_primary->polar_create_slot($node_replica->name);
 $node_replica->start;
@@ -43,23 +55,28 @@ $node_primary->wait_for_catchup($node_replica);
 #    microsecond sleep. Use a small but measurable value so the test
 #    stays stable on slow CI machines.
 # ---------------------------------------------------------------------
-my $delay_us = 1_000_000;  # 1s; well above scheduler jitter under -j load
-my $tolerance_s = 0.900;   # split point: delay-applied >= 900ms; no-delay < 900ms
+my $delay_us = 500_000;  # 0.5s
+my $tolerance_s = 0.450; # split point: delay-applied >= 450ms; no-delay < 450ms
+
+my $timed_select_num = 0;
 
 sub timed_select
 {
 	my ($node, $sql) = @_;
 
-	# Use "background" psql to separate auth from query
-	my $conn = $node->background_psql('postgres', on_error_stop => 1);
+	$sql =~ s/;\s*\z//;
+	my $marker = 'timed_select_' . ++$timed_select_num;
 
-	my $t0 = [gettimeofday];
-	$conn->query_safe($sql);
-	my $duration = tv_interval($t0);
+	$node->safe_psql('postgres', "$sql /* $marker */;");
 
-	$conn->quit;
+	my $entry = $node->wait_for_log_entry($marker, "slow");
+	die "no slow log entry for '$marker' (query: $sql)\nlast entry: $entry"
+	  if index($entry, $marker) < 0;
 
-	return $duration;
+	$entry =~ /duration: ([\d.]+) ms/
+	  or die "no duration in slow log entry for '$marker': $entry";
+
+	return $1 / 1000.0;
 }
 
 my $with_delay = timed_select($node_primary,

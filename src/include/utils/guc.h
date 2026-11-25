@@ -476,6 +476,8 @@ extern int	polar_wal_pipeline_notify_worker_timeout;
 #define POLAR_WAL_PIPELINE_NOTIFY_WORKER_NUM_MIN	1
 extern int	polar_wal_pipeline_notify_worker_num;
 
+extern int	polar_query_delay_us;
+
 extern bool polar_csn_enable;
 extern bool polar_csn_elog_panic_enable;
 extern bool polar_csnlog_upperbound_enable;
