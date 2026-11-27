@@ -149,15 +149,91 @@ typedef enum PolarChannelType {
 	PCT_Backend
 } PolarChannelType;
 
+/*
+ * A backend frees its PGPROC before its socket closes, and the next process
+ * to start can take the PGPROC over before we see the backend gone.  So its
+ * fields are read and written only under its polar_ss_lock, and only while it
+ * has the backend's pid: InitProcess() sets the pid first and resets them
+ * under the lock.  Another pid means the backend has exited.
+ */
+static bool
+backend_proc_lock(BackendChannel *backend)
+{
+	PGPROC	   *proc = backend->backend_proc;
+
+	if (proc == NULL)
+		return false;
+
+	SpinLockAcquire(&proc->polar_ss_lock);
+	if (proc->pid == backend->backend_pid)
+		return true;
+	SpinLockRelease(&proc->polar_ss_lock);
+
+	backend->backend_proc = NULL;
+	backend->is_gone = true;
+	return false;
+}
+
 static void
+backend_proc_unlock(BackendChannel *backend)
+{
+	SpinLockRelease(&backend->backend_proc->polar_ss_lock);
+}
+
+/* False if the backend is gone, which takes no new session. */
+static bool
+backend_proc_set_session(BackendChannel *backend, PolarSessionContext *session)
+{
+	bool		set = true;
+
+	if (backend_proc_lock(backend))
+	{
+		backend->backend_proc->polar_shared_session = session;
+		backend_proc_unlock(backend);
+	}
+	else if (backend->is_gone)
+		set = false;
+	return set;
+}
+
+/*
+ * A backend that is gone took what it kept for its session with it, so it
+ * counts as dedicated: its client stays on it and is closed at its exit.
+ */
+static bool
+backend_proc_is_dedicated(BackendChannel *backend)
+{
+	bool		dedicated = false;
+
+	if (backend_proc_lock(backend))
+	{
+		dedicated = backend->backend_proc->polar_is_backend_dedicated;
+		backend_proc_unlock(backend);
+	}
+	else if (backend->is_gone)
+		dedicated = true;
+	return dedicated;
+}
+
+/*
+ * False if the backend is gone.  The caller drops it and finds the client
+ * another one.
+ */
+static bool
 bind_client_backend(ClientChannel* client, BackendChannel* backend)
 {
+	bool		set;
+
+	SIMPLE_FAULT_INJECTOR("polar_ss_bind_locking");
+	set = backend_proc_set_session(backend, client->session);
+	SIMPLE_FAULT_INJECTOR("polar_ss_bind_unlocked");
+	if (!set)
+		return false;
 	client_channel_read_resume(client);
 	backend->client = client;
-	if (backend->backend_proc)
-		backend->backend_proc->polar_shared_session = client->session;
 	client->backend = backend;
 	client->last_backend = backend;
+	return true;
 }
 
 /**
@@ -174,9 +250,10 @@ backend_reschedule(BackendChannel* backend)
 	/* reading is paused only while a client has output pending */
 	backend_channel_read_resume(backend);
 
+	SIMPLE_FAULT_INJECTOR("polar_ss_reschedule_locking");
+
 	/* If backend is not storing some session context */
-	if (!backend->is_private &&
-		!(backend->backend_proc && backend->backend_proc->polar_is_backend_dedicated))
+	if (!backend->is_private && !backend_proc_is_dedicated(backend))
 	{
 		int last_session_id pg_attribute_unused() = -1;
 		if (backend->client)
@@ -186,7 +263,7 @@ backend_reschedule(BackendChannel* backend)
 			pg_atomic_write_u64(&backend->client->session->finished_command_count, 0);
 			backend->client->session->n_transactions += 1;
 			backend->client->session->last_wait_start_timestamp = 0;
-			backend->backend_proc->polar_shared_session = NULL;
+			backend_proc_set_session(backend, NULL);
 			backend->client->backend = NULL;
 			backend->client->is_idle = true;
 			backend->client = NULL;
@@ -248,7 +325,12 @@ backend_reschedule(BackendChannel* backend)
 					client = list_first_entry(&pool->pending_clients_list, ClientChannel, pending_list_node);
 				}
 
-				if (client != NULL)
+				if (client != NULL && !bind_client_backend(client, backend))
+				{
+					/* gone: the client waits for another backend */
+					backend_channel_hangout(backend);
+				}
+				else if (client != NULL)
 				{
 					Assert(client->type == PCT_Client);
 					list_del_init(&client->pending_list_node);
@@ -257,7 +339,6 @@ backend_reschedule(BackendChannel* backend)
 							approximate_current_timestamp - client->session->last_wait_start_timestamp);
 					pool->n_pending_clients -= 1;
 					pool->dispatcher->proc->n_pending_clients -= 1;
-					bind_client_backend(client, backend);
 					fiber_client_main(client, BACKEND_ATTACHED);
 					return ;
 				}
@@ -1105,23 +1186,23 @@ PT_THREAD(fiber_backend_main(BackendChannel* backend, ScheduleSource schedule_so
 		}
 		memcpy(&msg_len, msg + 5, sizeof(msg_len));
 		backend->backend_pid = pg_ntoh32(msg_len);
+		backend->backend_proc = BackendPidGetProc(backend->backend_pid);
+		/* not in the ProcArray: exiting already */
+		backend->is_gone = (backend->backend_proc == NULL);
 
 		SIMPLE_FAULT_INJECTOR("polar_ss_mark_pooled_locking");
 
 		/*
-		 * Found and marked under one hold of ProcArrayLock: a backend leaves
-		 * the ProcArray, under the lock, before its PGPROC can go to another
-		 * process, which must not get the mark.  Held shared, the lock orders
-		 * neither this store nor those to polar_shared_session against
-		 * CountOtherDBBackends().  A stale value only makes it count more,
-		 * except that a session not started yet can go unseen and end with
-		 * its backend, as after the last scan.
+		 * ProcArrayLock orders neither this store nor those to
+		 * polar_shared_session against CountOtherDBBackends().  A stale value
+		 * only makes it count more, except that a session not started yet can
+		 * go unseen and end with its backend, as after the last scan.
 		 */
-		LWLockAcquire(ProcArrayLock, LW_SHARED);
-		backend->backend_proc = BackendPidGetProcWithLock(backend->backend_pid);
-		if (backend->backend_proc)
+		if (backend_proc_lock(backend))
+		{
 			backend->backend_proc->polar_is_pooled_backend = true;
-		LWLockRelease(ProcArrayLock);
+			backend_proc_unlock(backend);
+		}
 		backend->handshake_response_pid_pos = (backend->handshake_response + (msg + 5 - source));
 		backend->handshake_response_key_pos = (backend->handshake_response + (msg + 9 - source));
 	}
@@ -1276,6 +1357,7 @@ client_attach_register(ClientChannel* client)
 	client->is_idle = false;
 	client->pool->n_idle_clients -= 1;
 	client->pool->dispatcher->proc->n_idle_clients -= 1;
+retry:
 	if (!list_empty(&client->pool->idle_backends_list))
 	{
 		if (polar_ss_session_schedule_policy == SESSION_SCHEDULE_FIFO ||
@@ -1314,7 +1396,13 @@ client_attach_register(ClientChannel* client)
 	{
 		/* has some idle backend */
 		Assert(!backend->is_private);
-		bind_client_backend(client, backend);
+		if (!bind_client_backend(client, backend))
+		{
+			/* gone: drop it and look again */
+			backend_channel_hangout(backend);
+			backend = NULL;
+			goto retry;
+		}
 		list_del_init(&backend->idle_list_node);
 
 		client->pool->n_idle_backends -= 1;
@@ -1405,8 +1493,7 @@ backend_channel_hangout(BackendChannel* backend)
 	{
 		backend->client->backend = NULL;
 		backend->client = NULL;
-		if (backend->backend_proc)
-			backend->backend_proc->polar_shared_session = NULL;
+		backend_proc_set_session(backend, NULL);
 	}
 
 	if (!list_empty(&backend->idle_list_node))
@@ -2507,7 +2594,7 @@ check_session_signal()
 				 * finished before it leaves the session, while the flag
 				 * waits for its ReadyForQuery to be read.
 				 */
-				if (backend != NULL &&
+				if (backend != NULL && !backend->is_gone &&
 					client->received_command_count !=
 					pg_atomic_read_u64(&session->finished_command_count))
 				{

@@ -245,6 +245,7 @@ InitProcGlobal(void)
 			LWLockInitialize(&(procs[i].fpInfoLock), LWTRANCHE_LOCK_FASTPATH);
 		}
 		procs[i].pgprocno = i;
+		SpinLockInit(&procs[i].polar_ss_lock);
 
 		/*
 		 * Newly created PGPROCs for normal backends, autovacuum and bgworkers
@@ -467,9 +468,16 @@ InitProcess(void)
 
 	/* POLAR: Shared Server */
 	MyProc->isPolarDispatcher = IsPolarDispatcher;
+
+	/*
+	 * After the pid: a dispatcher's store meant for this PGPROC's previous
+	 * owner is either reset here or sees the pid is not that owner's.
+	 */
+	SpinLockAcquire(&MyProc->polar_ss_lock);
 	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
+	SpinLockRelease(&MyProc->polar_ss_lock);
 	MyProc->polar_session_pid = MyProcPid;
 
 	MyProc->delayChkptFlags = 0;

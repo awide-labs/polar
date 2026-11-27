@@ -346,6 +346,8 @@ struct PGPROC
 	/* Backend is bound to 1 session and serves only that session */
 	volatile bool polar_is_backend_dedicated;
 	struct PolarSessionContext *volatile polar_shared_session;
+	/* Held by a dispatcher accessing the three above, and to reset them */
+	slock_t		polar_ss_lock;
 	/* MySessionPid: the session this backend is running, or its own pid */
 	volatile int polar_session_pid;
 

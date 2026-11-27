@@ -229,6 +229,7 @@ typedef struct BackendChannel
 	pgsocket	backend_socket;
 	PGPROC	   *backend_proc;
 	int			backend_pid;
+	bool		is_gone;		/* backend_proc went to another process */
 	bool		is_private;		/* Backend is bound to 1 session and serves
 								 * only that session. */
 	bool		backend_is_ready;	/* ready for query */
