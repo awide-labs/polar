@@ -477,6 +477,7 @@ InitProcess(void)
 	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
+	MyProc->polar_is_backend_closing = false;
 	SpinLockRelease(&MyProc->polar_ss_lock);
 	MyProc->polar_session_pid = MyProcPid;
 
@@ -691,6 +692,7 @@ InitAuxiliaryProcess(void)
 	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
+	MyProc->polar_is_backend_closing = false;
 	MyProc->polar_session_pid = MyProcPid;
 
 	MyProc->delayChkptFlags = 0;

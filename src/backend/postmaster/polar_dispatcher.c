@@ -180,7 +180,7 @@ backend_proc_unlock(BackendChannel *backend)
 	SpinLockRelease(&backend->backend_proc->polar_ss_lock);
 }
 
-/* False if the backend is gone, which takes no new session. */
+/* False if the backend is closing or gone, which takes no new session. */
 static bool
 backend_proc_set_session(BackendChannel *backend, PolarSessionContext *session)
 {
@@ -188,7 +188,10 @@ backend_proc_set_session(BackendChannel *backend, PolarSessionContext *session)
 
 	if (backend_proc_lock(backend))
 	{
-		backend->backend_proc->polar_shared_session = session;
+		if (session != NULL && backend->backend_proc->polar_is_backend_closing)
+			set = false;
+		else
+			backend->backend_proc->polar_shared_session = session;
 		backend_proc_unlock(backend);
 	}
 	else if (backend->is_gone)
@@ -215,9 +218,22 @@ backend_proc_is_dedicated(BackendChannel *backend)
 	return dedicated;
 }
 
+static bool
+backend_proc_is_closing(BackendChannel *backend)
+{
+	bool		closing = false;
+
+	if (backend_proc_lock(backend))
+	{
+		closing = backend->backend_proc->polar_is_backend_closing;
+		backend_proc_unlock(backend);
+	}
+	return closing;
+}
+
 /*
- * False if the backend is gone.  The caller drops it and finds the client
- * another one.
+ * False if the backend is gone, or closing: DROP DATABASE ... WITH (FORCE) is
+ * terminating it.  The caller drops it and finds the client another one.
  */
 static bool
 bind_client_backend(ClientChannel* client, BackendChannel* backend)
@@ -290,6 +306,13 @@ backend_reschedule(BackendChannel* backend)
 			backend = NULL;
 		}
 
+		if (backend && backend_proc_is_closing(backend))
+		{
+			ELOG_PSS(DEBUG1, "Destroy closing shared backend %d", backend->backend_pid);
+			backend_channel_hangout(backend);
+			backend = NULL;
+		}
+
 		if (!list_empty(&pool->pending_clients_list))
 		{
 			/* Has pending clients: serve one of them */
@@ -327,7 +350,7 @@ backend_reschedule(BackendChannel* backend)
 
 				if (client != NULL && !bind_client_backend(client, backend))
 				{
-					/* gone: the client waits for another backend */
+					/* closing or gone: the client waits for another backend */
 					backend_channel_hangout(backend);
 				}
 				else if (client != NULL)
@@ -1398,7 +1421,7 @@ retry:
 		Assert(!backend->is_private);
 		if (!bind_client_backend(client, backend))
 		{
-			/* gone: drop it and look again */
+			/* closing or gone: drop it and look again */
 			backend_channel_hangout(backend);
 			backend = NULL;
 			goto retry;
