@@ -79,8 +79,7 @@ sub run_ddl
 			'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1',
 			'-d', $node->connstr($db), '-c', $ddl_sql
 		],
-		'>', \$stdout, '2>', \$stderr,
-		IPC::Run::timeout($PostgreSQL::Test::Utils::timeout_default));
+		'>', \$stdout, '2>', \$stderr);
 
 	# The DDL waits until the replica replays its lock records. Measure for
 	# how long the replica startup process sleeps although the walreceiver has
@@ -93,10 +92,22 @@ sub run_ddl
 	# boundary; until the rest of that record is flushed, the replica has
 	# nothing to replay. Any other flush LSN ends a record, so all WAL up to
 	# it can be replayed.
+	#
+	# Limit the wait for the DDL by the number of checks, as poll_query_until()
+	# does, not by a timer: under load the test itself can be blocked for
+	# minutes writing its output, and a timer would count that time too.
 	my $max_sleep = 0;
 	my ($sleep_lsn, $sleep_start);
+	my $attempts = 0;
+	my $max_attempts = 10 * $PostgreSQL::Test::Utils::timeout_default;
 	while ($h->pumpable)
 	{
+		if (++$attempts > $max_attempts)
+		{
+			$h->kill_kill;
+			die "DDL has not finished after $max_attempts checks";
+		}
+
 		my $lsn = $replica_psql->query_safe(
 			"SELECT pg_last_wal_replay_lsn() FROM pg_stat_activity
 			  WHERE backend_type = 'startup'
@@ -120,7 +131,7 @@ sub run_ddl
 		}
 
 		$h->pump_nb;
-		usleep(20_000);
+		usleep(100_000);
 	}
 	$h->finish or die "psql failed: $stderr";
 
