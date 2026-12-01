@@ -41,8 +41,11 @@ $node_primary->start;
 my $backup_name = 'my_backup';
 
 # Keep the primary from recycling WAL the standby has not received yet
-# when it crash-restarts below
-$node_primary->polar_create_slot('standby');
+# when it crash-restarts below.  Reserve WAL right away: the standby's
+# progress reaches the slot's on-disk restart_lsn only at a checkpoint, and
+# none runs while the standby is connected, so an unreserved slot comes back
+# from every crash with no restart_lsn and protects nothing.
+$node_primary->polar_create_slot('standby', immediately_reserve => 'true');
 
 # Take backup
 $node_primary->backup($backup_name);
