@@ -29,14 +29,17 @@ use PolarSharedServer;
 
 my $node = PostgreSQL::Test::Cluster->new('ss_session_memory');
 $node->polar_init_primary;
-# log_statement off, so that the log holds only what the server adds.
+# log_statement off, so that the log holds only what the server adds.  The
+# pool is fixed, as the cases below are sized against it.
 $node->append_conf('postgresql.conf',
-	ss_conf(backend_max_count => 3, extra => 'log_statement = none'));
+	ss_conf(
+		backend_max_count => 3,
+		extra => "log_statement = none\npolar_ss_shared_memory_size = '1MB'"));
 $node->start;
 
 my $ss = PolarSharedServer->new($node);
 
-# Larger than the default polar_ss_shared_memory_size.
+# Larger than the pool.
 my $big = 2 * 1024 * 1024;
 
 my $dedicated_re =

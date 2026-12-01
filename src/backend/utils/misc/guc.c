@@ -244,7 +244,7 @@ int			polar_ss_backend_keepalive_timeout = 0;
 int			polar_ss_backend_pool_min_size = 0;
 int			polar_ss_session_wait_timeout = 5000;
 int			polar_ss_db_role_setting_max_size = 100;
-int			polar_ss_shared_memory_size = 1024;
+int			polar_ss_shared_memory_size = -1;
 int			polar_ss_client_schedule_policy = 2;	/* CLIENT_SCHEDULE_LOAD_BALANCING */
 int			polar_ss_session_schedule_policy = 0;	/* SESSION_SCHEDULE_FIFO */
 char	   *polar_ss_dedicated_guc_names = NULL;
@@ -372,6 +372,7 @@ static void assign_syslog_facility(int newval, void *extra);
 static void assign_syslog_ident(const char *newval, void *extra);
 static void assign_session_replication_role(int newval, void *extra);
 static bool check_temp_buffers(int *newval, void **extra, GucSource source);
+static bool check_polar_ss_shared_memory_size(int *newval, void **extra, GucSource source);
 static bool check_bonjour(bool *newval, void **extra, GucSource source);
 static bool check_ssl(bool *newval, void **extra, GucSource source);
 static bool check_stage_log_stats(bool *newval, void **extra, GucSource source);
@@ -4726,12 +4727,12 @@ static struct config_int ConfigureNamesInt[] =
 	{
 		{"polar_ss_shared_memory_size", PGC_POSTMASTER, POLAR_SHARED_SERVER,
 			gettext_noop("Sets the shared memory for polar shared server"),
-			gettext_noop("A value of 0 turns off"),
+			gettext_noop("-1 sets it from max_connections. A value of 0 turns off"),
 			GUC_UNIT_KB | POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
 		},
 		&polar_ss_shared_memory_size,
-		1024, 0, INT_MAX,
-		NULL, NULL, NULL
+		-1, -1, INT_MAX,
+		check_polar_ss_shared_memory_size, NULL, NULL
 	},
 
 	{
@@ -15742,6 +15743,19 @@ assign_session_replication_role(int newval, void *extra)
 	 */
 	if (!POLAR_SHARED_SERVER_RUNNING() && SessionReplicationRole != newval)
 		ResetPlanCache();
+}
+
+/*
+ * -1 stays -1 until polar_ss_shared_memory_shmem_size() resolves it.  After
+ * that, a reload has to give it the same value again, or the postmaster would
+ * see a change it can only make on restart.
+ */
+static bool
+check_polar_ss_shared_memory_size(int *newval, void **extra, GucSource source)
+{
+	if (*newval == -1 && polar_ss_shared_memory_size != -1)
+		*newval = polar_ss_choose_shared_memory_size();
+	return true;
 }
 
 static bool

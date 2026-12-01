@@ -159,8 +159,9 @@ polar_session_info(void)
 #define POLAR_SS_NOT_DEDICATED() \
 	(IS_POLAR_SESSION_SHARED() && IS_POLAR_BACKEND_SHARED())
 
+/* -1 counts: polar_ss_shared_memory_shmem_size() resolves it later */
 #define POLAR_SHARED_SERVER_RUNNING() \
-	(polar_enable_shm_aset > 0 && polar_ss_shared_memory_size > 0)
+	(polar_enable_shm_aset > 0 && polar_ss_shared_memory_size != 0)
 
 #define POLAR_SHARED_SERVER_ENABLE() \
 	(POLAR_SHARED_SERVER_RUNNING() && polar_enable_shared_server)

@@ -107,6 +107,7 @@ extern PolarDbRoleSettingArray *polar_ss_db_role_setting_array;
 
 
 
+extern int	polar_ss_choose_shared_memory_size(void);
 extern Size polar_ss_shared_memory_shmem_size(void);
 extern void polar_ss_shared_memory_shmem_init(void);
 extern void polar_ss_shmem_aset_init_backend(void);

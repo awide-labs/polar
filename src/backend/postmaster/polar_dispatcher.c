@@ -30,6 +30,7 @@
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
 #include "utils/faultinjector.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
@@ -3101,6 +3102,19 @@ Size polar_ss_session_context_shmem_size(void)
 }
 
 
+/*
+ * polar_ss_shared_memory_size = -1, in kB: room for every session
+ * max_connections allows, each with an unnamed statement kept between
+ * backends, and no less than the 1 MB that was once the fixed default.
+ */
+#define POLAR_SS_SHARED_MEMORY_PER_CONNECTION	32
+
+int
+polar_ss_choose_shared_memory_size(void)
+{
+	return Max(1024, MaxConnections * POLAR_SS_SHARED_MEMORY_PER_CONNECTION);
+}
+
 Size
 polar_ss_shared_memory_shmem_size(void)
 {
@@ -3108,6 +3122,23 @@ polar_ss_shared_memory_shmem_size(void)
 
 	if (!POLAR_SHARED_SERVER_RUNNING())
 		return size;
+
+	/*
+	 * Resolve -1 here, once max_connections is final, as XLOGShmemSize()
+	 * does for wal_buffers.  PGC_S_DYNAMIC_DEFAULT keeps it from overriding a
+	 * value set anywhere else.
+	 */
+	if (polar_ss_shared_memory_size == -1)
+	{
+		char		buf[32];
+
+		snprintf(buf, sizeof(buf), "%d", polar_ss_choose_shared_memory_size());
+		SetConfigOption("polar_ss_shared_memory_size", buf, PGC_POSTMASTER,
+						PGC_S_DYNAMIC_DEFAULT);
+		if (polar_ss_shared_memory_size == -1)	/* failed to apply it? */
+			SetConfigOption("polar_ss_shared_memory_size", buf, PGC_POSTMASTER,
+							PGC_S_OVERRIDE);
+	}
 
 	size = mul_size(polar_ss_shared_memory_size, 1024);
 	return size;
