@@ -6611,7 +6611,7 @@ struct config_string ConfigureNamesString[] =
 			GUC_LIST_INPUT | GUC_LIST_QUOTE | GUC_SUPERUSER_ONLY | GUC_NOT_IN_SAMPLE | POLAR_GUC_IS_UNCHANGEABLE | POLAR_GUC_IS_INVISIBLE
 		},
 		&polar_internal_shared_preload_libraries,
-		"polar_vfs,polar_resource_manager,pg_cron,polar_io_stat,pgaudit,pg_hint_plan",
+		"polar_vfs,polar_resource_manager,polar_io_stat,pgaudit,pg_hint_plan",
 		NULL, NULL, NULL
 	},
 

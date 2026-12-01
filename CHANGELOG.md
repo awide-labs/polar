@@ -14,6 +14,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   for a while. These statements remain included in the general `splittable`
   count (XCOM-278)
 
+### Changed
+
+- **BREAKING** `pg_cron` is no longer loaded by default. To use the job
+  scheduler, add `pg_cron` to `shared_preload_libraries`; otherwise
+  `CREATE EXTENSION pg_cron` fails and existing jobs do not run
+  (XCOM-275).
+
 ### Fixed
 
 - Fixed read-only queries that prune pages or set hint bits keeping the
