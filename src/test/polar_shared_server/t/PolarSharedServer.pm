@@ -23,6 +23,7 @@ our @EXPORT = qw(
 
 our @EXPORT_OK = qw(
   wire_bind
+  wire_cancel
   wire_close
   wire_connect
   wire_describe
@@ -412,8 +413,8 @@ sub _read_bytes
 # Reads up to ReadyForQuery, or to an error that closes the connection
 # instead.  Returns the error and the last notice message, the rows with their
 # columns joined by '|' and a NULL as an empty one, the command tag, the
-# parameter types of a ParameterDescription and the name:type columns of a
-# RowDescription.
+# parameter types of a ParameterDescription, the name:type columns of a
+# RowDescription and the pid and key of a BackendKeyData.
 sub wire_reply
 {
 	my ($sock) = @_;
@@ -462,6 +463,10 @@ sub wire_reply
 
 			$res{columns} =
 			  join(',', map { "$_:$types{$_}" } sort keys %types);
+		}
+		elsif ($type eq 'K')
+		{
+			@res{qw(pid key)} = unpack('N N', $body);
 		}
 		return \%res if $type eq 'Z';
 	}
@@ -524,7 +529,7 @@ sub wire_open
 
 # Logs in to the postgres database, or to the one given as "database".  The
 # startup packet is what the pool is chosen by, so clients with the same
-# options share one.
+# options share one.  In list context, also returns the login's wire_reply().
 sub wire_login
 {
 	my ($sock, $user, %startup) = @_;
@@ -537,7 +542,23 @@ sub wire_login
 	my $res = wire_exchange($sock, pack('N', length($packet) + 4) . $packet);
 
 	die "could not log in: $res->{error}" if defined $res->{error};
-	return $sock;
+	return wantarray ? ($sock, $res) : $sock;
+}
+
+# Sends a cancel request for session $pid, and returns whether the server
+# closed the connection within $secs seconds, which it does once it has acted
+# on the request.
+sub wire_cancel
+{
+	my ($node, $pid, $key, $secs) = @_;
+	my $sock = wire_open($node);
+
+	defined syswrite($sock, pack('N4', 16, 80877102, $pid, $key))
+	  or die "could not send: $!";
+	my $closed = IO::Select->new($sock)->can_read($secs)
+	  && !sysread($sock, my $buf, 1);
+	close($sock);
+	return $closed ? 1 : 0;
 }
 
 1;

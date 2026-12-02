@@ -832,29 +832,8 @@ polar_switch_to_session(PolarSessionContext *session)
 
 			if (session->is_shared)
 			{
-				SIMPLE_FAULT_INJECTOR("polar_ss_session_activated");
-
 				MySessionPid = session->session_id;
 				MyProc->polar_session_pid = MySessionPid;
-
-				polar_session_info_init(session, old_session);
-				session_restored = polar_session_guc_restore(session, true);
-
-				if (session_restored &&
-					polar_ss_session_schedule_policy == SESSION_SCHEDULE_DEDICATED &&
-					POLAR_SS_NOT_DEDICATED())
-				{
-					MyProc->polar_is_backend_dedicated = true;
-					elog(LOG, "polar shared server set dedicated from polar_ss_session_schedule_policy");
-				}
-
-				/*
-				 * A library preloaded at backend startup could not be acted
-				 * on when it was loaded, because the backend had no client
-				 * yet.  This is the first moment it has one.
-				 */
-				if (session_restored)
-					polar_ss_dedicate_for_preloaded_library();
 			}
 			polar_release_switch_lock();
 		}
@@ -866,6 +845,36 @@ polar_switch_to_session(PolarSessionContext *session)
 		}
 		PG_END_TRY();
 
+		/*
+		 * Without the lock: this can read catalogs, and so wait for a table
+		 * lock for as long as it is held, while signallers would spin.  The
+		 * backend is still reading the command, so a cancel sent meanwhile is
+		 * dropped, as one sent before the switch, and SIGTERM ends it as it
+		 * would after.
+		 */
+		if (session->is_shared)
+		{
+			SIMPLE_FAULT_INJECTOR("polar_ss_session_activated");
+
+			polar_session_info_init(session, old_session);
+			session_restored = polar_session_guc_restore(session, true);
+
+			if (session_restored &&
+				polar_ss_session_schedule_policy == SESSION_SCHEDULE_DEDICATED &&
+				POLAR_SS_NOT_DEDICATED())
+			{
+				MyProc->polar_is_backend_dedicated = true;
+				elog(LOG, "polar shared server set dedicated from polar_ss_session_schedule_policy");
+			}
+
+			/*
+			 * A library preloaded at backend startup could not be acted on
+			 * when it was loaded, because the backend had no client yet. This
+			 * is the first moment it has one.
+			 */
+			if (session_restored)
+				polar_ss_dedicate_for_preloaded_library();
+		}
 	}
 
 	return session_restored;

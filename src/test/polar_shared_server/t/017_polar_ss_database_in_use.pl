@@ -474,8 +474,7 @@ SKIP:
 	);
 	die "no backend for d_unset" unless $started_on =~ /^[1-9]\d*$/;
 
-	# The activation holds the session's lock, which FORCE takes to read
-	# the role.
+	# FORCE gets to the role read while the activation is held.
 	$watch->query_safe(
 		q[SELECT inject_fault('polar_ss_get_roleid_locking', 'skip')]);
 	start_force_drop($watch, $dropper, 'd_unset');
