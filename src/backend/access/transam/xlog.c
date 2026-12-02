@@ -3650,6 +3650,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic,
 
 				if (POLAR_WAL_PIPELINER_READY())
 					polar_wal_pipeline_commit_wait(OldPageRqstPtr);
+				else
 				{
 					WaitXLogInsertionsToFinish(OldPageRqstPtr);
 
