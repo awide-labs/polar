@@ -13,7 +13,9 @@
 #      with, whatever became of the conversion or search_path since;
 #   6. a setting that cannot be made again ends the session with a FATAL,
 #      and its backend with it: nothing the client pipelined is run, and a
-#      client waiting for that backend is still answered;
+#      client waiting for that backend is still answered; a Terminate cut
+#      short by an error saves nothing of the backend's mixed settings as the
+#      session's;
 #   7. a backend's own client_encoding keeps its own conversion functions
 #      after a session that brought others has left;
 #   8. the same on 'fifo', the default policy, with two clients taking turns
@@ -308,6 +310,12 @@ my %one = (database => $koi8u, application_name => 'ss_encoding_one');
 my $cc = wire_connect($node, $user, %one);
 my $cd = wire_connect($node, $user, %one);
 
+# For the cut-short Terminate below: a pool of its own, set up while the
+# conversion still exists.
+my %cut = (database => $koi8u, application_name => 'ss_encoding_cut');
+my $ce = wire_connect($node, $user, %cut);
+wire_exchange($ce, wire_query("SET client_encoding = 'WIN1251'"));
+
 my $one_pid = wire_exchange($cc, wire_query($set_win1251))->{rows}[0];
 is(backend_of($cd), $one_pid,
 	'function dropped: one backend serves both clients');
@@ -351,6 +359,42 @@ is( $ss->wait_for(
 	'function dropped: session gone');
 
 close($_) foreach ($ca, $cb, $cd);
+
+# The Terminate that ends a session whose restore was cut short is itself cut
+# short by an injected error, before the session is closed.  The backend then
+# leaves the session as after any error: it must not save its settings, a mix
+# of the session's and its own, as the session's, so the session's next
+# statement must be refused the same way.
+SKIP:
+{
+	skip 'no fault injector', 4
+	  unless check_pg_config('#define FAULT_INJECTOR 1');
+
+	my $watch = $ss->psql_session(dbname => $koi8u);
+	$watch->query_safe('CREATE EXTENSION faultinjector');
+
+	$watch->query_safe(
+		q[SELECT inject_fault('polar_ss_session_closing', 'error')]);
+	my $cut = wire_exchange($ce,
+		wire_query("INSERT INTO probe VALUES (5, '$a_win1251')"));
+	like(
+		$cut->{error} // '',
+		qr/fault triggered/,
+		'cut short: the Terminate ended in the error');
+	$watch->query_safe(
+		q[SELECT inject_fault('polar_ss_session_closing', 'reset')]);
+
+	my $again = wire_exchange($ce,
+		wire_query("INSERT INTO probe VALUES (6, '$a_win1251')"));
+	like($again->{error} // '',
+		qr/client_encoding/,
+		'cut short: the next statement is refused the same way');
+	ok(defined $again->{error} && closed_by_server($ce),
+		'cut short: connection closed');
+	is(stored_a(5) . stored_a(6), '', 'cut short: nothing stored');
+	close($ce);
+	$watch->quit;
+}
 
 #
 # 7. A backend's own client_encoding, the pool's startup setting, keeps its

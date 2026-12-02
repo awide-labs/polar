@@ -201,7 +201,8 @@ extern struct PolarSessionNamespace *polar_session_namespace_create(MemoryContex
 extern struct PolarSessionSuperUser *polar_session_superuser_create(MemoryContext mctx);
 extern struct PolarSessionAcl *polar_session_acl_create(MemoryContext mctx);
 
-extern bool polar_session_guc_restore(PolarSessionContext *session, bool to_session);
+extern bool polar_session_guc_restore(PolarSessionContext *session, bool to_session,
+									  bool save);
 extern void polar_session_guc_report_unrestored(void) pg_attribute_noreturn();
 extern void polar_session_guc_release(PolarSessionContext *session);
 extern void polar_check_extention_dedicated(const char *extention_name);

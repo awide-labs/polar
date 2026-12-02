@@ -17419,8 +17419,14 @@ polar_session_guc_check_again(struct config_string *conf, PolarSessionGUC *sg,
 	return false;
 }
 
+/*
+ * Puts a shared session's saved settings in place in the backend or, leaving
+ * the session, the backend's own back, after saving the session's values
+ * into it if save is true.
+ */
 bool
-polar_session_guc_restore(PolarSessionContext *session, bool to_session)
+polar_session_guc_restore(PolarSessionContext *session, bool to_session,
+						  bool save)
 {
 	dlist_iter	iter;
 
@@ -17461,11 +17467,14 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 					else
 					{
 						/* deep copy */
-						sg->val.boolval = *conf->variable;
-						if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
-							return false;
-						sg->source = gconf->source;
-						sg->scontext = gconf->scontext;
+						if (save)
+						{
+							sg->val.boolval = *conf->variable;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
+								return false;
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
 
 						new_value.val.boolval = conf->reset_val;
 						new_value.extra = conf->reset_extra;
@@ -17518,11 +17527,14 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 					else
 					{
 						/* deep copy */
-						sg->val.intval = *conf->variable;
-						if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
-							return false;
-						sg->source = gconf->source;
-						sg->scontext = gconf->scontext;
+						if (save)
+						{
+							sg->val.intval = *conf->variable;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
+								return false;
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
 
 						new_value.val.intval = conf->reset_val;
 						new_value.extra = conf->reset_extra;
@@ -17574,11 +17586,14 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 					else
 					{
 						/* deep copy */
-						sg->val.realval = *conf->variable;
-						if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
-							return false;
-						sg->source = gconf->source;
-						sg->scontext = gconf->scontext;
+						if (save)
+						{
+							sg->val.realval = *conf->variable;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
+								return false;
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
 
 						new_value.val.realval = conf->reset_val;
 						new_value.extra = conf->reset_extra;
@@ -17632,28 +17647,31 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 					else
 					{
 						/* deep copy */
-						if (!polar_session_guc_copy_string(&sg->val.stringval, session->memory_context, *conf->variable))
-							return false;
-						if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context,
-														  check_on_restore ? NULL : gconf->extra, NULL))
-							return false;
-
-						/*
-						 * In place of its extra, client_encoding keeps the
-						 * conversion functions it is set up with.
-						 */
-						if (conf->check_hook == check_client_encoding)
+						if (save)
 						{
-							Oid		   *procs;
+							if (!polar_session_guc_copy_string(&sg->val.stringval, session->memory_context, *conf->variable))
+								return false;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context,
+															  check_on_restore ? NULL : gconf->extra, NULL))
+								return false;
 
-							procs = MemoryContextAlloc(session->memory_context,
-													   2 * sizeof(Oid));
-							polar_get_client_conversion_procs(&procs[0],
-															  &procs[1]);
-							sg->extra = procs;
+							/*
+							 * In place of its extra, client_encoding keeps
+							 * the conversion functions it is set up with.
+							 */
+							if (conf->check_hook == check_client_encoding)
+							{
+								Oid		   *procs;
+
+								procs = MemoryContextAlloc(session->memory_context,
+														   2 * sizeof(Oid));
+								polar_get_client_conversion_procs(&procs[0],
+																  &procs[1]);
+								sg->extra = procs;
+							}
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
 						}
-						sg->source = gconf->source;
-						sg->scontext = gconf->scontext;
 
 						/* its conversion functions leave with the session */
 						if (conf->check_hook == check_client_encoding)
@@ -17731,11 +17749,14 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session)
 					else
 					{
 						/* deep copy */
-						sg->val.enumval = *conf->variable;
-						if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
-							return false;
-						sg->source = gconf->source;
-						sg->scontext = gconf->scontext;
+						if (save)
+						{
+							sg->val.enumval = *conf->variable;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra, NULL))
+								return false;
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
 
 						new_value.val.enumval = conf->reset_val;
 						new_value.extra = conf->reset_extra;

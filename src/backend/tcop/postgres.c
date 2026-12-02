@@ -5537,6 +5537,8 @@ PostgresMain(const char *dbname, const char *username)
 				{
 					PolarSessionContext *current_session = polar_session();
 
+					SIMPLE_FAULT_INJECTOR("polar_ss_session_closing");
+
 					/* recovery backend state to idle */
 					AbortOutOfAnyTransaction();
 					if (polar_session_has_temp_namespace(polar_session()))

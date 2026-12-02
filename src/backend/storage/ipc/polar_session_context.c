@@ -45,6 +45,13 @@ bool		polar_restoring_backend_gucs = false;
  */
 static slock_t *held_switch_lock = NULL;
 
+/*
+ * Set while the settings of the session switched to are put in place.  An
+ * ERROR in between leaves some of the backend's own, which leaving the
+ * session must not save as the session's.
+ */
+static bool session_restore_pending = false;
+
 static Bitmapset *session_id_bitmapset = NULL;
 PolarSessionContext *polar_session_contexts = NULL;
 
@@ -802,13 +809,17 @@ polar_switch_to_session(PolarSessionContext *session)
 				bool		restored PG_USED_FOR_ASSERTS_ONLY;
 
 				/*
-				 * It fails only if a copy into the session's memory returns
-				 * NULL, which MemoryContextAlloc() never does.
+				 * The backend's own values go back in any case; the session's
+				 * are saved unless it closes or its restore was cut short.
+				 * Saving fails only if a copy into the session's memory
+				 * returns NULL, which MemoryContextAlloc() never does.
 				 */
 				polar_restoring_backend_gucs = true;
-				restored = old_session->will_close ||
-					polar_session_guc_restore(old_session, false);
+				restored = polar_session_guc_restore(old_session, false,
+													 !old_session->will_close &&
+													 !session_restore_pending);
 				polar_restoring_backend_gucs = false;
+				session_restore_pending = false;
 				Assert(restored);
 
 				session->current_pid = -1;
@@ -856,8 +867,16 @@ polar_switch_to_session(PolarSessionContext *session)
 		{
 			SIMPLE_FAULT_INJECTOR("polar_ss_session_activated");
 
+			/*
+			 * Stays up after a restore cut short, until the leave that
+			 * follows: the backend's settings are then a mix the session must
+			 * not be saved with, whichever way the leave is reached.
+			 */
+			session_restore_pending = true;
 			polar_session_info_init(session, old_session);
-			session_restored = polar_session_guc_restore(session, true);
+			session_restored = polar_session_guc_restore(session, true, false);
+			if (session_restored)
+				session_restore_pending = false;
 
 			if (session_restored &&
 				polar_ss_session_schedule_policy == SESSION_SCHEDULE_DEDICATED &&
