@@ -4150,6 +4150,21 @@ struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"polar_read_through_max_holes", PGC_USERSET, POLAR_IO_MANAGEMENT,
+			gettext_noop("Sets how many consecutive cached blocks a read may cover."),
+			gettext_noop("A multi-block read normally stops at a block that is "
+						 "already in the buffer pool. A run of up to this many "
+						 "cached blocks is instead read over and the data read "
+						 "for them is discarded, so the read can continue. "
+						 "0 turns this off."),
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGEABLE
+		},
+		&polar_read_through_max_holes,
+		8, 0, MAX_IO_COMBINE_LIMIT - 2,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"polar_write_combine_limit", PGC_USERSET, POLAR_IO_MANAGEMENT,
 			gettext_noop("Limit on the size of write combine."),
 			NULL,

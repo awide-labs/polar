@@ -57,6 +57,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Performance
 
+- Add `polar_read_through_max_holes` to let multi-block reads from, VACUUM,
+  sequential scans and ANALYZE continue across short runs of cached blocks.
+  This reduces read requests on partly cached tables at the cost of reading
+  some blocks again. The default is 8. (XCOM-288)
 - VACUUM now uses streaming reads in both heap passes and sequential B-tree,
   GiST, and SP-GiST index scans so consecutive pages can share storage
   requests. (XCOM-283)
