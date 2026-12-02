@@ -5915,6 +5915,13 @@ RemoveNonParentXlogFiles(XLogRecPtr switchpoint, TimeLineID newTLI)
 	char		polar_path[MAXPGPATH];
 
 	/*
+	 * pg_wal of a replica lives in shared storage owned by the primary, which
+	 * the replica must not write to.
+	 */
+	if (polar_is_replica())
+		return;
+
+	/*
 	 * Initialize info about where to begin the work.  This will recycle,
 	 * somewhat arbitrarily, 10 future segments.
 	 */

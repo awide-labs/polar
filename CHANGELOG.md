@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a replica failing to start with "replica counld not write in
+  shared storage by dio" after it was moved onto the storage of a
+  promoted standby (XCOM-264)
 - Fix a CSN visibility bug on shared-storage replicas that could cause
   queries to skip an updated row and `count(*)` to undercount (XCOM-264)
 
