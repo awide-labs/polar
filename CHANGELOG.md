@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Add the `unflushed` counter to the `polar_stat_proxy_info` view in
+  `polar_monitor`: the number of statements whose WAL was not immediately
+  flushed to storage, so the proxy kept the next query on the primary
+  for a while. These statements remain included in the general `splittable`
+  count (XCOM-278)
+
 ### Fixed
 
 - Fixed a crash of a standby with parallel replay when a session read a

@@ -431,12 +431,25 @@ polar_send_proxy_info(StringInfo buf)
 
 		if (split_state != POLAR_RFQ_UNSPLITTABLE_HARD)
 		{
+			char		marker;
+
 			/* See PolarRfqSplitState above for what 'x' vs 'w' means. */
-			char		marker = (split_state == POLAR_RFQ_SPLITTABLE) ? 'x' : 'w';
+			if (split_state == POLAR_RFQ_SPLITTABLE)
+				marker = 'x';
+			else
+			{
+				marker = 'w';
+				polar_stat_update_proxy_info(polar_stat_proxy->proxy_unflushed_wal);
+			}
+
+			/*
+			 * Even with unflushed WAL, transactions are splittable from the
+			 * proxy's perspective.
+			 */
+			polar_stat_update_proxy_info(polar_stat_proxy->proxy_splittable);
 
 			pq_sendbyte(buf, marker);
 			pq_sendstring(buf, xids);
-			polar_stat_update_proxy_info(polar_stat_proxy->proxy_splittable);
 		}
 		else
 			polar_stat_update_proxy_info(polar_stat_proxy->proxy_unsplittable);

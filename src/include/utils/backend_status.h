@@ -396,6 +396,8 @@ typedef struct PolarStat_Proxy
 	uint64		proxy_total;	/* Total count of SQL */
 	uint64		proxy_splittable;	/* Total count of splittable SQL */
 	uint64		proxy_disablesplit; /* Total count of disablesplit SQL */
+	uint64		proxy_unflushed_wal;	/* Total count of SQL statements with
+										 * unflushed WAL during RFQ */
 	uint64		proxy_unsplittable; /* Total count of unsplittable SQL */
 	uint64		proxy_error;	/* Total count of unsplittable for error SQL */
 	uint64		proxy_lock;		/* Total count of unsplittable for lock SQL */

@@ -92,7 +92,7 @@ select * from pfs_info();
 select COUNT(polar_get_fullpage_stat()) >= 0 As result;
 select polar_used_logindex_fullpage_snapshot_mem_tbl_size() >= 0 As result;
 
-select count(*) >= 0 AS result from polar_stat_proxy_info;
+select reason from polar_stat_proxy_info order by reason;
 
 select polar_stat_reset_proxy_info();
 

@@ -33,6 +33,7 @@ static char *polar_stat_proxy_infos[] = {
 	"total",
 	"splittable",
 	"disablesplit",
+	"unflushed",
 	"unsplittable",
 	"error",
 	"lock",
