@@ -8,7 +8,8 @@
 #
 #-------------------------------------------------------------------------
 
-EXTRA_INSTALL = src/test/modules/injection_points contrib/test_decoding external/polar_monitor external/polar_worker
+EXTRA_INSTALL = src/test/modules/injection_points contrib/pageinspect contrib/pg_buffercache \
+	contrib/test_decoding external/polar_monitor external/polar_worker
 
 subdir = src/test/polar
 top_builddir = ../../..

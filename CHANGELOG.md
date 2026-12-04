@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [17.12.3] - 2026-12-04
+
+### Fixed
+
+- Fixed a replica failing to start with "replica counld not write in
+  shared storage by dio" after it was moved onto the storage of a
+  promoted standby (XCOM-264)
+- Fix a CSN visibility bug on shared-storage replicas that could cause
+  queries to skip an updated row and `count(*)` to undercount (XCOM-264)
+
 ## [17.12.2] - 2026-12-03
 
 ## [17.12.1] - 2026-11-30
@@ -437,7 +447,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   partitions (currently 64), with each partition having its own lock, control
   structure and statistics (XCOM-38)
 
-[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.2..POLARDB_17_STABLE
+[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.3..POLARDB_17_STABLE
+[17.12.3]: https://github.com/awide-labs/polar/compare/v17.12.2..v17.12.3
 [17.12.2]: https://github.com/awide-labs/polar/compare/v17.12.1..v17.12.2
 [17.12.1]: https://github.com/awide-labs/polar/compare/v17.12.0..v17.12.1
 [17.12.0]: https://github.com/awide-labs/polar/compare/v17.11.2..v17.12.0

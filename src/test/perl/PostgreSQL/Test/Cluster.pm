@@ -1181,6 +1181,8 @@ sub start
 
 	BAIL_OUT("node \"$name\" is already running") if defined $self->{_pid};
 
+	delete $self->{_polar_cleaned};
+
 	print("### Starting node \"$name\"\n");
 
 	# Temporarily unset PGAPPNAME so that the server doesn't
@@ -2080,6 +2082,8 @@ END
 	# Replica nodes and do checksums for other nodes.
 	foreach my $node (@all_nodes)
 	{
+		next if $node->{_polar_cleaned};
+
 		if ($node->polar_get_node_type ne 'replica')
 		{
 			my $datadir = $node->data_dir;
@@ -2151,6 +2155,7 @@ END
 
 	foreach my $node (@all_nodes)
 	{
+		next if $node->{_polar_cleaned};
 		next if $node->polar_get_node_type eq 'replica';
 
 		# During unclean termination (which could be a signal or some
@@ -2205,10 +2210,15 @@ sub clean_node
 {
 	my $self = shift;
 
-	rmtree $self->{_basedir} unless defined $self->{_pid};
+	return if defined $self->{_pid};
+
+	rmtree $self->{_basedir};
 	rmtree $self->{_polar_datadir}
-	  unless (defined $self->{_pid}
-		|| $self->polar_get_node_type eq 'replica');
+	  unless $self->polar_get_node_type eq 'replica';
+
+	# A node created later under the same name reuses these directories,
+	# so the END block must not treat them as ours.
+	$self->{_polar_cleaned} = 1;
 	return;
 }
 
