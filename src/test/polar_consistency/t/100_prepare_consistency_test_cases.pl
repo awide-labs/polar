@@ -23,7 +23,7 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 use PolarDB::DCRegression;
-use POSIX qw(ceil);
+use POSIX ();
 use IO::Pipe;
 use IPC::Run;
 use Cwd qw(abs_path);
@@ -308,14 +308,33 @@ foreach my $res (@prepare_results)
 		next;
 	}
 
-	# Large schedules: split into $num_workers chunks by test count
-	my $chunk_size = ceil($total_tests / $num_workers);
-	for (my $i = 0; $i < $num_workers; $i++)
+	# Large schedules: split into $num_workers chunks of about the same size
+	# of sql, as the time to prepare a test line follows the size of its
+	# tests rather than their number.
+	my @sizes;
+	foreach my $it (@items)
 	{
-		my $start_test = $i * $chunk_size;
-		last if $start_test >= $total_tests;
-		my $end_test = $start_test + $chunk_size - 1;
-		$end_test = $total_tests - 1 if $end_test >= $total_tests;
+		next unless $it->{type} eq 'test';
+		my ($tests) = $it->{line} =~ /^test:\s*(.+)/;
+		push @sizes, sum0(map { -s "$sql_dir/$_.sql" // 0 } split(' ', $tests));
+	}
+	my $total_size = sum0(@sizes);
+	my @chunk_ends;
+	my $size = 0;
+	for (my $t = 0; $t < $total_tests; $t++)
+	{
+		$size += $sizes[$t];
+		push @chunk_ends, $t
+		  if @chunk_ends < $num_workers - 1
+		  && $t < $total_tests - 1
+		  && $size >= $total_size * (@chunk_ends + 1) / $num_workers;
+	}
+	push @chunk_ends, $total_tests - 1;
+
+	for (my $i = 0; $i < @chunk_ends; $i++)
+	{
+		my $start_test = $i == 0 ? 0 : $chunk_ends[ $i - 1 ] + 1;
+		my $end_test = $chunk_ends[$i];
 
 		my $chunk_file = "${schedule_file}_chunk_${i}";
 		open my $out, '>', $chunk_file
@@ -383,28 +402,135 @@ foreach my $res (@prepare_results)
 	}
 }
 
+# Run $code in a child process; it exits with 1 if $code dies.  POSIX::_exit
+# skips the END block of Cluster, which would stop the nodes of the parent.
+sub run_in_child
+{
+	my ($code) = @_;
+	my $pid = fork();
+	die "fork() failed: $!" unless defined $pid;
+	return $pid if $pid;
+
+	eval { $code->() };
+	print "$@" if $@;
+	POSIX::_exit($@ ? 1 : 0);
+}
+
+sub dump_cores
+{
+	if (-e `printf polar_dump_core`)
+	{
+		print `ps -ef | grep postgres: | xargs -n 1 -P 0 gcore`;
+	}
+}
+
+# Prepare one work item in both phases; returns the phase 2 result and dies
+# when anything else fails.  Runs in a worker process.
+sub prepare_work_item
+{
+	my ($wi) = @_;
+	my ($schedule_file, $sql_dir, $mode, $prefix_file) = @{ $work_items[$wi] };
+	my $replay_dir =
+	  "$PostgreSQL::Test::Utils::tmp_check/dccheck_replay_w${wi}";
+
+	# The phase 2 cluster is set up and gets the tests before the chunk
+	# replayed while phase 1 runs, so that only one replay delays the worker.
+	my $node_p2 = PostgreSQL::Test::Cluster->new("primary2_w${wi}");
+	$node_p2->polar_init_primary;
+	my $node_r1 = PostgreSQL::Test::Cluster->new("replica1_w${wi}");
+	$node_r1->polar_init_replica($node_p2);
+	$node_p2->append_conf('postgresql.conf',
+		"synchronous_standby_names='" . $node_r1->name . "'");
+	$node_p2->start;
+	$node_p2->polar_create_slot($node_r1->name);
+	$node_r1->start;
+	my @replicas_p2 = ($node_r1);
+	my $regress_p2 = DCRegression->create_new_test($node_p2);
+	$regress_p2->set_test_mode("prepare_testcase_phase_2");
+
+	# Phase 1 and the replay run in separate processes, as
+	# DCRegression::test() reaps its children with wait().
+	my $replay_pid;
+	$replay_pid = run_in_child(
+		sub {
+			replay_schedule($node_p2, \@replicas_p2, $prefix_file,
+				"${replay_dir}_p2");
+		}) if defined $prefix_file;
+
+	## Phase 1: single primary, no replicas
+	my $phase1_pid = run_in_child(
+		sub {
+			print "Worker $wi: phase 1 for $schedule_file\n";
+
+			my $node_p1 = PostgreSQL::Test::Cluster->new("primary1_w${wi}");
+			$node_p1->polar_init_primary;
+			$node_p1->start;
+
+			my @replicas = ();
+			my $regress = DCRegression->create_new_test($node_p1);
+			$regress->set_test_mode("prepare_testcase_phase_1");
+			replay_schedule($node_p1, \@replicas, $prefix_file,
+				"${replay_dir}_p1")
+			  if defined $prefix_file;
+
+			my $failed =
+			  $regress->test($schedule_file, $sql_dir, \@replicas);
+
+			$node_p1->stop;
+			$node_p1->clean_node();
+
+			if ($failed)
+			{
+				dump_cores();
+				die "phase 1 failed ($failed)";
+			}
+		});
+
+	waitpid($phase1_pid, 0);
+	if ($?)
+	{
+		kill 'TERM', $replay_pid if $replay_pid;
+		die "phase 1 failed";
+	}
+	if ($replay_pid)
+	{
+		waitpid($replay_pid, 0);
+		die "phase 2 replay failed" if $?;
+	}
+
+	## Phase 2: primary + synchronous replica
+	print "Worker $wi: phase 2 for $schedule_file\n";
+
+	my $failed =
+	  $regress_p2->test($schedule_file, $sql_dir, \@replicas_p2);
+	dump_cores() if $failed;
+
+	my @nodes = ($node_p2, $node_r1);
+	$regress_p2->shutdown_all_nodes(\@nodes);
+	$node_p2->clean_node();
+	$node_r1->clean_node();
+
+	return $failed;
+}
+
 note "Spawning " . scalar(@work_items)
-  . " workers in batches of $num_workers"
+  . " workers, at most $num_workers at a time"
   . " (max_live_children=$DCRegression::max_live_children)";
 
-# Fork workers in batches of $num_workers to cap the number of
-# simultaneously live PG cluster sets.  Each worker owns up to 2 PG
-# instances (phase-1 primary; phase-2 primary + replica), so the peak
-# concurrent instance count is 2 * $num_workers.
+# Run at most $num_workers workers at a time to cap the number of live PG
+# instances: each worker owns 3 (phase 1 primary; phase 2 primary and
+# replica, set up during phase 1).  A new worker starts as soon as one ends.
 my $any_failed = 0;
+my %running;    # pid -> worker
+my $next_wi = 0;
 
-for (
-	my $batch_start = 0;
-	$batch_start < scalar @work_items;
-	$batch_start += $num_workers)
+while (%running or ($next_wi < @work_items and !$any_failed))
 {
-	my $batch_end = $batch_start + $num_workers - 1;
-	$batch_end = $#work_items if $batch_end > $#work_items;
-
-	my @batch_workers;
-
-	for (my $wi = $batch_start; $wi <= $batch_end; $wi++)
+	while ($next_wi < @work_items
+		and keys %running < $num_workers
+		and !$any_failed)
 	{
+		my $wi = $next_wi++;
 		my $pipe = IO::Pipe->new();
 		my $pid = fork();
 		die "fork() failed: $!" unless defined $pid;
@@ -421,86 +547,7 @@ for (
 			open(STDERR, '>&', \*STDOUT)
 			  or die "Cannot redirect STDERR: $!";
 
-			my ($schedule_file, $sql_dir, $mode, $prefix_file) =
-			  @{$work_items[$wi]};
-			my $replay_dir =
-			  "$PostgreSQL::Test::Utils::tmp_check/dccheck_replay_w${wi}";
-			my $failed = 0;
-
-			eval {
-				## Phase 1: single primary, no replicas
-				print "Worker $wi: phase 1 for $schedule_file\n";
-
-				my $node_p1 =
-				  PostgreSQL::Test::Cluster->new("primary1_w${wi}");
-				$node_p1->polar_init_primary;
-				$node_p1->start;
-
-				my @replicas = ();
-				my $regress = DCRegression->create_new_test($node_p1);
-				$regress->set_test_mode("prepare_testcase_phase_1");
-				replay_schedule($node_p1, \@replicas, $prefix_file,
-					"${replay_dir}_p1")
-				  if defined $prefix_file;
-
-				$failed =
-				  $regress->test($schedule_file, $sql_dir, \@replicas);
-
-				$node_p1->stop;
-				$node_p1->clean_node();
-
-				if ($failed)
-				{
-					if (-e `printf polar_dump_core`)
-					{
-						print
-						  `ps -ef | grep postgres: | xargs -n 1 -P 0 gcore`;
-					}
-					die "phase 1 failed ($failed)";
-				}
-
-				## Phase 2: primary + synchronous replica
-				print "Worker $wi: phase 2 for $schedule_file\n";
-
-				my $node_p2 =
-				  PostgreSQL::Test::Cluster->new("primary2_w${wi}");
-				$node_p2->polar_init_primary;
-				my $node_r1 =
-				  PostgreSQL::Test::Cluster->new("replica1_w${wi}");
-				$node_r1->polar_init_replica($node_p2);
-				$node_p2->append_conf('postgresql.conf',
-					"synchronous_standby_names='"
-					  . $node_r1->name . "'");
-
-				$node_p2->start;
-				$node_p2->polar_create_slot($node_r1->name);
-				$node_r1->start;
-
-				@replicas = ($node_r1);
-				$regress = DCRegression->create_new_test($node_p2);
-				$regress->set_test_mode("prepare_testcase_phase_2");
-				replay_schedule($node_p2, \@replicas, $prefix_file,
-					"${replay_dir}_p2")
-				  if defined $prefix_file;
-
-				$failed =
-				  $regress->test($schedule_file, $sql_dir, \@replicas);
-
-				if ($failed)
-				{
-					if (-e `printf polar_dump_core`)
-					{
-						print
-						  `ps -ef | grep postgres: | xargs -n 1 -P 0 gcore`;
-					}
-				}
-
-				my @nodes = ($node_p2, $node_r1);
-				$regress->shutdown_all_nodes(\@nodes);
-				$node_p2->clean_node();
-				$node_r1->clean_node();
-			};
-
+			my $failed = eval { prepare_work_item($wi) };
 			if ($@)
 			{
 				print $pipe "FAIL:$@\n";
@@ -513,41 +560,42 @@ for (
 
 		# ---- Parent ----
 		$pipe->reader();
-		push @batch_workers,
-		  {
-			pid  => $pid,
+		$running{$pid} = {
 			pipe => $pipe,
 			item => $work_items[$wi],
-			idx  => $wi
-		  };
+			idx => $wi,
+			start => time()
+		};
 	}
 
-	foreach my $w (@batch_workers)
+	my $pid = waitpid(-1, 0);
+	last if $pid <= 0;
+	my $w = delete $running{$pid};
+	next unless defined $w;
+	my $exit_code = $? >> 8;
+	my $result = readline($w->{pipe}) // "NO_RESPONSE";
+	chomp $result;
+
+	my ($sched) = @{ $w->{item} };
+	my $worker_ok = ($exit_code == 0 && $result eq "OK");
+
+	ok($worker_ok,
+		"Worker $w->{idx}: prepare test cases for $sched in "
+		  . (time() - $w->{start}) . "s");
+
+	if (!$worker_ok)
 	{
-		waitpid($w->{pid}, 0);
-		my $exit_code = $? >> 8;
-		my $result = readline($w->{pipe}) // "NO_RESPONSE";
-		chomp $result;
-
-		my ($sched) = @{$w->{item}};
-		my $worker_ok = ($exit_code == 0 && $result eq "OK");
-
-		ok($worker_ok, "Worker $w->{idx}: prepare test cases for $sched");
-
-		if (!$worker_ok)
-		{
-			$any_failed = 1;
-			diag "Worker $w->{idx} FAILED for $sched"
-			  . " (exit=$exit_code, result=$result)";
-			diag "See worker_$w->{idx}.log for details";
-		}
+		$any_failed = 1;
+		diag "Worker $w->{idx} FAILED for $sched"
+		  . " (exit=$exit_code, result=$result)";
+		diag "See worker_$w->{idx}.log for details";
 	}
+}
 
-	if ($any_failed)
-	{
-		diag "Worker logs preserved: worker_*.log";
-		BAIL_OUT("Some workers failed");
-	}
+if ($any_failed)
+{
+	diag "Worker logs preserved: worker_*.log";
+	BAIL_OUT("Some workers failed");
 }
 
 $cost_time = time() - $worker_start_time;
