@@ -7,4 +7,6 @@
 /dccheck_env
 /parallel_schedule_chunk_*
 /polar_check_schedule_chunk_*
+/parallel_schedule_prefix_*
+/polar_check_schedule_prefix_*
 /worker_*.log

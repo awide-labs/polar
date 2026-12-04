@@ -25,8 +25,10 @@ use Test::More;
 use PolarDB::DCRegression;
 use POSIX qw(ceil);
 use IO::Pipe;
+use IPC::Run;
 use Cwd qw(abs_path);
-use File::Basename qw(fileparse);
+use File::Basename qw(dirname fileparse);
+use List::Util qw(sum0);
 
 # No need to use pgbench while preparing sql files
 $ENV{with_pgbench} = 0;
@@ -141,6 +143,74 @@ sub parse_schedule_file
 	return $wrote_any;
 }
 
+# Run a schedule on the primary without checking anything, to build the
+# database state that the tests after it depend on.  The sql is taken from
+# the regress source tree, as the other workers rewrite sql/ meanwhile, and
+# goes through the same rewrite as in phase 1.  Files the tests write on the
+# server go to $out_dir, as another worker may run the same tests.
+sub replay_schedule
+{
+	my ($node_primary, $replicas, $schedule_file, $out_dir) = @_;
+	my @nodes = ($node_primary, @{$replicas});
+	my $psql = $node_primary->installed_command('psql');
+	my $connstr = $node_primary->connstr('regression');
+
+	PostgreSQL::Test::Utils::system_or_bail("mkdir", "-p",
+		"$out_dir/results");
+	local $ENV{PG_ABS_BUILDDIR} = $out_dir;
+
+	open my $fh, '<', $schedule_file
+	  or die "Failed to open $schedule_file: $!";
+	while (my $line = <$fh>)
+	{
+		if ($line =~ /^\s*polar_guc:\s*([^\s]+)\s*=\s*(.+?)\s*$/)
+		{
+			$_->safe_psql('regression',
+				"ALTER SYSTEM SET $1 TO $2; SELECT pg_reload_conf();")
+			  foreach @nodes;
+			next;
+		}
+		next unless $line =~ /^test:\s*(.+)/;
+
+		my @tests = split(' ', $1);
+		while (my @batch =
+			splice(@tests, 0, $DCRegression::max_live_children))
+		{
+			my @runs;
+			foreach my $test (@batch)
+			{
+				my $sql = "$out_dir/$test.sql";
+				PostgreSQL::Test::Utils::system_or_bail("mkdir", "-p",
+					dirname($sql));
+				unlink $sql;
+				DCRegression->try_rewrite_sql_file(
+					"$regress_sql_dir/$test.sql", $sql);
+				my $h = IPC::Run::start(
+					[
+						$psql, '-XAtq', '--set=SORT_RESULT=on',
+						'-d', $connstr, '-f', $sql
+					],
+					'<', \undef,
+					'>', "$out_dir/$test.out",
+					'2>&1',
+					IPC::Run::timeout(
+						10 * $PostgreSQL::Test::Utils::timeout_default));
+				push @runs, [ $test, $h ];
+			}
+			foreach my $run (@runs)
+			{
+				my ($test, $h) = @{$run};
+				$h->finish;
+				note "replay of $test exited with " . $h->result
+				  if $h->result;
+			}
+		}
+	}
+	close $fh;
+
+	$node_primary->safe_psql('regression', 'SELECT 1');
+}
+
 my $start_time = time();
 
 # Copy SQL files directly from regress source directory instead of running
@@ -251,6 +321,17 @@ foreach my $res (@prepare_results)
 		open my $out, '>', $chunk_file
 		  or die "Failed to create $chunk_file: $!";
 
+		# The tests of a chunk use objects created by the tests before it,
+		# so the worker first replays those (see replay_schedule).
+		my $prefix_file;
+		my $prefix;
+		if ($start_test > 0)
+		{
+			$prefix_file = "${schedule_file}_prefix_${i}";
+			open $prefix, '>', $prefix_file
+			  or die "Failed to create $prefix_file: $!";
+		}
+
 		# Walk the schedule and emit only the slice belonging to this chunk.
 		# polar_guc lines set BEFORE the chunk start are accumulated into a
 		# preamble (latest value per key wins) and emitted once before the
@@ -265,6 +346,7 @@ foreach my $res (@prepare_results)
 		{
 			if ($it->{type} eq 'test')
 			{
+				print $prefix "$it->{line}\n" if $seen < $start_test;
 				if ($seen >= $start_test && $seen <= $end_test)
 				{
 					if (!$preamble_emitted)
@@ -281,6 +363,7 @@ foreach my $res (@prepare_results)
 				# polar_guc applies to tests at indices >= $seen
 				next if $seen > $end_test;
 
+				print $prefix "$it->{line}\n" if $seen < $start_test;
 				if ($seen <= $start_test)
 				{
 					push @preamble_order, $it->{key}
@@ -295,7 +378,8 @@ foreach my $res (@prepare_results)
 		}
 
 		close $out;
-		push @work_items, [$chunk_file, $sql_dir, $mode];
+		close $prefix if defined $prefix;
+		push @work_items, [ $chunk_file, $sql_dir, $mode, $prefix_file ];
 	}
 }
 
@@ -337,7 +421,10 @@ for (
 			open(STDERR, '>&', \*STDOUT)
 			  or die "Cannot redirect STDERR: $!";
 
-			my ($schedule_file, $sql_dir, $mode) = @{$work_items[$wi]};
+			my ($schedule_file, $sql_dir, $mode, $prefix_file) =
+			  @{$work_items[$wi]};
+			my $replay_dir =
+			  "$PostgreSQL::Test::Utils::tmp_check/dccheck_replay_w${wi}";
 			my $failed = 0;
 
 			eval {
@@ -352,6 +439,9 @@ for (
 				my @replicas = ();
 				my $regress = DCRegression->create_new_test($node_p1);
 				$regress->set_test_mode("prepare_testcase_phase_1");
+				replay_schedule($node_p1, \@replicas, $prefix_file,
+					"${replay_dir}_p1")
+				  if defined $prefix_file;
 
 				$failed =
 				  $regress->test($schedule_file, $sql_dir, \@replicas);
@@ -389,6 +479,9 @@ for (
 				@replicas = ($node_r1);
 				$regress = DCRegression->create_new_test($node_p2);
 				$regress->set_test_mode("prepare_testcase_phase_2");
+				replay_schedule($node_p2, \@replicas, $prefix_file,
+					"${replay_dir}_p2")
+				  if defined $prefix_file;
 
 				$failed =
 				  $regress->test($schedule_file, $sql_dir, \@replicas);
@@ -463,11 +556,48 @@ note "All workers completed in ${cost_time}s";
 # Clean up worker logs on success
 unlink glob "worker_*.log";
 
-# save schedule file list to dccheck_schedule_list
+my %undefined_table;
+foreach my $res (@prepare_results)
+{
+	my ($schedule_file, $sql_dir) = @{$res};
+	open my $fh, '<', $schedule_file
+	  or die "Failed to read $schedule_file: $!";
+	while (my $line = <$fh>)
+	{
+		next unless $line =~ /^test:\s*(.+)/;
+		foreach my $test (split(' ', $1))
+		{
+			open my $sql, '<', "$sql_dir/$test.sql"
+			  or die "Failed to read $sql_dir/$test.sql: $!";
+			my $n = grep { /^-- POLAR_END\w*:42P01\b/ } <$sql>;
+			close $sql;
+			$undefined_table{$test} = $n if $n;
+		}
+	}
+	close $fh;
+}
+
+# Blocks failing with undefined_table mostly use objects that a test earlier
+# in the schedule should have created.  The limit is the count of a
+# preparation without chunks (DCCHECK_WORKERS=1); more means that some tests
+# ran without the state they depend on.
+my $max_undefined_table = $ENV{DCCHECK_MAX_UNDEFINED_TABLE} // 36;
+my $undefined_table_total = sum0(values %undefined_table);
+ok($undefined_table_total <= $max_undefined_table,
+	"blocks failing with undefined_table: $undefined_table_total"
+	  . " (at most $max_undefined_table)")
+  or diag join("\n",
+	map { "$_: $undefined_table{$_}" }
+	  sort { $undefined_table{$b} <=> $undefined_table{$a} }
+	  keys %undefined_table);
+
+# Save the schedule list for the downstream tests.  Each chunk was prepared
+# on the state left by all the tests before it, so they run whole schedules
+# rather than chunks.
 PostgreSQL::Test::Utils::system_or_bail("rm", "-f", "$schedule_list");
 open my $dccheck_schedule, '>', $schedule_list
   or die "Failed to open $schedule_list: $!";
-foreach my $item (@work_items)
+foreach my $item (@prepare_results)
 {
 	my ($schedule_file, $sql_dir, $mode) = @{$item};
 	print $dccheck_schedule "$schedule_file,$sql_dir,$mode\n";
