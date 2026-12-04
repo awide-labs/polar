@@ -137,7 +137,7 @@ extern pg_atomic_uint32 polar_flush_list_next;
 
 extern int	polar_get_batch_buffer(int *batch_buf, int bgwriter_flush_batch_size, FlushList *list);
 extern void polar_remove_buffer_from_flush_list(BufferDesc *buf);
-extern void polar_put_buffer_to_flush_list(BufferDesc *buf, XLogRecPtr lsn);
+extern bool polar_put_buffer_to_flush_list(BufferDesc *buf, XLogRecPtr lsn);
 extern void polar_adjust_position_in_flush_list(BufferDesc *buf);
 extern Size polar_flush_list_ctl_shmem_size(void);
 extern void polar_init_flush_list_ctl(bool init);

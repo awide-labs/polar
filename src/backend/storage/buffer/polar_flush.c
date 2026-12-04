@@ -470,9 +470,15 @@ polar_remove_buffer_from_flush_list(BufferDesc *buf)
  *
  * When buffer is modified for the first time, add it to flush list. If lsn is
  * invalid, we will set a fake lsn. Caller should have required the buffer
- * content exclusive lock already.
+ * content exclusive lock or BM_IO_IN_PROGRESS already.
+ *
+ * Returns false if the buffer is already in flush list. During parallel
+ * replay a backend that has read the page (holding only BM_IO_IN_PROGRESS)
+ * and a replay worker (holding the content lock) can both see an invalid
+ * oldest lsn and get here for the same buffer, so the check must be done
+ * under the flush list lock.
  */
-void
+bool
 polar_put_buffer_to_flush_list(BufferDesc *buf,
 							   XLogRecPtr lsn)
 {
@@ -481,8 +487,11 @@ polar_put_buffer_to_flush_list(BufferDesc *buf,
 
 	SpinLockAcquire(&list->flushlist_lock);
 
-	/* The buffer must be not in flush list */
-	Assert(buffer_not_in_flush_list(buf));
+	if (!buffer_not_in_flush_list(buf))
+	{
+		SpinLockRelease(&list->flushlist_lock);
+		return false;
+	}
 
 	/* Allocate the current insert lsn as a fake oldest lsn */
 	if (XLogRecPtrIsInvalid(lsn))
@@ -498,6 +507,8 @@ polar_put_buffer_to_flush_list(BufferDesc *buf,
 
 	if (buf->tag.forkNum == VISIBILITYMAP_FORKNUM)
 		pg_atomic_fetch_add_u64(&list->vm_insert, 1);
+
+	return true;
 }
 
 /*

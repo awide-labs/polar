@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a crash of a standby with parallel replay when a session read a
+  page while that page's WAL was applied (XCOM-273)
 - Fixed a startup process crash on read-only replicas with
   polar_enable_ro_resolve_conflict enabled that could occur
   when GIS data was inserted or deleted (XCOM-255)
