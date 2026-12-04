@@ -113,6 +113,10 @@ foreach my $schedule (@prepared_schedules)
 	$node_standby1->start;
 	$node_standby1->polar_drop_all_slots;
 	$node_standby1->polar_create_slot($node_replica2->name);
+
+	$node_primary->wait_for_catchup($node_standby1, 'replay',
+		$node_primary->lsn('insert'));
+
 	$node_replica2->start;
 
 	# start test
