@@ -877,7 +877,7 @@ polar_csnlog_get_running_xids(TransactionId start, TransactionId end, CommitSeqN
 					LWLockRelease(banklock);
 
 					/* It is not a common case, log it */
-					elog(LOG, "xid snapshot overflowed in tx %d", MyProc->xid);
+					elog(DEBUG1, "xid snapshot overflowed in tx %d", MyProc->xid);
 
 					return;
 				}
