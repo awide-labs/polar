@@ -18,6 +18,10 @@ include $(top_builddir)/src/Makefile.global
 export enable_injection_points
 export enable_fault_injector
 
+# the regression scripts replayed by dccheck load their C functions from it
+REGRESS_SHLIB=$(abs_top_builddir)/src/test/regress/regress$(DLSUFFIX)
+export REGRESS_SHLIB
+
 ifeq ($(enable_tap_tests)$(NO_TAP_TESTS),yes)
 
 check: | temp-install

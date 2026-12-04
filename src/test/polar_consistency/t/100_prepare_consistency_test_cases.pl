@@ -25,6 +25,8 @@ use Test::More;
 use PolarDB::DCRegression;
 use POSIX qw(ceil);
 use IO::Pipe;
+use Cwd qw(abs_path);
+use File::Basename qw(fileparse);
 
 # No need to use pgbench while preparing sql files
 $ENV{with_pgbench} = 0;
@@ -168,13 +170,23 @@ foreach my $sched (@source_schedules)
 }
 ok(@prepare_results > 0, "PolarDB regression prepare sqls.");
 
-# Create an empty dccheck_env file.  Downstream tests open this file
-# via DCRegression->new(), which dies if the file is missing.  The old
-# workflow wrote "NAME=VALUE" lines captured from pg_regress log output,
-# but parallel_schedule and polar_check_schedule never emitted any such
-# lines, so the file has always been empty in practice.
+# dccheck_env holds "NAME=VALUE" lines that DCRegression->new() exports in
+# this and the downstream tests.  These are the variables pg_regress sets
+# for the regression scripts: without them test_setup cannot load its tables
+# from PG_ABS_SRCDIR or create its functions from PG_LIBDIR, and the tests
+# that use them run on empty tables.
+die "REGRESS_SHLIB is not set" unless defined $ENV{REGRESS_SHLIB};
+my (undef, $regress_libdir, $regress_dlsuffix) =
+  fileparse($ENV{REGRESS_SHLIB}, qr/\.[^.]*/);
+$regress_libdir =~ s{/+$}{};
+my %regress_env = (
+	PG_ABS_SRCDIR => abs_path($regress_dir),
+	PG_ABS_BUILDDIR => "$PostgreSQL::Test::Utils::tmp_check/dccheck_build",
+	PG_LIBDIR => $regress_libdir,
+	PG_DLSUFFIX => $regress_dlsuffix);
 open my $fd, '>', $ENV{DCCheckEnvFile}
   or die "Failed to open $ENV{DCCheckEnvFile}: $!";
+print $fd "$_=$regress_env{$_}\n" foreach sort keys %regress_env;
 close $fd;
 
 my $cost_time = time() - $start_time;

@@ -21,6 +21,7 @@ package DCRegression;
 use strict;
 use warnings;
 use File::Basename;
+use File::Path qw(make_path);
 use Test::More;
 use IPC::Run;
 use PostgreSQL::Test::Cluster;
@@ -88,6 +89,10 @@ sub new
 		}
 		close $fd;
 	}
+
+	# the regression scripts write server-side files to results/ there
+	make_path("$ENV{PG_ABS_BUILDDIR}/results")
+	  if defined $ENV{PG_ABS_BUILDDIR};
 
 	# turn off psql's pager
 	$ENV{'PAGER'} = '';
