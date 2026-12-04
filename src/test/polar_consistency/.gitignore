@@ -5,6 +5,7 @@
 /dccheck_schedule_list
 /polar_check_schedule
 /dccheck_env
+/dccheck_prepare_passed
 /parallel_schedule_chunk_*
 /polar_check_schedule_chunk_*
 /parallel_schedule_prefix_*

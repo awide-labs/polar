@@ -98,4 +98,4 @@ clean:
 
 distclean maintainer-clean:
 	rm -rf tmp_check
-	rm -f dccheck_schedule_list
+	rm -f dccheck_schedule_list dccheck_prepare_passed

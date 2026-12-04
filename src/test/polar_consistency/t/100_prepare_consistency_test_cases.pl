@@ -39,6 +39,7 @@ my $regress_dir = "$pwd/../regress/";
 my $regress_sql_dir = "$regress_dir/sql/";
 my $local_sql_dir = "./sql/";
 my $schedule_list = "dccheck_schedule_list";
+my $passed_marker = "dccheck_prepare_passed";
 
 # skip data consistency check
 if (!defined $ENV{DCCHECK_ALL} or $ENV{DCCHECK_ALL} ne 1)
@@ -46,12 +47,34 @@ if (!defined $ENV{DCCHECK_ALL} or $ENV{DCCHECK_ALL} ne 1)
 	plan skip_all => 'skip because of disabled DCCHECK_ALL.';
 }
 
+# dccheck_env holds "NAME=VALUE" lines that DCRegression->new() exports in
+# this and the downstream tests.  These are the variables pg_regress sets
+# for the regression scripts: without them test_setup cannot load its tables
+# from PG_ABS_SRCDIR or create its functions from PG_LIBDIR, and the tests
+# that use them run on empty tables.  It is written even if the schedules
+# are prepared already, as they may come from another checkout.
+die "REGRESS_SHLIB is not set" unless defined $ENV{REGRESS_SHLIB};
+my (undef, $regress_libdir, $regress_dlsuffix) =
+  fileparse($ENV{REGRESS_SHLIB}, qr/\.[^.]*/);
+$regress_libdir =~ s{/+$}{};
+my %regress_env = (
+	PG_ABS_SRCDIR => abs_path($regress_dir),
+	PG_ABS_BUILDDIR => "$PostgreSQL::Test::Utils::tmp_check/dccheck_build",
+	PG_LIBDIR => $regress_libdir,
+	PG_DLSUFFIX => $regress_dlsuffix);
+open my $fd, '>', $ENV{DCCheckEnvFile}
+  or die "Failed to open $ENV{DCCheckEnvFile}: $!";
+print $fd "$_=$regress_env{$_}\n" foreach sort keys %regress_env;
+close $fd;
+
 # skip prepare ops if the dccheck schedule file exists
 if (-f $schedule_list)
 {
 	print "Maybe you want to do 'make distclean' to delete schedule file\n";
 	plan skip_all => "skip because $schedule_list file already exists.";
 }
+
+unlink $passed_marker;
 
 sub exclude_some_cases
 {
@@ -239,25 +262,6 @@ foreach my $sched (@source_schedules)
 	}
 }
 ok(@prepare_results > 0, "PolarDB regression prepare sqls.");
-
-# dccheck_env holds "NAME=VALUE" lines that DCRegression->new() exports in
-# this and the downstream tests.  These are the variables pg_regress sets
-# for the regression scripts: without them test_setup cannot load its tables
-# from PG_ABS_SRCDIR or create its functions from PG_LIBDIR, and the tests
-# that use them run on empty tables.
-die "REGRESS_SHLIB is not set" unless defined $ENV{REGRESS_SHLIB};
-my (undef, $regress_libdir, $regress_dlsuffix) =
-  fileparse($ENV{REGRESS_SHLIB}, qr/\.[^.]*/);
-$regress_libdir =~ s{/+$}{};
-my %regress_env = (
-	PG_ABS_SRCDIR => abs_path($regress_dir),
-	PG_ABS_BUILDDIR => "$PostgreSQL::Test::Utils::tmp_check/dccheck_build",
-	PG_LIBDIR => $regress_libdir,
-	PG_DLSUFFIX => $regress_dlsuffix);
-open my $fd, '>', $ENV{DCCheckEnvFile}
-  or die "Failed to open $ENV{DCCheckEnvFile}: $!";
-print $fd "$_=$regress_env{$_}\n" foreach sort keys %regress_env;
-close $fd;
 
 my $cost_time = time() - $start_time;
 note "Test cost time $cost_time for prepare sqls\n";
@@ -651,4 +655,12 @@ foreach my $item (@prepare_results)
 	print $dccheck_schedule "$schedule_file,$sql_dir,$mode\n";
 }
 close $dccheck_schedule;
+
+# CI saves only a preparation that passed.
+if (Test::More->builder->is_passing)
+{
+	open my $marker, '>', $passed_marker
+	  or die "Failed to open $passed_marker: $!";
+	close $marker;
+}
 done_testing();
