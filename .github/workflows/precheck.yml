@@ -195,6 +195,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -216,14 +219,98 @@ jobs:
           sudo sysctl -w vm.dirty_background_ratio=50 vm.dirty_ratio=80 \
             vm.dirty_expire_centisecs=60000
 
+      # The polar_consistency preparation is reused across ci-full runs.
+      # Actions cache entries are immutable, so a changed preparation is
+      # saved under a new key and the next run restores the newest one.
+      # A scheduled run restores the entry only to compare it: the
+      # preparation always runs there, which is what records a server
+      # change. Best effort: without the cache the tests prepare.
+      - name: polar_consistency cache key
+        id: dccheck-cache
+        if: needs.changes.outputs.target == 'ci-full'
+        continue-on-error: true
+        env:
+          DEBUG_MODE: ${{ matrix.debug_mode }}
+          SANITIZERS: ${{ matrix.sanitizers }}
+          CONTAINER_IMAGE: ${{ matrix.container_image }}
+        run: |
+          set -euo pipefail
+          image=${CONTAINER_IMAGE//./-}
+          kind=release
+          [ "${DEBUG_MODE}" = on ] && kind=debug
+          [ "${SANITIZERS}" = 1 ] && kind="${kind}-sanitizers"
+          hash=$(.ci/dccheck-cache.sh hash)
+          {
+            echo "image=${image}"
+            echo "kind=${kind}"
+            echo "hash=${hash}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: restore polar_consistency preparation
+        id: dccheck-restore
+        if: needs.changes.outputs.target == 'ci-full' && steps.dccheck-cache.outputs.hash != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .ci/dccheck-cache/prepared.tar.gz
+          key: dccheck-prepare-${{ steps.dccheck-cache.outputs.image }}-${{ steps.dccheck-cache.outputs.kind }}-${{ steps.dccheck-cache.outputs.hash }}-none
+          restore-keys: dccheck-prepare-${{ steps.dccheck-cache.outputs.image }}-${{ steps.dccheck-cache.outputs.kind }}-${{ steps.dccheck-cache.outputs.hash }}-
+
       - name: build and test
         env:
           CI_SANITIZERS: ${{ matrix.sanitizers }}
+          DCCHECK_CACHE_UNPACK: ${{ needs.changes.outputs.target == 'ci-full' && github.event_name != 'schedule' && '1' || '0' }}
+          DCCHECK_CACHE_PACK: ${{ needs.changes.outputs.target == 'ci-full' && '1' || '0' }}
         run: |
           .ci/ci-test.sh \
             "${{ matrix.container_image }}" \
             "${{ matrix.debug_mode }}" \
             "${{ needs.changes.outputs.target }}"
+
+      - name: collect polar_consistency preparation
+        id: dccheck-collect
+        if: needs.changes.outputs.target == 'ci-full' && !cancelled() && steps.dccheck-cache.outputs.hash != ''
+        continue-on-error: true
+        env:
+          MATCHED_KEY: ${{ steps.dccheck-restore.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          .ci/dccheck-cache.sh decide \
+            "${MATCHED_KEY}" \
+            .ci/dccheck-cache/prepared.tar.gz \
+            .ci/dccheck-cache/prepared-new.tar.gz \
+            >> "$GITHUB_OUTPUT"
+
+      - name: save polar_consistency preparation
+        if: needs.changes.outputs.target == 'ci-full' && !cancelled() && steps.dccheck-collect.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ci/dccheck-cache/prepared.tar.gz
+          key: dccheck-prepare-${{ steps.dccheck-cache.outputs.image }}-${{ steps.dccheck-cache.outputs.kind }}-${{ steps.dccheck-cache.outputs.hash }}-${{ steps.dccheck-collect.outputs.content }}
+
+      # Pushes restore the release entry. The nightly is a debug build, so it
+      # checks the debug entry and does not refresh the release one. Drop the
+      # entry a failed run actually used, or the next push would restore it
+      # again.
+      - name: drop polar_consistency cache after a failed run
+        if: failure() && github.event_name != 'schedule' && steps.dccheck-restore.outputs.cache-matched-key != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATCHED_KEY: ${{ steps.dccheck-restore.outputs.cache-matched-key }}
+        run: |
+          gh api --method DELETE \
+            "/repos/${GITHUB_REPOSITORY}/actions/caches?key=${MATCHED_KEY}"
+
+      - name: upload polar_consistency cache diff
+        if: needs.changes.outputs.target == 'ci-full' && !cancelled() && hashFiles('.ci/dccheck-cache/diff.log') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: dccheck-cache-diff-${{ matrix.container_image }}${{ matrix.sanitizers == '1' && '-sanitizers' || '' }}-${{ github.run_attempt }}
+          path: .ci/dccheck-cache/diff.log
+          retention-days: 14
 
       # The job log shows only the TAP output, so keep the test and server
       # logs of failed jobs. Failed TAP tests keep their data directories,
