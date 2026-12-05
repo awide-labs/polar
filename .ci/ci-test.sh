@@ -67,6 +67,7 @@ docker exec polardb_${CONTAINER_IMAGE} bash -c \
 # ci-* targets run as many test suites concurrently as there are CPU cores,
 # each with prove jobs for three quarters of them: most TAP tests spend their
 # time waiting for servers rather than computing.
+test_rc=0
 docker exec polardb_${CONTAINER_IMAGE} bash -c \
   "set -x && \
    cd /home/postgres/polar && \
@@ -77,6 +78,10 @@ docker exec polardb_${CONTAINER_IMAGE} bash -c \
    PROVE_JOBS=\$(( CPUS * 3 / 4 > 0 ? CPUS * 3 / 4 : 1 )) && \
    ${BUILD_ENV} && \
    eatmydata ./build.sh --noinstall --debug=${DEBUG_MODE} --ec='--enable-tap-tests' && \
+   if [ \"${DCCHECK_CACHE_UNPACK:-0}\" = 1 ]; then \
+     .ci/dccheck-cache.sh unpack .ci/dccheck-cache/prepared.tar.gz || \
+       echo \"WARNING: could not unpack the prepared schedules, test 100 will prepare\"; \
+   fi && \
    export PG_TEST_INITDB_EXTRA_OPTS=--wal-segsize=16 && \
    export PGCTLTIMEOUT=300 && \
    for rule in ${RULES}; do \
@@ -85,11 +90,20 @@ docker exec polardb_${CONTAINER_IMAGE} bash -c \
        PROVE_FLAGS=\"--timer --jobs=\$PROVE_JOBS\" \
        PG_TEST_EXTRA='kerberos ssl ldap wal_consistency_checking xid_wraparound' || \
        (echo \"=== \$rule FAILED ===\" && exit 1); \
-   done"
+   done" || test_rc=$?
+
+# Pack even when a later suite failed: the marker means the preparation
+# itself passed, which is the only result the cache stores.
+if [ "${DCCHECK_CACHE_PACK:-0}" = 1 ]; then
+  docker exec polardb_${CONTAINER_IMAGE} bash -c \
+    "cd /home/postgres/polar && .ci/dccheck-cache.sh pack .ci/dccheck-cache/prepared-new.tar.gz" ||
+    echo "WARNING: could not pack the prepared schedules, continuing"
+fi
 
 # Clean up container if requested (useful when multiple containers run in same VM)
-if [ "$CLEANUP" = "true" ] || [ "$CLEANUP" = "1" ]; then
+if [ "$test_rc" -eq 0 ] && { [ "$CLEANUP" = "true" ] || [ "$CLEANUP" = "1" ]; }; then
   docker stop polardb_${CONTAINER_IMAGE} 2>/dev/null || true
   docker rm polardb_${CONTAINER_IMAGE} 2>/dev/null || true
 fi
+exit "$test_rc"
 

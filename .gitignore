@@ -46,3 +46,4 @@ lib*.pc
 /.idea/
 /.vscode/
 /autom4te.cache/
+/.ci/dccheck-cache/

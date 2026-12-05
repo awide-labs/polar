@@ -23,8 +23,12 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 use PolarDB::DCRegression;
-use POSIX qw(ceil);
+use POSIX ();
 use IO::Pipe;
+use IPC::Run;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname fileparse);
+use List::Util qw(sum0);
 
 # No need to use pgbench while preparing sql files
 $ENV{with_pgbench} = 0;
@@ -35,6 +39,7 @@ my $regress_dir = "$pwd/../regress/";
 my $regress_sql_dir = "$regress_dir/sql/";
 my $local_sql_dir = "./sql/";
 my $schedule_list = "dccheck_schedule_list";
+my $passed_marker = "dccheck_prepare_passed";
 
 # skip data consistency check
 if (!defined $ENV{DCCHECK_ALL} or $ENV{DCCHECK_ALL} ne 1)
@@ -42,12 +47,34 @@ if (!defined $ENV{DCCHECK_ALL} or $ENV{DCCHECK_ALL} ne 1)
 	plan skip_all => 'skip because of disabled DCCHECK_ALL.';
 }
 
+# dccheck_env holds "NAME=VALUE" lines that DCRegression->new() exports in
+# this and the downstream tests.  These are the variables pg_regress sets
+# for the regression scripts: without them test_setup cannot load its tables
+# from PG_ABS_SRCDIR or create its functions from PG_LIBDIR, and the tests
+# that use them run on empty tables.  It is written even if the schedules
+# are prepared already, as they may come from another checkout.
+die "REGRESS_SHLIB is not set" unless defined $ENV{REGRESS_SHLIB};
+my (undef, $regress_libdir, $regress_dlsuffix) =
+  fileparse($ENV{REGRESS_SHLIB}, qr/\.[^.]*/);
+$regress_libdir =~ s{/+$}{};
+my %regress_env = (
+	PG_ABS_SRCDIR => abs_path($regress_dir),
+	PG_ABS_BUILDDIR => "$PostgreSQL::Test::Utils::tmp_check/dccheck_build",
+	PG_LIBDIR => $regress_libdir,
+	PG_DLSUFFIX => $regress_dlsuffix);
+open my $fd, '>', $ENV{DCCheckEnvFile}
+  or die "Failed to open $ENV{DCCheckEnvFile}: $!";
+print $fd "$_=$regress_env{$_}\n" foreach sort keys %regress_env;
+close $fd;
+
 # skip prepare ops if the dccheck schedule file exists
 if (-f $schedule_list)
 {
 	print "Maybe you want to do 'make distclean' to delete schedule file\n";
 	plan skip_all => "skip because $schedule_list file already exists.";
 }
+
+unlink $passed_marker;
 
 sub exclude_some_cases
 {
@@ -139,6 +166,74 @@ sub parse_schedule_file
 	return $wrote_any;
 }
 
+# Run a schedule on the primary without checking anything, to build the
+# database state that the tests after it depend on.  The sql is taken from
+# the regress source tree, as the other workers rewrite sql/ meanwhile, and
+# goes through the same rewrite as in phase 1.  Files the tests write on the
+# server go to $out_dir, as another worker may run the same tests.
+sub replay_schedule
+{
+	my ($node_primary, $replicas, $schedule_file, $out_dir) = @_;
+	my @nodes = ($node_primary, @{$replicas});
+	my $psql = $node_primary->installed_command('psql');
+	my $connstr = $node_primary->connstr('regression');
+
+	PostgreSQL::Test::Utils::system_or_bail("mkdir", "-p",
+		"$out_dir/results");
+	local $ENV{PG_ABS_BUILDDIR} = $out_dir;
+
+	open my $fh, '<', $schedule_file
+	  or die "Failed to open $schedule_file: $!";
+	while (my $line = <$fh>)
+	{
+		if ($line =~ /^\s*polar_guc:\s*([^\s]+)\s*=\s*(.+?)\s*$/)
+		{
+			$_->safe_psql('regression',
+				"ALTER SYSTEM SET $1 TO $2; SELECT pg_reload_conf();")
+			  foreach @nodes;
+			next;
+		}
+		next unless $line =~ /^test:\s*(.+)/;
+
+		my @tests = split(' ', $1);
+		while (my @batch =
+			splice(@tests, 0, $DCRegression::max_live_children))
+		{
+			my @runs;
+			foreach my $test (@batch)
+			{
+				my $sql = "$out_dir/$test.sql";
+				PostgreSQL::Test::Utils::system_or_bail("mkdir", "-p",
+					dirname($sql));
+				unlink $sql;
+				DCRegression->try_rewrite_sql_file(
+					"$regress_sql_dir/$test.sql", $sql);
+				my $h = IPC::Run::start(
+					[
+						$psql, '-XAtq', '--set=SORT_RESULT=on',
+						'-d', $connstr, '-f', $sql
+					],
+					'<', \undef,
+					'>', "$out_dir/$test.out",
+					'2>&1',
+					IPC::Run::timeout(
+						10 * $PostgreSQL::Test::Utils::timeout_default));
+				push @runs, [ $test, $h ];
+			}
+			foreach my $run (@runs)
+			{
+				my ($test, $h) = @{$run};
+				$h->finish;
+				note "replay of $test exited with " . $h->result
+				  if $h->result;
+			}
+		}
+	}
+	close $fh;
+
+	$node_primary->safe_psql('regression', 'SELECT 1');
+}
+
 my $start_time = time();
 
 # Copy SQL files directly from regress source directory instead of running
@@ -167,15 +262,6 @@ foreach my $sched (@source_schedules)
 	}
 }
 ok(@prepare_results > 0, "PolarDB regression prepare sqls.");
-
-# Create an empty dccheck_env file.  Downstream tests open this file
-# via DCRegression->new(), which dies if the file is missing.  The old
-# workflow wrote "NAME=VALUE" lines captured from pg_regress log output,
-# but parallel_schedule and polar_check_schedule never emitted any such
-# lines, so the file has always been empty in practice.
-open my $fd, '>', $ENV{DCCheckEnvFile}
-  or die "Failed to open $ENV{DCCheckEnvFile}: $!";
-close $fd;
 
 my $cost_time = time() - $start_time;
 note "Test cost time $cost_time for prepare sqls\n";
@@ -226,18 +312,48 @@ foreach my $res (@prepare_results)
 		next;
 	}
 
-	# Large schedules: split into $num_workers chunks by test count
-	my $chunk_size = ceil($total_tests / $num_workers);
-	for (my $i = 0; $i < $num_workers; $i++)
+	# Large schedules: split into $num_workers chunks of about the same size
+	# of sql, as the time to prepare a test line follows the size of its
+	# tests rather than their number.
+	my @sizes;
+	foreach my $it (@items)
 	{
-		my $start_test = $i * $chunk_size;
-		last if $start_test >= $total_tests;
-		my $end_test = $start_test + $chunk_size - 1;
-		$end_test = $total_tests - 1 if $end_test >= $total_tests;
+		next unless $it->{type} eq 'test';
+		my ($tests) = $it->{line} =~ /^test:\s*(.+)/;
+		push @sizes, sum0(map { -s "$sql_dir/$_.sql" // 0 } split(' ', $tests));
+	}
+	my $total_size = sum0(@sizes);
+	my @chunk_ends;
+	my $size = 0;
+	for (my $t = 0; $t < $total_tests; $t++)
+	{
+		$size += $sizes[$t];
+		push @chunk_ends, $t
+		  if @chunk_ends < $num_workers - 1
+		  && $t < $total_tests - 1
+		  && $size >= $total_size * (@chunk_ends + 1) / $num_workers;
+	}
+	push @chunk_ends, $total_tests - 1;
+
+	for (my $i = 0; $i < @chunk_ends; $i++)
+	{
+		my $start_test = $i == 0 ? 0 : $chunk_ends[ $i - 1 ] + 1;
+		my $end_test = $chunk_ends[$i];
 
 		my $chunk_file = "${schedule_file}_chunk_${i}";
 		open my $out, '>', $chunk_file
 		  or die "Failed to create $chunk_file: $!";
+
+		# The tests of a chunk use objects created by the tests before it,
+		# so the worker first replays those (see replay_schedule).
+		my $prefix_file;
+		my $prefix;
+		if ($start_test > 0)
+		{
+			$prefix_file = "${schedule_file}_prefix_${i}";
+			open $prefix, '>', $prefix_file
+			  or die "Failed to create $prefix_file: $!";
+		}
 
 		# Walk the schedule and emit only the slice belonging to this chunk.
 		# polar_guc lines set BEFORE the chunk start are accumulated into a
@@ -253,6 +369,7 @@ foreach my $res (@prepare_results)
 		{
 			if ($it->{type} eq 'test')
 			{
+				print $prefix "$it->{line}\n" if $seen < $start_test;
 				if ($seen >= $start_test && $seen <= $end_test)
 				{
 					if (!$preamble_emitted)
@@ -269,6 +386,7 @@ foreach my $res (@prepare_results)
 				# polar_guc applies to tests at indices >= $seen
 				next if $seen > $end_test;
 
+				print $prefix "$it->{line}\n" if $seen < $start_test;
 				if ($seen <= $start_test)
 				{
 					push @preamble_order, $it->{key}
@@ -283,32 +401,140 @@ foreach my $res (@prepare_results)
 		}
 
 		close $out;
-		push @work_items, [$chunk_file, $sql_dir, $mode];
+		close $prefix if defined $prefix;
+		push @work_items, [ $chunk_file, $sql_dir, $mode, $prefix_file ];
 	}
 }
 
+# Run $code in a child process; it exits with 1 if $code dies.  POSIX::_exit
+# skips the END block of Cluster, which would stop the nodes of the parent.
+sub run_in_child
+{
+	my ($code) = @_;
+	my $pid = fork();
+	die "fork() failed: $!" unless defined $pid;
+	return $pid if $pid;
+
+	eval { $code->() };
+	print "$@" if $@;
+	POSIX::_exit($@ ? 1 : 0);
+}
+
+sub dump_cores
+{
+	if (-e `printf polar_dump_core`)
+	{
+		print `ps -ef | grep postgres: | xargs -n 1 -P 0 gcore`;
+	}
+}
+
+# Prepare one work item in both phases; returns the phase 2 result and dies
+# when anything else fails.  Runs in a worker process.
+sub prepare_work_item
+{
+	my ($wi) = @_;
+	my ($schedule_file, $sql_dir, $mode, $prefix_file) = @{ $work_items[$wi] };
+	my $replay_dir =
+	  "$PostgreSQL::Test::Utils::tmp_check/dccheck_replay_w${wi}";
+
+	# The phase 2 cluster is set up and gets the tests before the chunk
+	# replayed while phase 1 runs, so that only one replay delays the worker.
+	my $node_p2 = PostgreSQL::Test::Cluster->new("primary2_w${wi}");
+	$node_p2->polar_init_primary;
+	my $node_r1 = PostgreSQL::Test::Cluster->new("replica1_w${wi}");
+	$node_r1->polar_init_replica($node_p2);
+	$node_p2->append_conf('postgresql.conf',
+		"synchronous_standby_names='" . $node_r1->name . "'");
+	$node_p2->start;
+	$node_p2->polar_create_slot($node_r1->name);
+	$node_r1->start;
+	my @replicas_p2 = ($node_r1);
+	my $regress_p2 = DCRegression->create_new_test($node_p2);
+	$regress_p2->set_test_mode("prepare_testcase_phase_2");
+
+	# Phase 1 and the replay run in separate processes, as
+	# DCRegression::test() reaps its children with wait().
+	my $replay_pid;
+	$replay_pid = run_in_child(
+		sub {
+			replay_schedule($node_p2, \@replicas_p2, $prefix_file,
+				"${replay_dir}_p2");
+		}) if defined $prefix_file;
+
+	## Phase 1: single primary, no replicas
+	my $phase1_pid = run_in_child(
+		sub {
+			print "Worker $wi: phase 1 for $schedule_file\n";
+
+			my $node_p1 = PostgreSQL::Test::Cluster->new("primary1_w${wi}");
+			$node_p1->polar_init_primary;
+			$node_p1->start;
+
+			my @replicas = ();
+			my $regress = DCRegression->create_new_test($node_p1);
+			$regress->set_test_mode("prepare_testcase_phase_1");
+			replay_schedule($node_p1, \@replicas, $prefix_file,
+				"${replay_dir}_p1")
+			  if defined $prefix_file;
+
+			my $failed =
+			  $regress->test($schedule_file, $sql_dir, \@replicas);
+
+			$node_p1->stop;
+			$node_p1->clean_node();
+
+			if ($failed)
+			{
+				dump_cores();
+				die "phase 1 failed ($failed)";
+			}
+		});
+
+	waitpid($phase1_pid, 0);
+	if ($?)
+	{
+		kill 'TERM', $replay_pid if $replay_pid;
+		die "phase 1 failed";
+	}
+	if ($replay_pid)
+	{
+		waitpid($replay_pid, 0);
+		die "phase 2 replay failed" if $?;
+	}
+
+	## Phase 2: primary + synchronous replica
+	print "Worker $wi: phase 2 for $schedule_file\n";
+
+	my $failed =
+	  $regress_p2->test($schedule_file, $sql_dir, \@replicas_p2);
+	dump_cores() if $failed;
+
+	my @nodes = ($node_p2, $node_r1);
+	$regress_p2->shutdown_all_nodes(\@nodes);
+	$node_p2->clean_node();
+	$node_r1->clean_node();
+
+	return $failed;
+}
+
 note "Spawning " . scalar(@work_items)
-  . " workers in batches of $num_workers"
+  . " workers, at most $num_workers at a time"
   . " (max_live_children=$DCRegression::max_live_children)";
 
-# Fork workers in batches of $num_workers to cap the number of
-# simultaneously live PG cluster sets.  Each worker owns up to 2 PG
-# instances (phase-1 primary; phase-2 primary + replica), so the peak
-# concurrent instance count is 2 * $num_workers.
+# Run at most $num_workers workers at a time to cap the number of live PG
+# instances: each worker owns 3 (phase 1 primary; phase 2 primary and
+# replica, set up during phase 1).  A new worker starts as soon as one ends.
 my $any_failed = 0;
+my %running;    # pid -> worker
+my $next_wi = 0;
 
-for (
-	my $batch_start = 0;
-	$batch_start < scalar @work_items;
-	$batch_start += $num_workers)
+while (%running or ($next_wi < @work_items and !$any_failed))
 {
-	my $batch_end = $batch_start + $num_workers - 1;
-	$batch_end = $#work_items if $batch_end > $#work_items;
-
-	my @batch_workers;
-
-	for (my $wi = $batch_start; $wi <= $batch_end; $wi++)
+	while ($next_wi < @work_items
+		and keys %running < $num_workers
+		and !$any_failed)
 	{
+		my $wi = $next_wi++;
 		my $pipe = IO::Pipe->new();
 		my $pid = fork();
 		die "fork() failed: $!" unless defined $pid;
@@ -325,77 +551,7 @@ for (
 			open(STDERR, '>&', \*STDOUT)
 			  or die "Cannot redirect STDERR: $!";
 
-			my ($schedule_file, $sql_dir, $mode) = @{$work_items[$wi]};
-			my $failed = 0;
-
-			eval {
-				## Phase 1: single primary, no replicas
-				print "Worker $wi: phase 1 for $schedule_file\n";
-
-				my $node_p1 =
-				  PostgreSQL::Test::Cluster->new("primary1_w${wi}");
-				$node_p1->polar_init_primary;
-				$node_p1->start;
-
-				my @replicas = ();
-				my $regress = DCRegression->create_new_test($node_p1);
-				$regress->set_test_mode("prepare_testcase_phase_1");
-
-				$failed =
-				  $regress->test($schedule_file, $sql_dir, \@replicas);
-
-				$node_p1->stop;
-				$node_p1->clean_node();
-
-				if ($failed)
-				{
-					if (-e `printf polar_dump_core`)
-					{
-						print
-						  `ps -ef | grep postgres: | xargs -n 1 -P 0 gcore`;
-					}
-					die "phase 1 failed ($failed)";
-				}
-
-				## Phase 2: primary + synchronous replica
-				print "Worker $wi: phase 2 for $schedule_file\n";
-
-				my $node_p2 =
-				  PostgreSQL::Test::Cluster->new("primary2_w${wi}");
-				$node_p2->polar_init_primary;
-				my $node_r1 =
-				  PostgreSQL::Test::Cluster->new("replica1_w${wi}");
-				$node_r1->polar_init_replica($node_p2);
-				$node_p2->append_conf('postgresql.conf',
-					"synchronous_standby_names='"
-					  . $node_r1->name . "'");
-
-				$node_p2->start;
-				$node_p2->polar_create_slot($node_r1->name);
-				$node_r1->start;
-
-				@replicas = ($node_r1);
-				$regress = DCRegression->create_new_test($node_p2);
-				$regress->set_test_mode("prepare_testcase_phase_2");
-
-				$failed =
-				  $regress->test($schedule_file, $sql_dir, \@replicas);
-
-				if ($failed)
-				{
-					if (-e `printf polar_dump_core`)
-					{
-						print
-						  `ps -ef | grep postgres: | xargs -n 1 -P 0 gcore`;
-					}
-				}
-
-				my @nodes = ($node_p2, $node_r1);
-				$regress->shutdown_all_nodes(\@nodes);
-				$node_p2->clean_node();
-				$node_r1->clean_node();
-			};
-
+			my $failed = eval { prepare_work_item($wi) };
 			if ($@)
 			{
 				print $pipe "FAIL:$@\n";
@@ -408,41 +564,42 @@ for (
 
 		# ---- Parent ----
 		$pipe->reader();
-		push @batch_workers,
-		  {
-			pid  => $pid,
+		$running{$pid} = {
 			pipe => $pipe,
 			item => $work_items[$wi],
-			idx  => $wi
-		  };
+			idx => $wi,
+			start => time()
+		};
 	}
 
-	foreach my $w (@batch_workers)
+	my $pid = waitpid(-1, 0);
+	last if $pid <= 0;
+	my $w = delete $running{$pid};
+	next unless defined $w;
+	my $exit_code = $? >> 8;
+	my $result = readline($w->{pipe}) // "NO_RESPONSE";
+	chomp $result;
+
+	my ($sched) = @{ $w->{item} };
+	my $worker_ok = ($exit_code == 0 && $result eq "OK");
+
+	ok($worker_ok,
+		"Worker $w->{idx}: prepare test cases for $sched in "
+		  . (time() - $w->{start}) . "s");
+
+	if (!$worker_ok)
 	{
-		waitpid($w->{pid}, 0);
-		my $exit_code = $? >> 8;
-		my $result = readline($w->{pipe}) // "NO_RESPONSE";
-		chomp $result;
-
-		my ($sched) = @{$w->{item}};
-		my $worker_ok = ($exit_code == 0 && $result eq "OK");
-
-		ok($worker_ok, "Worker $w->{idx}: prepare test cases for $sched");
-
-		if (!$worker_ok)
-		{
-			$any_failed = 1;
-			diag "Worker $w->{idx} FAILED for $sched"
-			  . " (exit=$exit_code, result=$result)";
-			diag "See worker_$w->{idx}.log for details";
-		}
+		$any_failed = 1;
+		diag "Worker $w->{idx} FAILED for $sched"
+		  . " (exit=$exit_code, result=$result)";
+		diag "See worker_$w->{idx}.log for details";
 	}
+}
 
-	if ($any_failed)
-	{
-		diag "Worker logs preserved: worker_*.log";
-		BAIL_OUT("Some workers failed");
-	}
+if ($any_failed)
+{
+	diag "Worker logs preserved: worker_*.log";
+	BAIL_OUT("Some workers failed");
 }
 
 $cost_time = time() - $worker_start_time;
@@ -451,14 +608,59 @@ note "All workers completed in ${cost_time}s";
 # Clean up worker logs on success
 unlink glob "worker_*.log";
 
-# save schedule file list to dccheck_schedule_list
+my %undefined_table;
+foreach my $res (@prepare_results)
+{
+	my ($schedule_file, $sql_dir) = @{$res};
+	open my $fh, '<', $schedule_file
+	  or die "Failed to read $schedule_file: $!";
+	while (my $line = <$fh>)
+	{
+		next unless $line =~ /^test:\s*(.+)/;
+		foreach my $test (split(' ', $1))
+		{
+			open my $sql, '<', "$sql_dir/$test.sql"
+			  or die "Failed to read $sql_dir/$test.sql: $!";
+			my $n = grep { /^-- POLAR_END\w*:42P01\b/ } <$sql>;
+			close $sql;
+			$undefined_table{$test} = $n if $n;
+		}
+	}
+	close $fh;
+}
+
+# Blocks failing with undefined_table mostly use objects that a test earlier
+# in the schedule should have created.  The limit is the count of a
+# preparation without chunks (DCCHECK_WORKERS=1); more means that some tests
+# ran without the state they depend on.
+my $max_undefined_table = $ENV{DCCHECK_MAX_UNDEFINED_TABLE} // 36;
+my $undefined_table_total = sum0(values %undefined_table);
+ok($undefined_table_total <= $max_undefined_table,
+	"blocks failing with undefined_table: $undefined_table_total"
+	  . " (at most $max_undefined_table)")
+  or diag join("\n",
+	map { "$_: $undefined_table{$_}" }
+	  sort { $undefined_table{$b} <=> $undefined_table{$a} }
+	  keys %undefined_table);
+
+# Save the schedule list for the downstream tests.  Each chunk was prepared
+# on the state left by all the tests before it, so they run whole schedules
+# rather than chunks.
 PostgreSQL::Test::Utils::system_or_bail("rm", "-f", "$schedule_list");
 open my $dccheck_schedule, '>', $schedule_list
   or die "Failed to open $schedule_list: $!";
-foreach my $item (@work_items)
+foreach my $item (@prepare_results)
 {
 	my ($schedule_file, $sql_dir, $mode) = @{$item};
 	print $dccheck_schedule "$schedule_file,$sql_dir,$mode\n";
 }
 close $dccheck_schedule;
+
+# CI saves only a preparation that passed.
+if (Test::More->builder->is_passing)
+{
+	open my $marker, '>', $passed_marker
+	  or die "Failed to open $passed_marker: $!";
+	close $marker;
+}
 done_testing();

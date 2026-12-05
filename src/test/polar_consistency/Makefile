@@ -18,6 +18,10 @@ include $(top_builddir)/src/Makefile.global
 export enable_injection_points
 export enable_fault_injector
 
+# the regression scripts replayed by dccheck load their C functions from it
+REGRESS_SHLIB=$(abs_top_builddir)/src/test/regress/regress$(DLSUFFIX)
+export REGRESS_SHLIB
+
 ifeq ($(enable_tap_tests)$(NO_TAP_TESTS),yes)
 
 check: | temp-install
@@ -50,7 +54,7 @@ cd $(srcdir) && \
    $(with_temp_install) \
    PGPORT='6$(DEF_PGPORT)' top_builddir='$(CURDIR)/$(top_builddir)' \
    PG_REGRESS='$(CURDIR)/$(top_builddir)/src/test/regress/pg_regress' \
-   $(PROVE) $(PG_PROVE_FLAGS) $(PROVE_FLAGS) $(2)
+   $(PROVE) $(PG_PROVE_FLAGS) $(PROVE_FLAGS) $(3) $(2)
 endef
 
 check-all-parallel: check-all-basic check-all-replay
@@ -65,8 +69,11 @@ check-all-basic: check-all-clean
 check-all-prepare: check-all-clean
 	$(call dc_prove_group,prepare,$(DC_PREPARE_TESTS))
 
+# The replay tests are the longest of the suite and start together, so run
+# them all at once whatever -j the caller gives: a test waiting for a slot
+# only adds its whole run time to the end.
 check-all-replay: check-all-prepare
-	$(call dc_prove_group,replay,$(DC_REPLAY_TESTS))
+	$(call dc_prove_group,replay,$(DC_REPLAY_TESTS),-j$(words $(DC_REPLAY_TESTS)))
 
 else
 
@@ -94,4 +101,4 @@ clean:
 
 distclean maintainer-clean:
 	rm -rf tmp_check
-	rm -f dccheck_schedule_list
+	rm -f dccheck_schedule_list dccheck_prepare_passed
