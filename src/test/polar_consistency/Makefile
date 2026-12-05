@@ -54,7 +54,7 @@ cd $(srcdir) && \
    $(with_temp_install) \
    PGPORT='6$(DEF_PGPORT)' top_builddir='$(CURDIR)/$(top_builddir)' \
    PG_REGRESS='$(CURDIR)/$(top_builddir)/src/test/regress/pg_regress' \
-   $(PROVE) $(PG_PROVE_FLAGS) $(PROVE_FLAGS) $(2)
+   $(PROVE) $(PG_PROVE_FLAGS) $(PROVE_FLAGS) $(3) $(2)
 endef
 
 check-all-parallel: check-all-basic check-all-replay
@@ -69,8 +69,11 @@ check-all-basic: check-all-clean
 check-all-prepare: check-all-clean
 	$(call dc_prove_group,prepare,$(DC_PREPARE_TESTS))
 
+# The replay tests are the longest of the suite and start together, so run
+# them all at once whatever -j the caller gives: a test waiting for a slot
+# only adds its whole run time to the end.
 check-all-replay: check-all-prepare
-	$(call dc_prove_group,replay,$(DC_REPLAY_TESTS))
+	$(call dc_prove_group,replay,$(DC_REPLAY_TESTS),-j$(words $(DC_REPLAY_TESTS)))
 
 else
 
