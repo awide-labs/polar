@@ -188,7 +188,7 @@ polar_reserve_heap2_data_size(uint8 info)
 static Size
 polar_reserve_gist_data_size(uint8 info)
 {
-	if (info != XLOG_GIST_DELETE || info != XLOG_GIST_PAGE_REUSE)
+	if (info != XLOG_GIST_DELETE && info != XLOG_GIST_PAGE_REUSE)
 		return 0;
 
 	return polar_reserve_main_data_size();
@@ -428,7 +428,7 @@ polar_xlog_push_heap2_data(polar_ringbuf_t queue, size_t rbuf_pos, int offset, u
 static int
 polar_xlog_push_gist_data(polar_ringbuf_t queue, size_t rbuf_pos, int offset, uint8 info)
 {
-	if (info != XLOG_GIST_DELETE || info != XLOG_GIST_PAGE_REUSE)
+	if (info != XLOG_GIST_DELETE && info != XLOG_GIST_PAGE_REUSE)
 		return 0;
 
 	return polar_push_main_data(queue, rbuf_pos, offset);
