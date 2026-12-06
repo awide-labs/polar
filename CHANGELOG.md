@@ -23,6 +23,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a fast shutdown of a shared-storage primary hanging until the
+  replicas disconnected when an online checkpoint was still waiting for
+  them. WAL written after the checkpoint started, by a transaction the
+  shutdown terminated or by a replication=database session, was never
+  flushed, so the replicas could not replay it (XCOM-273)
 - Fixed `pg_ctl promote` of a shared-storage replica reporting
   completion too early (XCOM-273)
 - Fixed read-only queries that prune pages or set hint bits keeping the
