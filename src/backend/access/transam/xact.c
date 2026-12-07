@@ -346,6 +346,10 @@ typedef struct SubXactCallbackItem
 static SubXactCallbackItem *SubXact_callbacks = NULL;
 
 polar_unsplittable_reason_t polar_unsplittable_reason;
+
+/* Track LSN, produced by user actions. Skips xid-less actions */
+XLogRecPtr	polar_session_data_lsn = InvalidXLogRecPtr;
+
 XLogRecPtr	polar_xact_split_wait_lsn = InvalidXLogRecPtr;
 int			polar_proxy_wait_timeout_ms = 1000;
 int			polar_proxy_wait_max_delay_us = 100;
@@ -1599,6 +1603,9 @@ RecordTransactionCommit(void)
 
 	/* remember end of last commit record */
 	XactLastCommitEnd = XactLastRecEnd;
+
+	if (markXidCommitted)
+		polar_session_data_lsn = XactLastRecEnd;
 
 	/* Reset XactLastRecEnd until the next transaction writes something */
 	XactLastRecEnd = 0;

@@ -551,6 +551,7 @@ extern bool polar_enable_xact_split;
 extern bool polar_enable_xact_split_debug;
 
 extern polar_unsplittable_reason_t polar_unsplittable_reason;
+extern XLogRecPtr polar_session_data_lsn;
 extern XLogRecPtr polar_xact_split_wait_lsn;
 extern int	polar_proxy_wait_timeout_ms;
 extern int	polar_proxy_wait_max_delay_us;

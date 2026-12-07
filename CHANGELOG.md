@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed read-only queries that prune pages or set hint bits keeping the
+  following reads of the session on the primary or making replicas wait
+  for unneeded WAL (XCOM-273)
 - Fixed a crash of a standby with parallel replay when a session read a
   page while that page's WAL was applied (XCOM-273)
 - Fixed a startup process crash on read-only replicas with
