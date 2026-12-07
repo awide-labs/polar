@@ -20,7 +20,7 @@
 typedef struct TidStore TidStore;
 typedef struct TidStoreIter TidStoreIter;
 
-/* Result struct for TidStoreIterateNext */
+/* PG17 result for TidStoreIterateNext(), owned by the iterator. */
 typedef struct TidStoreIterResult
 {
 	BlockNumber blkno;
@@ -28,6 +28,13 @@ typedef struct TidStoreIterResult
 	int			num_offsets;
 	OffsetNumber *offsets;
 } TidStoreIterResult;
+
+/* Copyable result for TidStoreIterateNextBlock(). */
+typedef struct TidStoreIterBlock
+{
+	BlockNumber blkno;
+	const void *internal_page;
+} TidStoreIterBlock;
 
 extern TidStore *TidStoreCreateLocal(size_t max_bytes, bool insert_only);
 extern TidStore *TidStoreCreateShared(size_t max_bytes, int tranche_id);
@@ -42,6 +49,10 @@ extern void TidStoreSetBlockOffsets(TidStore *ts, BlockNumber blkno, OffsetNumbe
 extern bool TidStoreIsMember(TidStore *ts, ItemPointer tid);
 extern TidStoreIter *TidStoreBeginIterate(TidStore *ts);
 extern TidStoreIterResult *TidStoreIterateNext(TidStoreIter *iter);
+extern bool TidStoreIterateNextBlock(TidStoreIter *iter, TidStoreIterBlock *block);
+extern int	TidStoreGetBlockOffsets(const TidStoreIterBlock *block,
+									OffsetNumber *offsets,
+									int max_offsets);
 extern void TidStoreEndIterate(TidStoreIter *iter);
 extern size_t TidStoreMemoryUsage(TidStore *ts);
 extern dsa_pointer TidStoreGetHandle(TidStore *ts);

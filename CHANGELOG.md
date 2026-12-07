@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added `io_max_combine_limit`, a limit on `io_combine_limit` that can only
+  be set at server start, and raised the largest value of both from 256kB
+  (32 blocks) to 1MB (128 blocks) on most platforms. `io_combine_limit` is
+  now silently capped at `io_max_combine_limit`, whose default is 128kB, so
+  a server that sets `io_combine_limit` above 128kB must raise
+  `io_max_combine_limit` as well to keep its larger reads. (XCOM-283)
+
 ### Fixed
 
 - Fixed cases where reads routed through a proxy returned older data
@@ -25,6 +34,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Performance
 
+- VACUUM now uses streaming reads in both heap passes and sequential B-tree,
+  GiST, and SP-GiST index scans so consecutive pages can share storage
+  requests. (XCOM-283)
 - Compute page checksums with AVX2 on x86-64 CPUs that support it, chosen at run
   time. (XCOM-282)
 
