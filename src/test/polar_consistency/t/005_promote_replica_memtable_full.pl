@@ -50,7 +50,9 @@ $node_primary->append_conf('postgresql.conf', 'polar_csn_enable=on');
 $node_replica->append_conf('postgresql.conf', 'polar_csn_enable=on');
 # make the memory table of Replica node lower enough
 $node_replica->append_conf('postgresql.conf',
-	'polar_logindex_mem_size = 32MB');
+	'polar_logindex_mem_size = 8MB');
+# keep server messages in the log file wait_for_log() reads
+$node_replica->append_conf('postgresql.conf', 'logging_collector = off');
 
 # push forward the logindex's max_idx_table_id bigger than zero
 $node_primary->start;
@@ -75,7 +77,7 @@ $node_replica->stop_child('logindex background worker');
 my $out_loop = 600;
 my $in_loop = 30;
 # presume that 5 mins' pgbench is OK enough
-$node_primary->pgbench_init(scale => 100);
+$node_primary->pgbench_init(scale => 10);
 $node_primary->pgbench_test(client => 10, job => 2, time => 300, async => 1);
 for (my $i = 0; $i < $out_loop; $i++)
 {
@@ -108,6 +110,16 @@ $node_replica->polar_wait_for_startup(30, 0);
 $result = $node_replica->safe_psql('postgres', "select 1");
 chomp($result);
 ok($result == 1, "Replica is promoted");
+
+# the logindex worker will not exit on shutdown before the online
+# promote's backlog replay is finished, so wait for its marker before
+# stopping the node
+{
+	# observed duration was up to 6 min
+	local $PostgreSQL::Test::Utils::timeout_default = 600;
+	$node_replica->wait_for_log(
+		qr/Background process finished parallel replay for online promote/);
+}
 
 $node_replica->polar_drop_all_slots();
 $node_replica->stop;
