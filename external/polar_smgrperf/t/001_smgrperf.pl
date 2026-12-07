@@ -131,6 +131,9 @@ like(
 	'polar_smgrperf_nblocks canceled by statement timeout');
 like($stderr, qr/INFO:  Summary:/, 'polar_smgrperf_nblocks ok');
 
-$node_primary->safe_psql('postgres', 'select polar_smgrperf_cleanup()');
+# Cleanup truncates the 1GB file created by prepare. That can exceed the
+# cluster statement_timeout on a slow disk, so disable it as prepare does.
+$node_primary->safe_psql('postgres',
+	'set statement_timeout=0; select polar_smgrperf_cleanup()');
 
 done_testing();
