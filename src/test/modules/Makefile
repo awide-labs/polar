@@ -38,8 +38,8 @@ SUBDIRS = \
 		  test_wal_pipeline \
 		  test_csn \
 		  test_csn_xact \
-		  test_polar_ss_encoding \
-		  test_polar_ss_memory
+		  test_polar_np_encoding \
+		  test_polar_np_memory
 
 # POLAR
 SUBDIRS += test_buffer

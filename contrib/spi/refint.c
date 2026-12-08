@@ -12,7 +12,7 @@
 #include "commands/trigger.h"
 #include "executor/spi.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/proc.h"
 
 #include "utils/builtins.h"
@@ -98,11 +98,11 @@ check_primary_key(PG_FUNCTION_ARGS)
 	else
 		tuple = trigdata->tg_newtuple;
 
-	/* POLAR: Shared Server */
-	if (POLAR_SS_NOT_DEDICATED())
+	/* POLAR: Native Pooler */
+	if (POLAR_NP_NOT_DEDICATED())
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from check_primary_key");
+		elog(LOG, "polar native pooler set dedicated from check_primary_key");
 	}
 
 	trigger = trigdata->tg_trigger;
@@ -302,11 +302,11 @@ check_foreign_key(PG_FUNCTION_ARGS)
 		/* internal error */
 		elog(ERROR, "check_foreign_key: cannot process INSERT events");
 
-	/* POLAR: Shared Server */
-	if (POLAR_SS_NOT_DEDICATED())
+	/* POLAR: Native Pooler */
+	if (POLAR_NP_NOT_DEDICATED())
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from check_foreign_key");
+		elog(LOG, "polar native pooler set dedicated from check_foreign_key");
 	}
 
 	/* Have to check tg_trigtuple - tuple being deleted */

@@ -65,7 +65,7 @@
 #include "storage/spin.h"
 #include "utils/acl.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 #include "utils/builtins.h"
 #include "utils/faultinjector.h"
@@ -4634,11 +4634,11 @@ polar_close_backend(PGPROC *proc, bool idle_only)
 {
 	bool		idle;
 
-	SpinLockAcquire(&proc->polar_ss_lock);
+	SpinLockAcquire(&proc->polar_np_lock);
 	idle = polar_is_idle_pooled_backend(proc);
 	if (idle || !idle_only)
 		proc->polar_is_backend_closing = true;
-	SpinLockRelease(&proc->polar_ss_lock);
+	SpinLockRelease(&proc->polar_np_lock);
 
 	return idle;
 }
@@ -4662,9 +4662,9 @@ polar_mark_db_backends(Oid databaseId, bool closing)
 		if (proc->databaseId != databaseId || proc == MyProc ||
 			proc->pid == 0)
 			continue;
-		SpinLockAcquire(&proc->polar_ss_lock);
+		SpinLockAcquire(&proc->polar_np_lock);
 		proc->polar_is_backend_closing = closing;
-		SpinLockRelease(&proc->polar_ss_lock);
+		SpinLockRelease(&proc->polar_np_lock);
 	}
 
 	LWLockRelease(ProcArrayLock);
@@ -4711,7 +4711,7 @@ polar_reopen_db_backends(Oid databaseId)
  * Also, *nbackends and *nprepared are set to the number of other backends
  * and prepared transactions in the DB, respectively.
  *
- * With Shared Server, *nbackends counts sessions, including idle ones, which
+ * With Native Pooler, *nbackends counts sessions, including idle ones, which
  * run on no backend.  Pooled backends between sessions are marked closing
  * and sent SIGTERM once nothing else is in the DB.
  *
@@ -4823,7 +4823,7 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 			int			idle_pooled_pids[MAXAUTOVACPIDS];
 			int			nidlepooled = 0;
 
-			SIMPLE_FAULT_INJECTOR("polar_ss_db_idle_pooled_only");
+			SIMPLE_FAULT_INJECTOR("polar_np_db_idle_pooled_only");
 
 			LWLockAcquire(ProcArrayLock, LW_SHARED);
 			for (index = 0; index < arrayP->numProcs; index++)
@@ -4841,7 +4841,7 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 			/* reported if they outlive the wait */
 			*nbackends = nidlepooled;
 			for (index = 0; index < nidlepooled; index++)
-				(void) polar_ss_kill(idle_pooled_pids[index], SIGTERM); /* ignore any error */
+				(void) polar_np_kill(idle_pooled_pids[index], SIGTERM); /* ignore any error */
 		}
 
 		/* sleep, then try again */
@@ -4930,7 +4930,7 @@ TerminateOtherDBBackends(Oid databaseId)
 		Oid			roleId;
 		int			cancelKey;
 
-		SIMPLE_FAULT_INJECTOR("polar_ss_db_session_found");
+		SIMPLE_FAULT_INJECTOR("polar_np_db_session_found");
 
 		if (!polar_get_session_roleid(pid, &roleId, &cancelKey))
 			continue;
@@ -4954,7 +4954,7 @@ TerminateOtherDBBackends(Oid databaseId)
 		session_keys = lappend_int(session_keys, cancelKey);
 	}
 
-	SIMPLE_FAULT_INJECTOR("polar_ss_db_sessions_listed");
+	SIMPLE_FAULT_INJECTOR("polar_np_db_sessions_listed");
 
 	if (pids)
 	{
@@ -5030,7 +5030,7 @@ TerminateOtherDBBackends(Oid databaseId)
 	}
 
 	foreach(lc_pid, idle_pids)
-		(void) polar_ss_kill(lfirst_int(lc_pid), SIGTERM);	/* ignore any error */
+		(void) polar_np_kill(lfirst_int(lc_pid), SIGTERM);	/* ignore any error */
 }
 
 /*

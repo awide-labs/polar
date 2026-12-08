@@ -47,7 +47,7 @@ typedef struct ShmAllocSetContext ShmAllocSetContext;
 typedef enum
 {
 	SHM_ASET_TYPE_GPC = 0,
-	SHM_ASET_TYPE_SHARED_SERVER,
+	SHM_ASET_TYPE_NATIVE_POOLER,
 	/* Other types */
 	SHM_ASET_TYPE_NUM
 } ShmAsetType;

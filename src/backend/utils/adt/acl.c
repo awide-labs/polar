@@ -45,13 +45,13 @@
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 #include "storage/proc.h"
 #include "utils/polar_session_inval.h"
 
 /*
- * POLAR: Shared Server - Session ACL cache structure
+ * POLAR: Native Pooler - Session ACL cache structure
  *
  * The role membership cache, indexed by RoleRecurseType below.  cached_db_hash
  * is deliberately not part of it; see the note on that variable.
@@ -128,10 +128,10 @@ enum RoleRecurseType
  * the only pointer to it and never be freed.
  */
 #define POLAR_ACL_TOP_CONTEXT() \
-	(POLAR_SS_NOT_DEDICATED() ? polar_session()->memory_context : TopMemoryContext)
+	(POLAR_NP_NOT_DEDICATED() ? polar_session()->memory_context : TopMemoryContext)
 
 /*
- * Under Shared Server, this one stays process-wide.  It is the syscache hash
+ * Under Native Pooler, this one stays process-wide.  It is the syscache hash
  * of MyDatabaseId, and a shared backend serves a single database: the
  * dispatcher keys its backend pools on database and role, so every session
  * that reaches this process has the same MyDatabaseId.  It is also set once
@@ -4864,20 +4864,20 @@ initialize_acl(void)
 									  (Datum) 0);
 
 		/*
-		 * Under Shared Server, the callbacks above run in whichever backend
+		 * Under Native Pooler, the callbacks above run in whichever backend
 		 * reads the shared queue, and the cache they clear is now the one of
 		 * the session that backend happens to be serving.  A detached session
 		 * has no process at all and cannot read that queue.  Register the
 		 * same callback on the per-session queue, which the session drains
 		 * itself once it is given a backend again.
 		 */
-		polar_ss_cache_register_syscache_callback(AUTHMEMROLEMEM,
+		polar_np_cache_register_syscache_callback(AUTHMEMROLEMEM,
 												  RoleMembershipCacheCallback,
 												  (Datum) 0);
-		polar_ss_cache_register_syscache_callback(AUTHOID,
+		polar_np_cache_register_syscache_callback(AUTHOID,
 												  RoleMembershipCacheCallback,
 												  (Datum) 0);
-		polar_ss_cache_register_syscache_callback(DATABASEOID,
+		polar_np_cache_register_syscache_callback(DATABASEOID,
 												  RoleMembershipCacheCallback,
 												  (Datum) 0);
 	}
@@ -5040,7 +5040,7 @@ roles_is_member_of(Oid roleid, enum RoleRecurseType type,
 	/*
 	 * Copy the completed list into TopMemoryContext so it will persist.
 	 *
-	 * Under Shared Server, copy it into the session's own context while the
+	 * Under Native Pooler, copy it into the session's own context while the
 	 * session is shared and the backend is not dedicated, because the cache
 	 * that will point at it is the session's.
 	 */

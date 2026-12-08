@@ -50,7 +50,7 @@
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 /*--------------------

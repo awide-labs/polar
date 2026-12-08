@@ -104,7 +104,7 @@
 #include "utils/dynahash.h"
 #include "utils/memutils.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 #include "storage/proc.h"
 
@@ -385,8 +385,8 @@ hash_create(const char *tabname, long nelem, const HASHCTL *info, int flags)
 		else
 			CurrentDynaHashCxt = TopMemoryContext;
 
-		/* POLAR: Shared Server - use session memory context if requested */
-		if ((flags & PSS_HASH_FLAG) && POLAR_SS_NOT_DEDICATED())
+		/* POLAR: Native Pooler - use session memory context if requested */
+		if ((flags & PNP_HASH_FLAG) && POLAR_NP_NOT_DEDICATED())
 		{
 			MemoryContext fallback = CurrentDynaHashCxt;
 

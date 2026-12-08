@@ -42,8 +42,8 @@ build_dsa_name(ShmAsetType type)
 	{
 		case SHM_ASET_TYPE_GPC:
 			return CStringGetTextDatum("GPC");
-		case SHM_ASET_TYPE_SHARED_SERVER:
-			return CStringGetTextDatum("SHARED_SERVER");
+		case SHM_ASET_TYPE_NATIVE_POOLER:
+			return CStringGetTextDatum("NATIVE_POOLER");
 		default:
 			return (Datum) 0;
 	}
@@ -207,8 +207,8 @@ polar_dump_dsa(PG_FUNCTION_ARGS)
 	if (pg_strcasecmp("gpc", cstr) == 0)
 		dsa_dump(polar_shm_aset_get_area(shm_aset_ctl[SHM_ASET_TYPE_GPC].type));
 
-	if (pg_strcasecmp("shared_server", cstr) == 0)
-		dsa_dump(polar_shm_aset_get_area(shm_aset_ctl[SHM_ASET_TYPE_SHARED_SERVER].type));
+	if (pg_strcasecmp("native_pooler", cstr) == 0)
+		dsa_dump(polar_shm_aset_get_area(shm_aset_ctl[SHM_ASET_TYPE_NATIVE_POOLER].type));
 
 	PG_RETURN_VOID();
 }

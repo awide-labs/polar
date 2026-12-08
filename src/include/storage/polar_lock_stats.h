@@ -83,7 +83,7 @@ typedef struct polar_all_locks_stat
 			INSTR_TIME_SET_CURRENT(start);   									\
 	} while (0);
 
-/* POLAR: Shared Server - base index for session lock stats */
+/* POLAR: Native Pooler - base index for session lock stats */
 #define POLAR_MAX_LOCK_STAT_SLOTS_BASE (MaxBackends + NUM_AUXPROCTYPES)
 
 extern polar_lwlock_stat polar_lwlock_stat_local_summary;

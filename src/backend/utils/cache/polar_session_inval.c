@@ -141,7 +141,7 @@ polar_session_accept_invalidation_messages(PolarSessionContext *session)
 }
 
 /*
- * polar_ss_cache_register_syscache_callback
+ * polar_np_cache_register_syscache_callback
  *		Register the specified function to be called for all future
  *		invalidation events in the specified cache.  The cache ID and the
  *		hash value of the tuple being invalidated will be passed to the
@@ -154,13 +154,13 @@ polar_session_accept_invalidation_messages(PolarSessionContext *session)
  * flush all cached state anyway.
  */
 void
-polar_ss_cache_register_syscache_callback(int cacheid,
+polar_np_cache_register_syscache_callback(int cacheid,
 										  SyscacheCallbackFunction func,
 										  Datum arg)
 {
 	int			i;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
 	if (cacheid < 0 || cacheid >= SysCacheSize)
@@ -217,12 +217,12 @@ polar_ss_cache_register_syscache_callback(int cacheid,
  * In this case the called routines should flush all cached state.
  */
 void
-polar_ss_cache_register_relcache_callback(RelcacheCallbackFunction func,
+polar_np_cache_register_relcache_callback(RelcacheCallbackFunction func,
 										  Datum arg)
 {
 	int			i = 0;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
 	if (relcache_callback_count >= MAX_RELCACHE_CALLBACKS)

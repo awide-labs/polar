@@ -62,7 +62,7 @@
 #include "storage/sinvaladt.h"
 #include "storage/smgr.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
@@ -2167,7 +2167,7 @@ StartTransaction(void)
 	vxid.backendId = MyBackendId;
 	vxid.localTransactionId = GetNextLocalTransactionId();
 
-	/* POLAR: Shared Server - increment session's local transaction ID */
+	/* POLAR: Native Pooler - increment session's local transaction ID */
 	polar_session_info()->m_nextLocalTransactionId++;
 
 	/*
@@ -2319,7 +2319,7 @@ CommitTransaction(void)
 	 * PreCommit_on_commit_actions(), so that ON COMMIT DROP relations are
 	 * already gone, and while catalog access is still legal.
 	 */
-	polar_ss_settle_temp_namespace();
+	polar_np_settle_temp_namespace();
 
 	/*
 	 * Synchronize files that are created and not WAL-logged during this

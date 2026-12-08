@@ -16,8 +16,8 @@
 
 #include "utils/inval.h"
 
-extern void polar_ss_cache_register_syscache_callback(int cacheid, SyscacheCallbackFunction func, Datum arg);
-extern void polar_ss_cache_register_relcache_callback(RelcacheCallbackFunction func, Datum arg);
+extern void polar_np_cache_register_syscache_callback(int cacheid, SyscacheCallbackFunction func, Datum arg);
+extern void polar_np_cache_register_relcache_callback(RelcacheCallbackFunction func, Datum arg);
 
 /* Note: polar_session_accept_invalidation_messages is declared in polar_session_context.h */
 

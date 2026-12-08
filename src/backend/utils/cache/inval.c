@@ -132,7 +132,7 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "utils/polar_session_inval.h"
 #include "storage/polar_session_context.h"
 
@@ -873,7 +873,7 @@ AcceptInvalidationMessages(void)
 		AssertCouldGetRelation();
 #endif
 
-	/* POLAR: Shared Server - process session invalidation messages */
+	/* POLAR: Native Pooler - process session invalidation messages */
 	if (IS_POLAR_SESSION_SHARED())
 	{
 		polar_session_accept_invalidation_messages(polar_session());
@@ -1695,7 +1695,7 @@ CacheRegisterSyscacheCallback(int cacheid,
 	 * handover, so it can reach this point once per session with a
 	 * registration it already holds.
 	 */
-	if (POLAR_SHARED_SERVER_RUNNING())
+	if (POLAR_NATIVE_POOLER_RUNNING())
 	{
 		int			j;
 
@@ -1751,7 +1751,7 @@ CacheRegisterRelcacheCallback(RelcacheCallbackFunction func,
 	 * Same duplicate registration hazard as in
 	 * CacheRegisterSyscacheCallback() above.
 	 */
-	if (POLAR_SHARED_SERVER_RUNNING())
+	if (POLAR_NATIVE_POOLER_RUNNING())
 	{
 		int			i;
 

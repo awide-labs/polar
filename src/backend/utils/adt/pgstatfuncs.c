@@ -33,7 +33,7 @@
 #include "utils/inet.h"
 #include "utils/timestamp.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 #define UINT32_ACCESS_ONCE(var)		 ((uint32)(*((volatile uint32 *)&(var))))
@@ -506,8 +506,8 @@ pg_stat_get_progress_info(PG_FUNCTION_ARGS)
 
 		beentry = &local_beentry->backendStatus;
 
-		/* POLAR: Shared Server - only show session pid */
-		if (POLAR_SHARED_SERVER_RUNNING() &&
+		/* POLAR: Native Pooler - only show session pid */
+		if (POLAR_NATIVE_POOLER_RUNNING() &&
 			beentry->st_backendType == B_BACKEND &&
 			beentry->session_local_id < 0)
 			continue;
@@ -608,8 +608,8 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 
 		beentry = &local_beentry->backendStatus;
 
-		/* POLAR: Shared Server - only show session pid */
-		if (POLAR_SHARED_SERVER_RUNNING() &&
+		/* POLAR: Native Pooler - only show session pid */
+		if (POLAR_NATIVE_POOLER_RUNNING() &&
 			beentry->st_backendType == B_BACKEND &&
 			beentry->session_local_id < 0)
 			continue;
@@ -1257,8 +1257,8 @@ pg_stat_get_db_numbackends(PG_FUNCTION_ARGS)
 	{
 		PgBackendStatus *beentry = pgstat_fetch_stat_beentry(beid);
 
-		/* POLAR: Shared Server - only show session pid */
-		if (POLAR_SHARED_SERVER_RUNNING() &&
+		/* POLAR: Native Pooler - only show session pid */
+		if (POLAR_NATIVE_POOLER_RUNNING() &&
 			beentry->st_backendType == B_BACKEND &&
 			beentry->session_local_id < 0)
 			continue;

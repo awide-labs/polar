@@ -84,10 +84,10 @@ typedef struct PolarSessionInfo
 
 enum PolarSessionStatusEnum
 {
-	PSSE_IDLE = 0,
-	PSSE_ACTIVE,
-	PSSE_CLOSED,
-	PSSE_RELEASED,
+	PNPE_IDLE = 0,
+	PNPE_ACTIVE,
+	PNPE_CLOSED,
+	PNPE_RELEASED,
 };
 
 typedef struct PolarSessionContext
@@ -127,11 +127,11 @@ extern PolarSessionContext *polar_session_contexts;
 extern PolarSessionContext *polar_current_session;
 extern PolarSessionContext *polar_private_session;
 extern bool polar_restoring_backend_gucs;
-extern bool polar_enable_shared_server;
-extern bool polar_enable_shared_server_log;
-extern bool polar_enable_shared_server_testmode;
-extern bool polar_enable_shared_server_hang;
-extern int	polar_ss_shared_memory_size;
+extern bool polar_enable_native_pooler;
+extern bool polar_enable_native_pooler_log;
+extern bool polar_enable_native_pooler_testmode;
+extern bool polar_enable_native_pooler_hang;
+extern int	polar_np_shared_memory_size;
 extern bool polar_enable_shm_aset;
 
 
@@ -156,15 +156,15 @@ polar_session_info(void)
 #define IS_POLAR_BACKEND_SHARED() \
 	(MyProc && !MyProc->polar_is_backend_dedicated)
 
-#define POLAR_SS_NOT_DEDICATED() \
+#define POLAR_NP_NOT_DEDICATED() \
 	(IS_POLAR_SESSION_SHARED() && IS_POLAR_BACKEND_SHARED())
 
-/* -1 counts: polar_ss_shared_memory_shmem_size() resolves it later */
-#define POLAR_SHARED_SERVER_RUNNING() \
-	(polar_enable_shm_aset > 0 && polar_ss_shared_memory_size != 0)
+/* -1 counts: polar_np_shared_memory_shmem_size() resolves it later */
+#define POLAR_NATIVE_POOLER_RUNNING() \
+	(polar_enable_shm_aset > 0 && polar_np_shared_memory_size != 0)
 
-#define POLAR_SHARED_SERVER_ENABLE() \
-	(POLAR_SHARED_SERVER_RUNNING() && polar_enable_shared_server)
+#define POLAR_NATIVE_POOLER_ENABLE() \
+	(POLAR_NATIVE_POOLER_RUNNING() && polar_enable_native_pooler)
 
 extern PolarSessionContext *polar_session_create(bool is_shared);
 extern void polar_session_delete(PolarSessionContext *session);
@@ -206,8 +206,8 @@ extern bool polar_session_guc_restore(PolarSessionContext *session, bool to_sess
 extern void polar_session_guc_report_unrestored(void) pg_attribute_noreturn();
 extern void polar_session_guc_release(PolarSessionContext *session);
 extern void polar_check_extention_dedicated(const char *extention_name);
-extern void polar_ss_note_resolved_library(const char *probin);
-extern void polar_ss_recheck_resolved_libraries(void);
+extern void polar_np_note_resolved_library(const char *probin);
+extern void polar_np_recheck_resolved_libraries(void);
 extern bool polar_check_dbuser_dedicated(const char *dbname, const char *username);
 extern void polar_session_accept_invalidation_messages(PolarSessionContext *session);
 
@@ -224,7 +224,7 @@ extern void polar_delete_local_memory_context(MemoryContext context);
  * pg_signal_backend() does.  Returns kill()'s result.
  */
 static inline int
-polar_ss_kill(int pid, int sig)
+polar_np_kill(int pid, int sig)
 {
 #ifdef HAVE_SETSID
 	return kill(-pid, sig);

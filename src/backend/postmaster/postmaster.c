@@ -242,7 +242,7 @@ int			ReservedBackends;
 
 /* The socket(s) we're listening to. */
 #define MAXLISTEN	64
-/* POLAR: Shared Server - expand for dispatcher sockets */
+/* POLAR: Native Pooler - expand for dispatcher sockets */
 #define POLAR_MAXLISTEN		(MAXLISTEN + POLAR_DISPATCHER_MAX_COUNT)
 static pgsocket ListenSocket[POLAR_MAXLISTEN];
 static bool dispatcher_had_restart = false;
@@ -272,7 +272,7 @@ char	   *bonjour_name;
 bool		restart_after_crash = true;
 bool		remove_temp_files_after_crash = true;
 
-/* POLAR: Shared Server - startup packet received from dispatcher */
+/* POLAR: Native Pooler - startup packet received from dispatcher */
 char	   *polar_dispatcher_startup_buf = NULL;
 int32		polar_dispatcher_startup_len = 0;
 
@@ -466,7 +466,7 @@ static void maybe_start_bgworkers(void);
 static bool CreateOptsFile(int argc, char *argv[], char *fullprogname);
 static pid_t StartChildProcess(AuxProcType type);
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 static void polar_dispatcher_start(void);
 static void polar_dispatcher_close_exited(void);
 static bool polar_dispatcher_running(void);
@@ -1745,7 +1745,7 @@ PostmasterMain(int argc, char *argv[])
 	/* Some workers may be scheduled to start now */
 	maybe_start_bgworkers();
 
-	/* POLAR: Shared Server - start dispatchers */
+	/* POLAR: Native Pooler - start dispatchers */
 	polar_dispatcher_start();
 
 	status = ServerLoop();
@@ -2027,18 +2027,18 @@ polar_select_dispatcher(void)
 	uint64		min_workload = 0;
 	PolarDispatcherProc *least_loaded_proxy = NULL;
 
-	switch (polar_ss_client_schedule_policy)
+	switch (polar_np_client_schedule_policy)
 	{
 		case CLIENT_SCHEDULE_ROUND_ROBIN:
 		case CLIENT_SCHEDULE_RANDOM:
-			if (polar_ss_client_schedule_policy == CLIENT_SCHEDULE_ROUND_ROBIN)
+			if (polar_np_client_schedule_policy == CLIENT_SCHEDULE_ROUND_ROBIN)
 				start = polar_current_dispatcher_index++;
 			else
 				start = (uint32) random();
 
-			for (i = 0; i < polar_ss_dispatcher_count; i++)
+			for (i = 0; i < polar_np_dispatcher_count; i++)
 			{
-				PolarDispatcherProc *proc = &polar_dispatcher_proc[(start + i) % polar_ss_dispatcher_count];
+				PolarDispatcherProc *proc = &polar_dispatcher_proc[(start + i) % polar_np_dispatcher_count];
 
 				if (proc->pid != 0)
 					return proc;
@@ -2046,7 +2046,7 @@ polar_select_dispatcher(void)
 			return NULL;
 
 		case CLIENT_SCHEDULE_LOAD_BALANCING:
-			for (i = 0; i < polar_ss_dispatcher_count; i++)
+			for (i = 0; i < polar_np_dispatcher_count; i++)
 			{
 				uint64		workload;
 
@@ -2063,7 +2063,7 @@ polar_select_dispatcher(void)
 			return least_loaded_proxy;
 
 		default:
-			elog(ERROR, "invalid polar_ss_client_schedule_policy: %d", polar_ss_client_schedule_policy);
+			elog(ERROR, "invalid polar_np_client_schedule_policy: %d", polar_np_client_schedule_policy);
 	}
 	return NULL;
 }
@@ -2087,7 +2087,7 @@ polar_pass_to_dispatcher(Port *port)
 
 #ifdef FAULT_INJECTOR
 	/* a send that fails, for tests */
-	if (SIMPLE_FAULT_INJECTOR("polar_ss_send_sock_fail") == FaultInjectorTypeSkip)
+	if (SIMPLE_FAULT_INJECTOR("polar_np_send_sock_fail") == FaultInjectorTypeSkip)
 	{
 		errno = EPIPE;
 		failed = true;
@@ -2122,7 +2122,7 @@ ServerLoop(void)
 
 	nSockets = initMasks(&readmask);
 
-	if (POLAR_SHARED_SERVER_RUNNING())
+	if (POLAR_NATIVE_POOLER_RUNNING())
 	{
 		nSockets_base = nSockets;
 		memcpy((char *) &readmask_base, (char *) &readmask, sizeof(fd_set));
@@ -2134,7 +2134,7 @@ ServerLoop(void)
 		int			selres;
 		time_t		now;
 
-		if (POLAR_SHARED_SERVER_RUNNING() && dispatcher_had_restart)
+		if (POLAR_NATIVE_POOLER_RUNNING() && dispatcher_had_restart)
 		{
 			dispatcher_had_restart = false;
 			memcpy((char *) &readmask, (char *) &readmask_base, sizeof(fd_set));
@@ -2208,7 +2208,7 @@ ServerLoop(void)
 					port = ConnCreate(ListenSocket[i]);
 					if (port)
 					{
-						if (POLAR_SHARED_SERVER_RUNNING())
+						if (POLAR_NATIVE_POOLER_RUNNING())
 						{
 							CAC_state	cac = canAcceptConnections(BACKEND_TYPE_NORMAL);
 
@@ -2235,10 +2235,10 @@ ServerLoop(void)
 				}
 			}
 
-			/* POLAR: Shared Server - Check for data from dispatcher */
-			if (POLAR_SHARED_SERVER_RUNNING())
+			/* POLAR: Native Pooler - Check for data from dispatcher */
+			if (POLAR_NATIVE_POOLER_RUNNING())
 			{
-				for (i = 0; i < polar_ss_dispatcher_count; i++)
+				for (i = 0; i < polar_np_dispatcher_count; i++)
 				{
 					if (ListenSocket[MAXLISTEN + i] != PGINVALID_SOCKET &&
 						FD_ISSET(ListenSocket[MAXLISTEN + i], &rmask))
@@ -2464,14 +2464,14 @@ initMasks(fd_set *rmask)
 
 
 /*
- * Shared Server. Init wait event set for dispatchers.
+ * Native Pooler. Init wait event set for dispatchers.
  */
 static int
 polar_init_dispatcher_masks(fd_set *rmask, int numSockets)
 {
 	int			i;
 
-	for (i = 0; i < polar_ss_dispatcher_count; i++)
+	for (i = 0; i < polar_np_dispatcher_count; i++)
 	{
 		pgsocket	fd = ListenSocket[MAXLISTEN + i];
 
@@ -2578,7 +2578,7 @@ polar_get_startup_packet(bool ssl_done, bool gss_done, char **polar_buf, int32 *
 }
 
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 int
 polar_parse_startup_packet(Port *port, MemoryContext memctx, char *buf, int len, bool ssl_done, bool gss_done)
 {
@@ -2661,7 +2661,7 @@ retry1:
 		 * another SSL negotiation request, and a GSS request should only
 		 * follow if SSL was rejected (client may negotiate in either order)
 		 *
-		 * POLAR: Shared Server - read the follow-up packet and loop back
+		 * POLAR: Native Pooler - read the follow-up packet and loop back
 		 * instead of recursing into polar_parse_startup_packet(), so that a
 		 * malicious client cannot exhaust the stack by alternating rejected
 		 * SSL and GSS negotiation requests.
@@ -2742,7 +2742,7 @@ retry1:
 		 * another GSS negotiation request, and an SSL request should only
 		 * follow if GSS was rejected (client may negotiate in either order)
 		 *
-		 * POLAR: Shared Server - read the follow-up packet and loop back
+		 * POLAR: Native Pooler - read the follow-up packet and loop back
 		 * instead of recursing into polar_parse_startup_packet(), so that a
 		 * malicious client cannot exhaust the stack by alternating rejected
 		 * SSL and GSS negotiation requests.
@@ -3069,7 +3069,7 @@ retry1:
 	if (port->database_name == NULL || port->database_name[0] == '\0')
 		port->database_name = pstrdup(port->user_name);
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	port->polar_startup_gucs_hash = 0;
 	if (port->cmdline_options != NULL)
 		port->polar_startup_gucs_hash = polar_murmurhash2(port->cmdline_options,
@@ -3202,7 +3202,7 @@ retry1:
 			break;
 	}
 
-	/* POLAR: Shared Server - release the buffer read during renegotiation */
+	/* POLAR: Native Pooler - release the buffer read during renegotiation */
 	if (polar_next_buf != NULL)
 		pfree(polar_next_buf);
 
@@ -3243,7 +3243,7 @@ SendNegotiateProtocolVersion(List *unrecognized_protocol_options)
  * start-a-new-connection packet.  Perform the necessary processing.
  * Nothing is sent back to the client.
  */
-/* POLAR: Shared Server - made non-static for dispatcher access */
+/* POLAR: Native Pooler - made non-static for dispatcher access */
 void
 processCancelRequest(Port *port, void *pkt)
 {
@@ -3664,7 +3664,7 @@ SIGHUP_handler(SIGNAL_ARGS)
 		if (LogIndexBgPID != 0)
 			signal_child(LogIndexBgPID, SIGHUP);
 
-		/* POLAR: Shared Server - signal dispatchers */
+		/* POLAR: Native Pooler - signal dispatchers */
 		polar_dispatcher_handle_signal(SIGHUP);
 
 		/* Reload authentication config files too */
@@ -3841,7 +3841,7 @@ pmdie(SIGNAL_ARGS)
 			/* tell children to shut down ASAP */
 			SetQuitSignalReason(PMQUIT_FOR_STOP);
 			TerminateChildren(SIGQUIT);
-			/* POLAR: Shared Server - signal dispatchers */
+			/* POLAR: Native Pooler - signal dispatchers */
 			polar_dispatcher_handle_signal(SIGQUIT);
 			pmState = PM_WAIT_BACKENDS;
 
@@ -4001,7 +4001,7 @@ reaper(SIGNAL_ARGS)
 			if (PgArchStartupAllowed() && PgArchPID == 0)
 				PgArchPID = StartArchiver();
 
-			/* POLAR: Shared Server - start dispatchers */
+			/* POLAR: Native Pooler - start dispatchers */
 			polar_dispatcher_start();
 
 			/* workers may be scheduled to start now */
@@ -4207,14 +4207,14 @@ reaper(SIGNAL_ARGS)
 		}
 
 		/*
-		 * POLAR: Shared Server - was it one of our dispatchers?
+		 * POLAR: Native Pooler - was it one of our dispatchers?
 		 */
-		if (POLAR_SHARED_SERVER_RUNNING())
+		if (POLAR_NATIVE_POOLER_RUNNING())
 		{
 			int			i;
 			bool		found = false;
 
-			for (i = 0; i < polar_ss_dispatcher_count; i++)
+			for (i = 0; i < polar_np_dispatcher_count; i++)
 			{
 				if (pid == polar_dispatcher_proc[i].pid)
 				{
@@ -4698,12 +4698,12 @@ HandleChildCrash(int pid, int exitstatus, const char *procname)
 		signal_child(LogIndexBgPID, (SendStop ? SIGSTOP : SIGQUIT));
 	}
 
-	/* POLAR: Shared Server - take care of dispatchers too */
-	if (POLAR_SHARED_SERVER_RUNNING())
+	/* POLAR: Native Pooler - take care of dispatchers too */
+	if (POLAR_NATIVE_POOLER_RUNNING())
 	{
 		int			i;
 
-		for (i = 0; i < polar_ss_dispatcher_count; i++)
+		for (i = 0; i < polar_np_dispatcher_count; i++)
 		{
 			if (pid == polar_dispatcher_proc[i].pid)
 				polar_dispatcher_proc[i].pid = 0;
@@ -4863,7 +4863,7 @@ PostmasterStateMachine(void)
 		if (LogIndexBgPID != 0)
 			signal_child(LogIndexBgPID, SIGTERM);
 
-		/* POLAR: Shared Server - signal dispatchers */
+		/* POLAR: Native Pooler - signal dispatchers */
 		polar_dispatcher_handle_signal(SIGTERM);
 
 		/* checkpointer, archiver, stats, and syslogger may continue for now */
@@ -5562,7 +5562,7 @@ BackendInitialize(Port *port)
 	 * Receive the startup packet (which might turn out to be a cancel request
 	 * packet).
 	 */
-	if (POLAR_SHARED_SERVER_RUNNING() && polar_dispatcher_startup_buf != NULL)
+	if (POLAR_NATIVE_POOLER_RUNNING() && polar_dispatcher_startup_buf != NULL)
 	{
 		/* this port is received from dispatcher. Don't support SSL/GSS now. */
 		status = polar_parse_startup_packet(port,
@@ -6528,7 +6528,7 @@ StartupPacketTimeoutHandler(void)
 /*
  * Generate a random cancel key.
  */
-/* POLAR: Shared Server - made non-static for dispatcher access */
+/* POLAR: Native Pooler - made non-static for dispatcher access */
 bool
 RandomCancelKey(int32 *cancel_key)
 {
@@ -6858,7 +6858,7 @@ int
 MaxLivePostmasterChildren(void)
 {
 	return 2 * (MaxConnections + autovacuum_max_workers + 1 +
-				MaxPolarDispatcher +	/* POLAR: Shared Server */
+				MaxPolarDispatcher +	/* POLAR: Native Pooler */
 				max_wal_senders + max_worker_processes);
 }
 
@@ -7991,21 +7991,21 @@ polar_assign_enable_send_stop(bool newval, void *extra)
 }
 
 /*
- * POLAR: Shared Server - Dispatcher Functions
+ * POLAR: Native Pooler - Dispatcher Functions
  */
 
 /*
  * polar_dispatcher_start
- *		Start dispatcher processes if shared server is enabled.
+ *		Start dispatcher processes if native pooler is enabled.
  */
 static void
 polar_dispatcher_start(void)
 {
-	if (POLAR_SHARED_SERVER_RUNNING())
+	if (POLAR_NATIVE_POOLER_RUNNING())
 	{
 		int			i;
 
-		for (i = 0; i < polar_ss_dispatcher_count; i++)
+		for (i = 0; i < polar_np_dispatcher_count; i++)
 		{
 			/*
 			 * Wait for polar_dispatcher_close_exited() if the old pair is
@@ -8055,10 +8055,10 @@ polar_dispatcher_close_exited(void)
 {
 	int			i;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
-	for (i = 0; i < polar_ss_dispatcher_count; i++)
+	for (i = 0; i < polar_np_dispatcher_count; i++)
 	{
 		if (polar_dispatcher_proc[i].pid == 0 &&
 			ListenSocket[MAXLISTEN + i] != PGINVALID_SOCKET)
@@ -8082,10 +8082,10 @@ polar_dispatcher_running(void)
 {
 	int			i;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return false;
 
-	for (i = 0; i < polar_ss_dispatcher_count; i++)
+	for (i = 0; i < polar_np_dispatcher_count; i++)
 	{
 		if (polar_dispatcher_proc[i].pid != 0)
 			return true;
@@ -8100,12 +8100,12 @@ polar_dispatcher_running(void)
 static void
 polar_dispatcher_handle_signal(int signal)
 {
-	if (POLAR_SHARED_SERVER_RUNNING())
+	if (POLAR_NATIVE_POOLER_RUNNING())
 	{
 		int			i;
 
 		elog(LOG, "polar_dispatcher_handle_signal %d", signal);
-		for (i = 0; i < polar_ss_dispatcher_count; i++)
+		for (i = 0; i < polar_np_dispatcher_count; i++)
 		{
 			if (polar_dispatcher_proc[i].pid != 0)
 				signal_child(polar_dispatcher_proc[i].pid, signal);
@@ -8115,7 +8115,7 @@ polar_dispatcher_handle_signal(int signal)
 
 /*
  * polar_dispatcher_worker_start
- *		Start an shared server dispatcher worker process.
+ *		Start a native pooler dispatcher worker process.
  *
  * This function is here because it enters the resulting PID into the
  * postmaster's private backends list.
@@ -8131,7 +8131,7 @@ polar_dispatcher_worker_start(int id)
 
 #ifdef FAULT_INJECTOR
 	/* a fork that fails, for tests */
-	if (SIMPLE_FAULT_INJECTOR("polar_ss_dispatcher_fork_fail") == FaultInjectorTypeSkip)
+	if (SIMPLE_FAULT_INJECTOR("polar_np_dispatcher_fork_fail") == FaultInjectorTypeSkip)
 		return;
 #endif
 
@@ -8236,4 +8236,4 @@ io_error:
 	return NULL;
 }
 
-/* POLAR: Shared Server end */
+/* POLAR: Native Pooler end */

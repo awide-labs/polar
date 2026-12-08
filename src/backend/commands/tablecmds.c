@@ -779,10 +779,10 @@ DefineRelation(CreateStmt *stmt, char relkind, Oid ownerId,
 	 */
 	if (stmt->relation->relpersistence == RELPERSISTENCE_TEMP &&
 		stmt->oncommit != ONCOMMIT_DROP &&
-		POLAR_SS_NOT_DEDICATED())
+		POLAR_NP_NOT_DEDICATED())
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from non ONCOMMIT_DROP temp table");
+		elog(LOG, "polar native pooler set dedicated from non ONCOMMIT_DROP temp table");
 	}
 
 	/*

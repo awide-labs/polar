@@ -704,7 +704,7 @@ check_client_encoding(char **newval, void **extra, GucSource source)
 }
 
 /*
- * Shared Server: check_client_encoding() for a session that moved to this
+ * Native Pooler: check_client_encoding() for a session that moved to this
  * backend, with the conversion functions it was set up with rather than the
  * defaults of now.  newval is the canonical name it was saved under.
  */

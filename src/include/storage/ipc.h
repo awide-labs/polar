@@ -26,7 +26,7 @@ typedef enum
 {
 	POLAR_SET_SIGNAL_MCTX,
 	POLAR_CHECK_SIGNAL_MCTX,
-	POLAR_SS_CHECK_SIGNAL_MCTX	/* POLAR: Shared Server */
+	POLAR_NP_CHECK_SIGNAL_MCTX	/* POLAR: Native Pooler */
 } PolarHookActionType;
 typedef void (*polar_monitor_hook_type) (PolarHookActionType action, void *args);
 

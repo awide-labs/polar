@@ -719,7 +719,7 @@
 			"polar_px_enable_btbuild",
 			"polar_px_enable_btbuild_cic_phase2",
 			"polar_px_enable_check_workers",
-			"polar_enable_shared_server",
+			"polar_enable_native_pooler",
 			"polar_enable_sync_ddl",
 			"polar_enable_sync_ddl_legacy",
 			"polar_enable_debug_proxy",

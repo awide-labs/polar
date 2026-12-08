@@ -2256,7 +2256,7 @@ _SPI_prepare_plan(const char *src, SPIPlanPtr plan)
 		 * Create the CachedPlanSource before we do parse analysis, since it
 		 * needs to see the unmodified raw parse tree.
 		 *
-		 * Under Shared Server, this one stays with the process.  Its owner is
+		 * Under Native Pooler, this one stays with the process.  Its owner is
 		 * an SPI plan, which _SPI_save_plan() puts under CacheMemoryContext
 		 * and hands to a caller -- a PL function's plan cache, say -- that is
 		 * process-wide itself.  A session plan under a process-wide owner is

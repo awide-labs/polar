@@ -194,7 +194,7 @@ static bool ignore_till_sync = false;
  * We keep it separate from the hashtable kept by commands/prepare.c
  * in order to reduce overhead for short-lived queries.
  *
- * Shared Server: the session holds it.  It stays in the memory of the backend
+ * Native Pooler: the session holds it.  It stays in the memory of the backend
  * that parsed it until that backend leaves the session, which moves it into
  * session memory for the next one (polar_move_unnamed_stmt()).
  */
@@ -478,7 +478,7 @@ SocketBackend(StringInfo inBuf)
 			break;
 
 		case 'X':				/* terminate */
-		case 'Y':				/* POLAR: Shared Server */
+		case 'Y':				/* POLAR: Native Pooler */
 			maxmsglen = PQ_SMALL_MESSAGE_LIMIT;
 			doing_extended_query_message = false;
 			ignore_till_sync = false;
@@ -1580,8 +1580,8 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	{
 		/* Unnamed prepared statement --- release any prior unnamed stmt */
 		drop_unnamed_stmt();
-		/* Shared Server: the raw parse tree goes where the move will copy to */
-		if (POLAR_SS_NOT_DEDICATED())
+		/* Native Pooler: the raw parse tree goes where the move will copy to */
+		if (POLAR_NP_NOT_DEDICATED())
 		{
 			raw_context = polar_unnamed_stmt_context();
 			MemoryContextReset(raw_context);
@@ -1637,7 +1637,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 		 */
 		psrc = CreateCachedPlan(raw_parse_tree, query_string,
 								CreateCommandTag(raw_parse_tree->stmt),
-								POLAR_SS_NOT_DEDICATED() && is_named,
+								POLAR_NP_NOT_DEDICATED() && is_named,
 								raw_context);
 
 		/*
@@ -1670,7 +1670,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 		raw_parse_tree = NULL;
 		psrc = CreateCachedPlan(raw_parse_tree, query_string,
 								CMDTAG_UNKNOWN,
-								POLAR_SS_NOT_DEDICATED() && is_named,
+								POLAR_NP_NOT_DEDICATED() && is_named,
 								raw_context);
 		querytree_list = NIL;
 	}
@@ -3128,7 +3128,7 @@ drop_unnamed_stmt(void)
 }
 
 /*
- * Shared Server: the next backend must find the unnamed statement as Parse
+ * Native Pooler: the next backend must find the unnamed statement as Parse
  * left it, not parse its text again under other settings.  It goes into a
  * context the session keeps: the raw parse tree at Parse, the rest when the
  * backend leaves.  Each unnamed Parse resets it, so a statement that fits the
@@ -4960,8 +4960,8 @@ PostgresMain(const char *dbname, const char *username)
 		 */
 		InvalidateCatalogSnapshotConditionally();
 
-		/* POLAR: Shared Server - increment command count */
-		if (POLAR_SHARED_SERVER_RUNNING())
+		/* POLAR: Native Pooler - increment command count */
+		if (POLAR_NATIVE_POOLER_RUNNING())
 		{
 			pg_atomic_fetch_add_u64(&polar_session()->finished_command_count, 1);
 		}
@@ -5074,7 +5074,7 @@ PostgresMain(const char *dbname, const char *username)
 
 			if (polar_need_switch_session())
 			{
-				/* POLAR: Shared Server */
+				/* POLAR: Native Pooler */
 				if (IS_POLAR_SESSION_SHARED())
 					polar_move_unnamed_stmt();
 				/* the move can dedicate the backend, which then stays */
@@ -5082,7 +5082,7 @@ PostgresMain(const char *dbname, const char *username)
 				{
 					polar_switch_to_session(polar_private_session);
 					pg_write_barrier();
-					SIMPLE_FAULT_INJECTOR("polar_ss_left_session");
+					SIMPLE_FAULT_INJECTOR("polar_np_left_session");
 				}
 				/* POLAR end */
 			}
@@ -5104,7 +5104,7 @@ PostgresMain(const char *dbname, const char *username)
 		 */
 		firstchar = ReadCommand(&input_message);
 
-		/* POLAR: Shared Server - switch session after reading command */
+		/* POLAR: Native Pooler - switch session after reading command */
 		if (polar_need_switch_session())
 		{
 			/*
@@ -5163,18 +5163,18 @@ PostgresMain(const char *dbname, const char *username)
 		 * slept.
 		 */
 		if (ConfigReloadPending ||
-			(POLAR_SHARED_SERVER_RUNNING() && polar_session_info()->m_ConfigReloadPending))
+			(POLAR_NATIVE_POOLER_RUNNING() && polar_session_info()->m_ConfigReloadPending))
 		{
 			polar_session_info()->m_ConfigReloadPending = false;
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 
 			/*
-			 * Shared Server. Keep parsed_hba_context, parsed_hba_lines,
+			 * Native Pooler. Keep parsed_hba_context, parsed_hba_lines,
 			 * parsed_ident_context, parsed_ident_lines existing and updated
 			 * on shared backend.
 			 */
-			if (POLAR_SHARED_SERVER_RUNNING())
+			if (POLAR_NATIVE_POOLER_RUNNING())
 			{
 				load_hba();
 				load_ident();
@@ -5188,7 +5188,7 @@ PostgresMain(const char *dbname, const char *username)
 		}
 
 		/* Recheck resolved libraries after the reload above */
-		polar_ss_recheck_resolved_libraries();
+		polar_np_recheck_resolved_libraries();
 
 		/*
 		 * (7) process the command.  But ignore it if we're skipping till
@@ -5537,7 +5537,7 @@ PostgresMain(const char *dbname, const char *username)
 				{
 					PolarSessionContext *current_session = polar_session();
 
-					SIMPLE_FAULT_INJECTOR("polar_ss_session_closing");
+					SIMPLE_FAULT_INJECTOR("polar_np_session_closing");
 
 					/* recovery backend state to idle */
 					AbortOutOfAnyTransaction();
@@ -5660,7 +5660,7 @@ PostgresMain(const char *dbname, const char *username)
 					 * frees it once it has the 'X'.
 					 */
 					SpinLockAcquire(&current_session->holding_lock);
-					pg_atomic_write_u32(&current_session->status, PSSE_CLOSED);
+					pg_atomic_write_u32(&current_session->status, PNPE_CLOSED);
 					SpinLockRelease(&current_session->holding_lock);
 
 					/*
@@ -5703,10 +5703,10 @@ PostgresMain(const char *dbname, const char *username)
 						char		remote_ps_data[NI_MAXHOST];
 						bool		use_local_resource;
 
-						ELOG_PSS(DEBUG5, "polar shared server process Y cmd");
+						ELOG_PNP(DEBUG5, "polar native pooler process Y cmd");
 
 						/*
-						 * shared server, shared session init, only sended by
+						 * native pooler, shared session init, only sended by
 						 * dispatcher
 						 */
 						/* auth */
@@ -5753,7 +5753,7 @@ PostgresMain(const char *dbname, const char *username)
 
 						if (!polar_private_session->info->is_inited)
 						{
-							polar_ss_init_ps_display(MyProcPort->user_name,
+							polar_np_init_ps_display(MyProcPort->user_name,
 													 MyProcPort->database_name,
 													 MyProcPort->polar_startup_gucs_hash, remote_ps_data,
 													 update_process_title ? "idle" : "");

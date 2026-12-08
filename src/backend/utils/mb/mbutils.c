@@ -43,7 +43,7 @@
 #include "utils/relcache.h"
 #include "utils/syscache.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 /*
@@ -97,7 +97,7 @@ static bool backend_startup_complete = false;
 static int	pending_client_encoding = PG_SQL_ASCII;
 
 /*
- * Shared Server: true while the backend applies its own settings, at startup
+ * Native Pooler: true while the backend applies its own settings, at startup
  * and at each client's login.  A conversion entry made then is the backend's
  * own; one made while a shared session is current otherwise is the session's.
  */
@@ -235,7 +235,7 @@ PrepareClientEncoding(int encoding)
 }
 
 /*
- * Shared Server: the conversion functions in effect, which a session takes
+ * Native Pooler: the conversion functions in effect, which a session takes
  * along when it moves to another backend; InvalidOid where nothing is
  * converted.
  */
@@ -299,7 +299,7 @@ polar_prepare_client_encoding_procs(int encoding, Oid to_server_proc,
 }
 
 /*
- * Shared Server: drops the entries a session set up or brought, as it leaves
+ * Native Pooler: drops the entries a session set up or brought, as it leaves
  * the backend.  Its own entries stay, so that the reset of its client_encoding
  * that follows finds them; until then the pointers name its own entry for the
  * encoding in effect, or nothing.

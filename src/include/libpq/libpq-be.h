@@ -230,7 +230,7 @@ typedef struct Port
 	char	   *polar_proxy_ssl_cipher_name;
 	char	   *polar_proxy_ssl_version;
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	uint32		polar_startup_gucs_hash;
 	TimestampTz SessionStartTime;	/* backend start time */
 } Port;

@@ -23,7 +23,7 @@
 #include "storage/proclist_types.h"
 #include "portability/instr_time.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 /*
@@ -339,7 +339,7 @@ struct PGPROC
 	 ---*/
 	CommitSeqNo polar_csn;
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	bool		isPolarDispatcher;	/* true if polar dispatcher worker */
 	/* Backend is in a dispatcher's pool; set by the dispatcher */
 	volatile bool polar_is_pooled_backend;
@@ -349,7 +349,7 @@ struct PGPROC
 	/* Takes no new session: its database is being dropped */
 	volatile bool polar_is_backend_closing;
 	/* Held to access the four above, and to reset them */
-	slock_t		polar_ss_lock;
+	slock_t		polar_np_lock;
 	/* MySessionPid: the session this backend is running, or its own pid */
 	volatile int polar_session_pid;
 

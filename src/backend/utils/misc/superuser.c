@@ -27,7 +27,7 @@
 #include "utils/inval.h"
 #include "utils/syscache.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 #include "utils/polar_session_inval.h"
 
@@ -39,7 +39,7 @@
  */
 static bool roleid_callback_registered = false;
 
-/* POLAR: Shared Server - session-specific superuser cache */
+/* POLAR: Native Pooler - session-specific superuser cache */
 typedef struct PolarSessionSuperUser
 {
 	Oid			m_last_roleid;	/* InvalidOid == cache not valid */
@@ -122,7 +122,7 @@ superuser_arg(Oid roleid)
 		 * session the reading backend is serving.  Register on the
 		 * per-session queue too, which a session drains for itself.
 		 */
-		polar_ss_cache_register_syscache_callback(AUTHOID,
+		polar_np_cache_register_syscache_callback(AUTHOID,
 												  RoleidCallback,
 												  (Datum) 0);
 

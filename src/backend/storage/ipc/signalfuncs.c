@@ -72,7 +72,7 @@ polar_signal_session(int pid, int sig, int *cancel_key)
 		!has_privs_of_role(GetUserId(), ROLE_PG_SIGNAL_BACKEND))
 		return SIGNAL_BACKEND_NOPERMISSION;
 
-	SIMPLE_FAULT_INJECTOR("polar_ss_session_signal_permitted");
+	SIMPLE_FAULT_INJECTOR("polar_np_session_signal_permitted");
 
 	/* fails if a later session has taken the slot since the checks */
 	if (!polar_send_signal(pid, &cancelKey, sig))
@@ -224,7 +224,7 @@ pg_wait_until_termination(int pid, int64 timeout, int cancel_key)
 		/* A session ends when it is released */
 		if (polar_is_session_id(pid))
 		{
-			SIMPLE_FAULT_INJECTOR("polar_ss_terminate_wait");
+			SIMPLE_FAULT_INJECTOR("polar_np_terminate_wait");
 			if (!polar_session_exists_with_key(pid, cancel_key))
 				return true;
 		}

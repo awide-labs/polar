@@ -86,7 +86,7 @@ bool		polar_suppress_preload_error;
  * points into that library's file_list entry, which is malloc'd and never
  * freed once the load has got as far as _PG_init().
  */
-static const char *polar_ss_preload_dedicated_libname = NULL;
+static const char *polar_np_preload_dedicated_libname = NULL;
 
 /* POLAR end */
 
@@ -246,14 +246,14 @@ exit:
  * given a shared session, which is the first moment it has a client to keep.
  */
 void
-polar_ss_dedicate_for_preloaded_library(void)
+polar_np_dedicate_for_preloaded_library(void)
 {
-	if (polar_ss_preload_dedicated_libname != NULL &&
-		POLAR_SS_NOT_DEDICATED())
+	if (polar_np_preload_dedicated_libname != NULL &&
+		POLAR_NP_NOT_DEDICATED())
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from internal_load_library '%s'",
-			 polar_ss_preload_dedicated_libname);
+		elog(LOG, "polar native pooler set dedicated from internal_load_library '%s'",
+			 polar_np_preload_dedicated_libname);
 	}
 }
 
@@ -392,19 +392,19 @@ internal_load_library(const char *libname)
 			 * the backend has no client yet.
 			 */
 			bool		preloading = (polar_session_preload_libraries_in_progress &&
-									  POLAR_SHARED_SERVER_ENABLE() &&
+									  POLAR_NATIVE_POOLER_ENABLE() &&
 									  IS_POLAR_BACKEND_SHARED());
 
 			if (preloading)
 			{
 				/* only the first one is kept; the backend leaves once */
-				if (!polar_ss_preload_dedicated_libname)
-					polar_ss_preload_dedicated_libname = file_scanner->filename;
+				if (!polar_np_preload_dedicated_libname)
+					polar_np_preload_dedicated_libname = file_scanner->filename;
 			}
-			else if (POLAR_SS_NOT_DEDICATED())
+			else if (POLAR_NP_NOT_DEDICATED())
 			{
 				MyProc->polar_is_backend_dedicated = true;
-				elog(LOG, "polar shared server set dedicated from internal_load_library '%s'",
+				elog(LOG, "polar native pooler set dedicated from internal_load_library '%s'",
 					 libname);
 			}
 

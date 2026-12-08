@@ -34,7 +34,7 @@
 #include "access/xlog.h"
 #include "tcop/tcopprot.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "nodes/bitmapset.h"
 #include "postmaster/polar_dispatcher.h"
 #include "storage/polar_session_context.h"
@@ -331,7 +331,7 @@ pgstat_bestart(void)
 	PgBackendGSSStatus lgssstatus;
 #endif
 
-	/* POLAR: Shared Server - use session's backend status entry */
+	/* POLAR: Native Pooler - use session's backend status entry */
 	Port	   *current_port = MyProcPort;
 
 	if (IS_POLAR_SESSION_SHARED())
@@ -529,7 +529,7 @@ pgstat_bestart(void)
 	if (application_name)
 		pgstat_report_appname(application_name);
 
-#undef MyProcPort				/* POLAR: Shared Server */
+#undef MyProcPort				/* POLAR: Native Pooler */
 }
 
 /*
@@ -825,7 +825,7 @@ pgstat_report_activity(BackendState state, const char *cmd_str)
 	 */
 	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
 
-	beentry->last_backend_pid = MyProcPid;	/* POLAR: Shared Server */
+	beentry->last_backend_pid = MyProcPid;	/* POLAR: Native Pooler */
 	beentry->saved_guc_count = saved_guc_count;
 	beentry->st_state = state;
 	beentry->st_state_start_timestamp = current_timestamp;
@@ -892,7 +892,7 @@ pgstat_report_query_id(uint64 query_id, bool force)
 	 */
 	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
 	beentry->st_query_id = query_id;
-	beentry->last_backend_pid = MyProcPid;	/* POLAR: Shared Server */
+	beentry->last_backend_pid = MyProcPid;	/* POLAR: Native Pooler */
 	beentry->saved_guc_count = saved_guc_count;
 	PGSTAT_END_WRITE_ACTIVITY(beentry);
 }
@@ -930,7 +930,7 @@ pgstat_report_appname(const char *appname)
 	 * ensure the compiler doesn't try to get cute.
 	 */
 	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
-	beentry->last_backend_pid = MyProcPid;	/* POLAR: Shared Server */
+	beentry->last_backend_pid = MyProcPid;	/* POLAR: Native Pooler */
 	beentry->saved_guc_count = saved_guc_count;
 
 	memcpy((char *) beentry->st_appname, appname, len);
@@ -964,7 +964,7 @@ pgstat_report_xact_timestamp(TimestampTz tstamp)
 	 * ensure the compiler doesn't try to get cute.
 	 */
 	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
-	beentry->last_backend_pid = MyProcPid;	/* POLAR: Shared Server */
+	beentry->last_backend_pid = MyProcPid;	/* POLAR: Native Pooler */
 	beentry->saved_guc_count = saved_guc_count;
 
 	beentry->st_xact_start_timestamp = tstamp;

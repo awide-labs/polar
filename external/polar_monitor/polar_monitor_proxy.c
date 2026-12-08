@@ -116,7 +116,7 @@ polar_stat_get_pid(PG_FUNCTION_ARGS)
 
 	if (!PG_ARGISNULL(0) && !POLAR_IS_PROXY_SID(pid))
 		elog(ERROR, "POLAR: Invalid virtual pid: %d%s",
-			 pid, POLAR_SHARED_SERVER_RUNNING() ? "" : ", should between (10^7, INT_MAX)");
+			 pid, POLAR_NATIVE_POOLER_RUNNING() ? "" : ", should between (10^7, INT_MAX)");
 	PG_RETURN_INT32(polar_proxy_get_pid(pid, 0, false));
 }
 
@@ -128,7 +128,7 @@ polar_stat_get_sid(PG_FUNCTION_ARGS)
 
 	if (!PG_ARGISNULL(0) && !POLAR_IS_PID(pid))
 		elog(ERROR, "POLAR: Invalid real pid: %d%s",
-			 pid, POLAR_SHARED_SERVER_RUNNING() ? "" : ", should between (0, 10^7)");
+			 pid, POLAR_NATIVE_POOLER_RUNNING() ? "" : ", should between (0, 10^7)");
 	PG_RETURN_INT32(polar_proxy_get_sid(pid, NULL));
 }
 

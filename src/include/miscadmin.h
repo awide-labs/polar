@@ -195,7 +195,7 @@ extern PGDLLIMPORT bool IsPostmasterEnvironment;
 extern PGDLLIMPORT bool IsUnderPostmaster;
 extern PGDLLIMPORT bool IsBackgroundWorker;
 extern PGDLLIMPORT bool IsBinaryUpgrade;
-extern PGDLLIMPORT bool IsPolarDispatcher;	/* POLAR: Shared Server */
+extern PGDLLIMPORT bool IsPolarDispatcher;	/* POLAR: Native Pooler */
 
 extern PGDLLIMPORT bool ExitOnAnyError;
 
@@ -208,14 +208,14 @@ extern PGDLLIMPORT int MaxConnections;
 extern PGDLLIMPORT int max_worker_processes;
 extern PGDLLIMPORT int max_parallel_workers;
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 extern PGDLLIMPORT int MaxPolarDispatcher;
 extern PGDLLIMPORT int MaxPolarSessions;
 extern PGDLLIMPORT int MaxPolarSharedBackends;
 extern PGDLLIMPORT int MaxPolarSessionsPerDispatcher;
 extern PGDLLIMPORT int MaxPolarSharedBackendsPerDispatcher;
 
-/* POLAR: Shared Server schedule policy enum options */
+/* POLAR: Native Pooler schedule policy enum options */
 enum ClientSchedulePolicy
 {
 	CLIENT_SCHEDULE_ROUND_ROBIN,
@@ -231,24 +231,24 @@ enum SessionSchedulePolicy
 	SESSION_SCHEDULE_DEDICATED,
 };
 
-extern PGDLLIMPORT int polar_ss_dispatcher_count;
-extern PGDLLIMPORT int polar_ss_backend_max_count;
-extern PGDLLIMPORT int polar_ss_backend_pool_min_size;
-extern PGDLLIMPORT int polar_ss_backend_idle_timeout;
-extern PGDLLIMPORT int polar_ss_backend_keepalive_timeout;
-extern PGDLLIMPORT int polar_ss_session_wait_timeout;
+extern PGDLLIMPORT int polar_np_dispatcher_count;
+extern PGDLLIMPORT int polar_np_backend_max_count;
+extern PGDLLIMPORT int polar_np_backend_pool_min_size;
+extern PGDLLIMPORT int polar_np_backend_idle_timeout;
+extern PGDLLIMPORT int polar_np_backend_keepalive_timeout;
+extern PGDLLIMPORT int polar_np_session_wait_timeout;
 
-extern PGDLLIMPORT int polar_ss_db_role_setting_max_size;
-extern PGDLLIMPORT int polar_ss_client_schedule_policy;
-extern PGDLLIMPORT int polar_ss_session_schedule_policy;
-extern PGDLLIMPORT char *polar_ss_dedicated_guc_names;
-extern PGDLLIMPORT char *polar_ss_dedicated_extension_names;
-extern PGDLLIMPORT char *polar_ss_dedicated_dbuser_names;
+extern PGDLLIMPORT int polar_np_db_role_setting_max_size;
+extern PGDLLIMPORT int polar_np_client_schedule_policy;
+extern PGDLLIMPORT int polar_np_session_schedule_policy;
+extern PGDLLIMPORT char *polar_np_dedicated_guc_names;
+extern PGDLLIMPORT char *polar_np_dedicated_extension_names;
+extern PGDLLIMPORT char *polar_np_dedicated_dbuser_names;
 
 /* POLAR end */
 
 extern PGDLLIMPORT int MyProcPid;
-extern PGDLLIMPORT int MySessionPid;	/* POLAR: Shared Server */
+extern PGDLLIMPORT int MySessionPid;	/* POLAR: Native Pooler */
 extern PGDLLIMPORT pg_time_t MyStartTime;
 extern PGDLLIMPORT TimestampTz MyStartTimestamp;
 extern PGDLLIMPORT struct Port *MyProcPort;

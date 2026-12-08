@@ -270,7 +270,7 @@ typedef enum
  * GUC_PX_NO_SYNC further down.
  */
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #define GUC_CHECK_ON_RESTORE	  0x800000	/* extra is valid only in the
 											 * backend that checked it;
 											 * strings only */

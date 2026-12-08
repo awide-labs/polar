@@ -22,7 +22,7 @@ OBJS = \
 	portalmem.o \
 	slab.o
 
-# POLAR: Shared Server
+# POLAR: Native Pooler
 OBJS += polar_shm_aset.o
 
 include $(top_srcdir)/src/backend/common.mk

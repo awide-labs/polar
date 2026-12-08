@@ -339,7 +339,7 @@ CheckMyDatabase(const char *name, bool am_superuser, bool override_allow_connect
 	char	   *ctype;
 	char	   *iculocale;
 
-	ELOG_PSS(DEBUG1, "CheckMyDatabase %s", name);
+	ELOG_PNP(DEBUG1, "CheckMyDatabase %s", name);
 
 	/* Fetch our pg_database row normally, via syscache */
 	tup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
@@ -590,23 +590,23 @@ InitializeMaxBackends(void)
 	MaxPolarSessionsPerDispatcher = 0;
 	MaxPolarSharedBackendsPerDispatcher = 0;
 
-	if (POLAR_SHARED_SERVER_RUNNING())
+	if (POLAR_NATIVE_POOLER_RUNNING())
 	{
-		MaxPolarDispatcher = polar_ss_dispatcher_count;
+		MaxPolarDispatcher = polar_np_dispatcher_count;
 		MaxPolarSessions = MaxConnections;
-		if (polar_ss_backend_max_count > 0)
-			MaxPolarSharedBackends = polar_ss_backend_max_count;
-		else if (polar_ss_backend_max_count == 0)
+		if (polar_np_backend_max_count > 0)
+			MaxPolarSharedBackends = polar_np_backend_max_count;
+		else if (polar_np_backend_max_count == 0)
 			MaxPolarSharedBackends = MaxConnections;
 		else
-			MaxPolarSharedBackends = MaxConnections / (0 - polar_ss_backend_max_count);
-		MaxPolarSessionsPerDispatcher = (int) floor(MaxPolarSessions / polar_ss_dispatcher_count);
-		MaxPolarSharedBackendsPerDispatcher = (int) floor(MaxPolarSharedBackends / polar_ss_dispatcher_count);
+			MaxPolarSharedBackends = MaxConnections / (0 - polar_np_backend_max_count);
+		MaxPolarSessionsPerDispatcher = (int) floor(MaxPolarSessions / polar_np_dispatcher_count);
+		MaxPolarSharedBackendsPerDispatcher = (int) floor(MaxPolarSharedBackends / polar_np_dispatcher_count);
 	}
 
 	/* the extra unit accounts for the autovacuum launcher */
 	MaxBackends = MaxConnections + autovacuum_max_workers + 1 +
-		MaxPolarDispatcher +	/* POLAR: Shared Server */
+		MaxPolarDispatcher +	/* POLAR: Native Pooler */
 		max_worker_processes + max_wal_senders;
 
 	/* internal error because the values were all checked previously */
@@ -816,8 +816,8 @@ InitPostgres(const char *in_dbname, Oid dboid,
 		before_shmem_exit(ShutdownXLOG, 0);
 	}
 
-	/* POLAR: Shared Server */
-	polar_ss_shmem_aset_init_backend();
+	/* POLAR: Native Pooler */
+	polar_np_shmem_aset_init_backend();
 
 	/*
 	 * Initialize the relation cache and the system catalog caches.  Note that
@@ -1322,7 +1322,7 @@ process_startup_options(Port *port, bool am_superuser)
 		int			maxac;
 		int			ac;
 
-		ELOG_PSS(DEBUG1, "process_startup_options '%s'", port->cmdline_options);
+		ELOG_PNP(DEBUG1, "process_startup_options '%s'", port->cmdline_options);
 
 		maxac = 2 + (strlen(port->cmdline_options) + 1) / 2;
 
@@ -1356,13 +1356,13 @@ process_startup_options(Port *port, bool am_superuser)
 		value = lfirst(gucopts);
 		gucopts = lnext(port->guc_options, gucopts);
 
-		ELOG_PSS(DEBUG1, "process startup packet guc_options '%s', '%s'", name, value);
+		ELOG_PNP(DEBUG1, "process startup packet guc_options '%s', '%s'", name, value);
 
 		SetConfigOption(name, value, gucctx, PGC_S_CLIENT);
 	}
 }
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 void
 polar_process_startup_options(struct Port *port, bool am_superuser)
 {
@@ -1406,7 +1406,7 @@ process_settings(Oid databaseid, Oid roleid)
 	if (!IsUnderPostmaster)
 		return;
 
-	ELOG_PSS(DEBUG1, "process_settings %d, %d", databaseid, roleid);
+	ELOG_PNP(DEBUG1, "process_settings %d, %d", databaseid, roleid);
 	relsetting = table_open(DbRoleSettingRelationId, AccessShareLock);
 
 	/* read all the settings under the same snapshot for efficiency */
@@ -1484,15 +1484,15 @@ ShutdownPostgres(int code, Datum arg)
 		PolarSessionContext *session = polar_session();
 
 		SpinLockAcquire(&session->holding_lock);
-		pg_atomic_write_u32(&session->status, PSSE_CLOSED);
+		pg_atomic_write_u32(&session->status, PNPE_CLOSED);
 		SpinLockRelease(&session->holding_lock);
 	}
 
 	/*
-	 * Shared Server exit callback function that must be called before release
+	 * Native Pooler exit callback function that must be called before release
 	 * lock, because dsa_free still need the lock.
 	 */
-	polar_shared_server_exit();
+	polar_native_pooler_exit();
 
 	/*
 	 * User locks are not released by transaction end, so be sure to release
@@ -1679,9 +1679,9 @@ polar_session_info_init(PolarSessionContext *session, PolarSessionContext *old_s
 		/* before pgstat_bestart() lists the session for FORCE to check */
 		session->info->roleid = GetSessionUserId();
 		pgstat_bestart();
-		SIMPLE_FAULT_INJECTOR("polar_ss_session_slot_published");
+		SIMPLE_FAULT_INJECTOR("polar_np_session_slot_published");
 
-		ELOG_PSS(DEBUG1, "polar_session_info_init session %p, %d",
+		ELOG_PNP(DEBUG1, "polar_session_info_init session %p, %d",
 				 session, session->session_id);
 	}
 	else
@@ -1709,12 +1709,12 @@ polar_session_info_init(PolarSessionContext *session, PolarSessionContext *old_s
 
 			CommitTransactionCommand();
 
-			polar_ss_init_ps_display(MyProcPort->user_name, MyProcPort->database_name,
+			polar_np_init_ps_display(MyProcPort->user_name, MyProcPort->database_name,
 									 MyProcPort->polar_startup_gucs_hash, remote_ps_data,
 									 update_process_title ? "idle" : "");
 
 			old_session->info->is_inited = true;
-			ELOG_PSS(DEBUG1, "polar_session_info_init local %p, %d",
+			ELOG_PNP(DEBUG1, "polar_session_info_init local %p, %d",
 					 session, session->session_id);
 		}
 

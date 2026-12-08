@@ -245,7 +245,7 @@ InitProcGlobal(void)
 			LWLockInitialize(&(procs[i].fpInfoLock), LWTRANCHE_LOCK_FASTPATH);
 		}
 		procs[i].pgprocno = i;
-		SpinLockInit(&procs[i].polar_ss_lock);
+		SpinLockInit(&procs[i].polar_np_lock);
 
 		/*
 		 * Newly created PGPROCs for normal backends, autovacuum and bgworkers
@@ -466,19 +466,19 @@ InitProcess(void)
 	MyProc->tempNamespaceId = InvalidOid;
 	MyProc->isBackgroundWorker = !AmRegularBackendProcess();
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	MyProc->isPolarDispatcher = IsPolarDispatcher;
 
 	/*
 	 * After the pid: a dispatcher's store meant for this PGPROC's previous
 	 * owner is either reset here or sees the pid is not that owner's.
 	 */
-	SpinLockAcquire(&MyProc->polar_ss_lock);
+	SpinLockAcquire(&MyProc->polar_np_lock);
 	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
 	MyProc->polar_is_backend_closing = false;
-	SpinLockRelease(&MyProc->polar_ss_lock);
+	SpinLockRelease(&MyProc->polar_np_lock);
 	MyProc->polar_session_pid = MyProcPid;
 
 	MyProc->delayChkptFlags = 0;
@@ -687,7 +687,7 @@ InitAuxiliaryProcess(void)
 	MyProc->tempNamespaceId = InvalidOid;
 	MyProc->isBackgroundWorker = true;
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	MyProc->isPolarDispatcher = IsPolarDispatcher;
 	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;

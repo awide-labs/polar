@@ -461,7 +461,7 @@ set_ps_display(const char *activity)
 
 
 void
-polar_ss_init_ps_display(const char *username, const char *dbname,
+polar_np_init_ps_display(const char *username, const char *dbname,
 						 const uint32 polar_startup_gucs_hash,
 						 const char *host_info, const char *initial_str)
 {
@@ -521,7 +521,7 @@ polar_ss_init_ps_display(const char *username, const char *dbname,
 	if (*cluster_name == '\0')
 	{
 		snprintf(ps_buffer, ps_buffer_size,
-				 PROGRAM_NAME_PREFIX "PSS backend %u: %s %s %s",
+				 PROGRAM_NAME_PREFIX "PNP backend %u: %s %s %s",
 #ifndef PS_USE_SETPROCTITLE
 				 PostPortNumber,
 #endif
@@ -531,7 +531,7 @@ polar_ss_init_ps_display(const char *username, const char *dbname,
 	else
 	{
 		snprintf(ps_buffer, ps_buffer_size,
-				 PROGRAM_NAME_PREFIX "%s PSS backend %u: %s %s %s",
+				 PROGRAM_NAME_PREFIX "%s PNP backend %u: %s %s %s",
 #ifndef PS_USE_SETPROCTITLE
 				 PostPortNumber,
 #endif

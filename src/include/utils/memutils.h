@@ -88,7 +88,7 @@ extern void MemoryContextSetIdentifier(MemoryContext context, const char *id);
 extern void MemoryContextSetParent(MemoryContext context,
 								   MemoryContext new_parent);
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 extern Size polar_malloc_usable_size(MemoryContext context, void *pointer);
 extern void MemoryContextSetParentWithFallback(MemoryContext context,
 											   MemoryContext new_parent,
@@ -194,7 +194,7 @@ extern MemoryContext AllocSetContextCreateInternal(MemoryContext parent,
 	AllocSetContextCreateInternal
 #endif
 
-/* POLAR: Shared Server - compatibility alias */
+/* POLAR: Native Pooler - compatibility alias */
 #define AllocSetContextCreateExtended AllocSetContextCreateInternal
 
 /* slab.c */

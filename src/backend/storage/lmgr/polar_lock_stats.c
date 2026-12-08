@@ -28,7 +28,7 @@
 #include "storage/polar_lock_stats.h"
 #include "utils/guc.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 /* lwlock stat summary for local backend */
@@ -51,7 +51,7 @@ polar_all_locks_stat *polar_locks_stat_array = NULL;
 
 #define IS_MYAUX_PROC_TYPE_VALID() (MyAuxProcType != NotAnAuxProcess)
 
-/* POLAR: Shared Server - use session ID for shared backends */
+/* POLAR: Native Pooler - use session ID for shared backends */
 #define POLAR_LOCK_STAT_BACKEND_INDEX() \
 	(IS_POLAR_SESSION_SHARED() \
 		? (polar_session()->id + POLAR_MAX_LOCK_STAT_SLOTS_BASE) \

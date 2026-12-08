@@ -97,7 +97,7 @@
  * dlist instead of separate List cells so that we can guarantee to save a
  * CachedPlanSource without error.
  *
- * Under Shared Server there are two of them.  A plan created with
+ * Under Native Pooler there are two of them.  A plan created with
  * polar_on_session_context lives in the session's memory and follows its
  * client from one pooled backend to the next, so its list head has to travel
  * with it; every other plan lives under CacheMemoryContext and belongs to the
@@ -165,14 +165,14 @@ InitPlanCache(void)
 	 * same callbacks on the per-session queue, which the session drains
 	 * itself the next time it is given a backend.
 	 */
-	polar_ss_cache_register_relcache_callback(PlanCacheRelCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(PROCOID, PlanCacheObjectCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(TYPEOID, PlanCacheObjectCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(NAMESPACEOID, PlanCacheSysCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(OPEROID, PlanCacheSysCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(AMOPOPID, PlanCacheSysCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(FOREIGNSERVEROID, PlanCacheSysCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(FOREIGNDATAWRAPPEROID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_relcache_callback(PlanCacheRelCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(PROCOID, PlanCacheObjectCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(TYPEOID, PlanCacheObjectCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(NAMESPACEOID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(OPEROID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(AMOPOPID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(FOREIGNSERVEROID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(FOREIGNDATAWRAPPEROID, PlanCacheSysCallback, (Datum) 0);
 }
 
 /*
@@ -198,8 +198,8 @@ InitPlanCache(void)
  * raw_parse_tree: output of raw_parser(), or NULL if empty query
  * query_string: original query text
  * commandTag: command tag for query, or UNKNOWN if empty query
- * polar_on_session_context: POLAR Shared Server - use session context
- * polar_raw_context: Shared Server - context to copy the raw parse tree into
+ * polar_on_session_context: POLAR Native Pooler - use session context
+ * polar_raw_context: Native Pooler - context to copy the raw parse tree into
  *		rather than the plan's own, or NULL.  It must outlive the plan.
  */
 CachedPlanSource *
@@ -1659,7 +1659,7 @@ CachedPlanSetParentContext(CachedPlanSource *plansource,
  * of the state of the source), and we don't copy any generic plan either.
  * The result will be currently valid, or not, the same as the source.
  *
- * Shared Server: a non-NULL polar_context is a session context that takes the
+ * Native Pooler: a non-NULL polar_context is a session context that takes the
  * whole copy, query tree included.  The copy belongs to the session, and
  * dropping it resets the context instead of deleting it.  A raw parse tree
  * the source already keeps there is shared rather than copied: nothing

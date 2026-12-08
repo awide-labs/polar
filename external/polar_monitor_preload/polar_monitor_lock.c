@@ -283,9 +283,9 @@ polar_proc_stat_lock(PG_FUNCTION_ARGS)
 		if (!CHECK_BACKENDID_VALID(beentry->backendid))
 			continue;
 
-		/* POLAR: Shared Server */
+		/* POLAR: Native Pooler */
 		/* only show session pid */
-		if (POLAR_SHARED_SERVER_RUNNING() &&
+		if (POLAR_NATIVE_POOLER_RUNNING() &&
 			beentry->st_backendType == B_BACKEND &&
 			beentry->session_local_id < 0)
 			continue;

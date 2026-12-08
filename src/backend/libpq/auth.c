@@ -717,8 +717,8 @@ ClientAuthentication(Port *port)
 }
 
 
-/* Shared Server
- * shared server client authentication starts here.
+/* Native Pooler
+ * native pooler client authentication starts here.
  * This is a trimmed down version of ClientAuthentication().
  */
 void
@@ -881,7 +881,7 @@ polar_session_client_authentication(Port *port)
 
 				ereport(FATAL,
 						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-						 errmsg("shared server only support md5/trust auth method, host \"%s\", user \"%s\", database \"%s\", %s",
+						 errmsg("native pooler only support md5/trust auth method, host \"%s\", user \"%s\", database \"%s\", %s",
 								hostinfo, port->user_name,
 								port->database_name,
 								encryption_state)));

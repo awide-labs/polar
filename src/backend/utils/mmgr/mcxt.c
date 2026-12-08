@@ -109,7 +109,7 @@ static const MemoryContextData AlignedRedirectContext = {
  * yet when the first contexts are created.  The shared context stops counting
  * as reset, so that a reset reaches the fallback.
  */
-#define POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context) \
+#define POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context) \
 	do { \
 		if ((context)->type == T_ShmAllocSetContext && \
 			IS_POLAR_SESSION_SHARED() && \
@@ -126,7 +126,7 @@ static const MemoryContextData AlignedRedirectContext = {
  * fallback.  A dump of TopMemoryContext does not reach the session's
  * contexts, so it is written only for a private one.
  */
-#define POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context) \
+#define POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context) \
 	do { \
 		if ((context)->type != T_ShmAllocSetContext) \
 			MemoryContextStats(TopMemoryContext); \
@@ -143,7 +143,7 @@ static const MemoryContextData AlignedRedirectContext = {
  * dedicated backend before the pool is tried.  The chunk belongs to the
  * shared context, so the call cannot be redirected as an allocation is.
  */
-#define POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, flags) \
+#define POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, flags) \
 	do { \
 		if ((context)->type == T_ShmAllocSetContext && \
 			IS_POLAR_SESSION_SHARED() && \
@@ -152,7 +152,7 @@ static const MemoryContextData AlignedRedirectContext = {
 			return ret; \
 	} while (0)
 
-#define POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, flags) \
+#define POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, flags) \
 	do { \
 		if ((context)->type != T_ShmAllocSetContext) \
 			MemoryContextStats(TopMemoryContext); \
@@ -165,7 +165,7 @@ static const MemoryContextData AlignedRedirectContext = {
  * it.  It is private memory of the dedicated backend that made it; the
  * dispatcher deletes a session's contexts after that backend has exited.
  */
-#define POLAR_SS_OWN_FALLBACK(context) \
+#define POLAR_NP_OWN_FALLBACK(context) \
 	((context)->type == T_ShmAllocSetContext && !IsPolarDispatcher ? \
 	 (context)->fallback.mcxt : NULL)
 
@@ -278,7 +278,7 @@ MemoryContextResetOnly(MemoryContext context)
 		 */
 
 		context->methods->reset(context);
-		if (POLAR_SS_OWN_FALLBACK(context) != NULL)
+		if (POLAR_NP_OWN_FALLBACK(context) != NULL)
 			MemoryContextReset(context->fallback.mcxt);
 		context->isReset = true;
 		VALGRIND_DESTROY_MEMPOOL(context);
@@ -350,7 +350,7 @@ MemoryContextDelete(MemoryContext context)
 	 */
 	context->ident = NULL;
 
-	if (POLAR_SS_OWN_FALLBACK(context) != NULL)
+	if (POLAR_NP_OWN_FALLBACK(context) != NULL)
 	{
 		MemoryContextDelete(context->fallback.mcxt);
 		context->fallback.mcxt = NULL;
@@ -511,7 +511,7 @@ MemoryContextSetParent(MemoryContext context, MemoryContext new_parent)
 }
 
 /*
- * POLAR: Shared Server
+ * POLAR: Native Pooler
  * MemoryContextSetParentWithFallback
  *		Set parent with fallback info for shared session contexts.
  *
@@ -1005,7 +1005,7 @@ MemoryContextAlloc(MemoryContext context, Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
 
 HEAD:
 	context->isReset = false;
@@ -1013,7 +1013,7 @@ HEAD:
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+		POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 		/*
 		 * Here, and elsewhere in this module, we show the target context's
@@ -1054,7 +1054,7 @@ MemoryContextAllocZero(MemoryContext context, Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
 
 HEAD:
 	context->isReset = false;
@@ -1062,7 +1062,7 @@ HEAD:
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+		POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -1099,7 +1099,7 @@ MemoryContextAllocZeroAligned(MemoryContext context, Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
 
 HEAD:
 	context->isReset = false;
@@ -1107,7 +1107,7 @@ HEAD:
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+		POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -1142,7 +1142,7 @@ MemoryContextAllocExtended(MemoryContext context, Size size, int flags)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
 
 HEAD:
 	context->isReset = false;
@@ -1152,7 +1152,7 @@ HEAD:
 	{
 		if ((flags & MCXT_ALLOC_NO_OOM) == 0)
 		{
-			POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+			POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -1259,7 +1259,7 @@ palloc(Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
 
 HEAD:
 	context->isReset = false;
@@ -1267,7 +1267,7 @@ HEAD:
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+		POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -1297,7 +1297,7 @@ palloc0(Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
 
 HEAD:
 	context->isReset = false;
@@ -1305,7 +1305,7 @@ HEAD:
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+		POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -1338,7 +1338,7 @@ palloc_extended(Size size, int flags)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
 
 HEAD:
 	context->isReset = false;
@@ -1348,7 +1348,7 @@ HEAD:
 	{
 		if ((flags & MCXT_ALLOC_NO_OOM) == 0)
 		{
-			POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+			POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -1403,12 +1403,12 @@ repalloc(void *pointer, Size size)
 	/* isReset must be false already */
 	Assert(!context->isReset);
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, 0);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, 0);
 
 	ret = context->methods->realloc(context, pointer, size);
 	if (unlikely(ret == NULL))
 	{
-		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, 0);
+		POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, 0);
 
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -1445,14 +1445,14 @@ repalloc_extended(void *pointer, Size size, int flags)
 	/* isReset must be false already */
 	Assert(!context->isReset);
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, flags);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_BEFORE(context, pointer, size, flags);
 
 	ret = context->methods->realloc(context, pointer, size);
 	if (unlikely(ret == NULL))
 	{
 		if ((flags & MCXT_ALLOC_NO_OOM) == 0)
 		{
-			POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, flags);
+			POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_REALLOC_AFTER(context, pointer, size, flags);
 
 			ereport(ERROR,
 					(errcode(ERRCODE_OUT_OF_MEMORY),
@@ -1614,7 +1614,7 @@ MemoryContextAllocHuge(MemoryContext context, Size size)
 	/* POLAR: Enable check interrupt when allocating memory. */
 	POLAR_INTERRUPTS_FOR_ALLOC();
 
-	POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
+	POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_BEFORE(context);
 
 HEAD:
 	context->isReset = false;
@@ -1622,7 +1622,7 @@ HEAD:
 	ret = context->methods->alloc(context, size);
 	if (unlikely(ret == NULL))
 	{
-		POLAR_SS_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
+		POLAR_NP_TRY_LOCAL_MEMORY_CONTEXT_AFTER(context);
 
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),

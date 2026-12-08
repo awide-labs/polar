@@ -185,7 +185,7 @@ typedef struct PgBackendStatus
 	char		polar_proxy_ssl_cipher_name[NAMEDATALEN];
 	char		polar_proxy_ssl_version[NAMEDATALEN];
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	int32		dispatcher_pid;
 	int32		session_local_id;
 	int32		last_backend_pid;
@@ -296,7 +296,7 @@ typedef struct LocalPgBackendStatus
  */
 #define NumBackendStatSlots_base (MaxBackends + NUM_AUXPROCTYPES)
 
-/* POLAR: Shared Server - add slots for sessions */
+/* POLAR: Native Pooler - add slots for sessions */
 #define NumBackendStatSlots (NumBackendStatSlots_base + MaxPolarSessions)
 
 
@@ -335,7 +335,7 @@ extern void CreateSharedBackendStatus(void);
 /* Initialization functions */
 extern void pgstat_beinit(void);
 extern void pgstat_bestart(void);
-extern void polar_pgstat_beshutdown(int id);	/* POLAR: Shared Server */
+extern void polar_pgstat_beshutdown(int id);	/* POLAR: Native Pooler */
 extern void polar_pgstat_report_session_backend(void);
 extern int	polar_pgstat_get_backend_pid(PgBackendStatus *beentry);
 extern struct Bitmapset *polar_pgstat_get_db_sessions(Oid databaseId);
@@ -372,7 +372,7 @@ extern char *pgstat_clip_activity(const char *raw_activity);
  *	Pid is the processs id, which is from OS
  *	Session id is the id identifies a session, which shows up in all kinds of views
  *	Proxy session id, is the session id used in proxy.
- *	A Shared Server session shows its own session id as its pid instead of
+ *	A Native Pooler session shows its own session id as its pid instead of
  *	the pid of the backend running it.
  *
  * So, session id can be a pid or a proxy session id depends on the display method.
@@ -382,7 +382,7 @@ extern char *pgstat_clip_activity(const char *raw_activity);
  */
 #define POLAR_BASE_PROXY_SID		10000000
 #define POLAR_IS_PID(pid)			((pid) > 0 && (pid) < POLAR_BASE_PROXY_SID)
-/* Shared Server session ids share the range; they are never proxy sids */
+/* Native Pooler session ids share the range; they are never proxy sids */
 #define POLAR_IS_PROXY_SID(pid)		((pid) > POLAR_BASE_PROXY_SID && !polar_is_session_id(pid))
 #define POLAR_IS_VALID_SID(pid)		(POLAR_IS_PID(pid) || POLAR_IS_PROXY_SID(pid))
 

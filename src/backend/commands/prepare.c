@@ -90,14 +90,14 @@ PrepareQuery(ParseState *pstate, PrepareStmt *stmt,
 	 * Create the CachedPlanSource before we do parse analysis, since it needs
 	 * to see the unmodified raw parse tree.
 	 *
-	 * Under Shared Server, the hash table that will own this plan is the
+	 * Under Native Pooler, the hash table that will own this plan is the
 	 * session's, so the plan itself has to live in the session's memory too.
 	 * Leaving it in the process would leave the session holding a pointer
 	 * into the memory of whichever backend happened to run the PREPARE.
 	 */
 	plansource = CreateCachedPlan(rawstmt, pstate->p_sourcetext,
 								  CreateCommandTag(stmt->query),
-								  POLAR_SS_NOT_DEDICATED(), NULL);
+								  POLAR_NP_NOT_DEDICATED(), NULL);
 
 	/* Transform list of TypeNames to array of type OIDs */
 	nargs = list_length(stmt->argtypes);
@@ -389,7 +389,7 @@ InitQueryHashTable(void)
 	prepared_queries = hash_create("Prepared Queries",
 								   32,
 								   &hash_ctl,
-								   HASH_ELEM | HASH_STRINGS | PSS_HASH_FLAG);
+								   HASH_ELEM | HASH_STRINGS | PNP_HASH_FLAG);
 }
 
 /*

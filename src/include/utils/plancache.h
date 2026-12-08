@@ -134,9 +134,9 @@ typedef struct CachedPlanSource
 	int64		num_generic_plans;	/* # of generic plans */
 	/* Does this plan belong to the session? */
 	bool		polar_on_session_context;
-	/* Shared Server: dropping the plan resets context instead of deleting it */
+	/* Native Pooler: dropping the plan resets context instead of deleting it */
 	bool		polar_reuse_context;
-	/* Shared Server: holds raw_parse_tree if it is not context, else NULL */
+	/* Native Pooler: holds raw_parse_tree if it is not context, else NULL */
 	MemoryContext polar_raw_context;
 } CachedPlanSource;
 

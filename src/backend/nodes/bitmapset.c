@@ -1193,7 +1193,7 @@ bitmap_match(const void *key1, const void *key2, Size keysize)
 					  *((const Bitmapset *const *) key2));
 }
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 uint32
 polar_bms_alloc_size(const int upper)
 {
