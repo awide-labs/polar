@@ -106,8 +106,8 @@ my @nodetag_only_files = qw(
 # In HEAD, these variables should be left undef, since we don't promise
 # ABI stability during development.
 
-my $last_nodetag = 'WindowObjectData';
-my $last_nodetag_no = 474;
+my $last_nodetag = 'ShmAllocSetContext';
+my $last_nodetag_no = 475;
 
 # output file names
 my @output_files;
@@ -152,6 +152,7 @@ my @extra_tags = qw(
   AllocSetContext GenerationContext SlabContext BumpContext
   TIDBitmap
   WindowObjectData
+  ShmAllocSetContext
 );
 
 # This is a regular node, but we skip parsing it from its header file

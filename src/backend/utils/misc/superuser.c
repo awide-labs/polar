@@ -31,15 +31,45 @@
 #include "utils/varlena.h"
 /* POLAR end */
 
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
+#include "utils/polar_session_inval.h"
+
 /*
  * In common cases the same roleid (ie, the session or current ID) will
  * be queried repeatedly.  So we maintain a simple one-entry cache for
  * the status of the last requested roleid.  The cache can be flushed
  * at need by watching for cache update events on pg_authid.
  */
-static Oid	last_roleid = InvalidOid;	/* InvalidOid == cache not valid */
-static bool last_roleid_is_super = false;
 static bool roleid_callback_registered = false;
+
+/* POLAR: Native Pooler - session-specific superuser cache */
+typedef struct PolarSessionSuperUser
+{
+	Oid			m_last_roleid;	/* InvalidOid == cache not valid */
+	bool		m_last_roleid_is_super;
+} PolarSessionSuperUser;
+
+PolarSessionSuperUser *
+polar_session_superuser_create(MemoryContext mctx)
+{
+	PolarSessionSuperUser *self;
+
+	if (mctx)
+		self = (PolarSessionSuperUser *) MemoryContextAlloc(mctx, sizeof(PolarSessionSuperUser));
+	else
+		self = (PolarSessionSuperUser *) malloc(sizeof(PolarSessionSuperUser));
+
+	memset(self, 0, sizeof(PolarSessionSuperUser));
+
+	return self;
+}
+
+#define POLAR_SESSION_SUPERUSER(name) \
+	(polar_session_info()->superuser->m_##name)
+
+#define last_roleid				POLAR_SESSION_SUPERUSER(last_roleid)
+#define last_roleid_is_super	POLAR_SESSION_SUPERUSER(last_roleid_is_super)
 
 static void RoleidCallback(Datum arg, int cacheid, uint32 hashvalue);
 
@@ -90,6 +120,16 @@ superuser_arg(Oid roleid)
 		CacheRegisterSyscacheCallback(AUTHOID,
 									  RoleidCallback,
 									  (Datum) 0);
+
+		/*
+		 * last_roleid is per session, so the callback above clears only the
+		 * session the reading backend is serving.  Register on the
+		 * per-session queue too, which a session drains for itself.
+		 */
+		polar_np_cache_register_syscache_callback(AUTHOID,
+												  RoleidCallback,
+												  (Datum) 0);
+
 		roleid_callback_registered = true;
 	}
 
@@ -108,6 +148,18 @@ static void
 RoleidCallback(Datum arg, int cacheid, uint32 hashvalue)
 {
 	/* Invalidate our local cache in case role's superuserness changed */
+	polar_inval_superuser_cache();
+}
+
+/*
+ * Invalidate this session's superuser cache.
+ *
+ * The per-session invalidation queue calls this when it has to report a reset
+ * instead of the individual messages.
+ */
+void
+polar_inval_superuser_cache(void)
+{
 	last_roleid = InvalidOid;
 }
 

@@ -122,6 +122,7 @@
 #include "tcop/backend_startup.h"
 #include "tcop/tcopprot.h"
 #include "utils/datetime.h"
+#include "utils/faultinjector.h"
 #include "utils/memutils.h"
 #include "utils/pidfile.h"
 #include "utils/timestamp.h"
@@ -138,6 +139,8 @@
 /* POLAR */
 #include "access/polar_logindex_redo.h"
 #include "postmaster/polar_async_lock_replay.h"
+#include "postmaster/polar_dispatcher.h"
+#include "storage/polar_session_context.h"
 #include "storage/polar_fd.h"
 /* POLAR end */
 
@@ -237,6 +240,15 @@ int			ReservedConnections;
 #define MAXLISTEN	64
 static int	NumListenSockets = 0;
 static pgsocket *ListenSockets = NULL;
+
+/*
+ * Native Pooler: our end of each dispatcher's socket pair, or
+ * PGINVALID_SOCKET.  Kept here and not in shared memory, which a crash
+ * restart re-creates while the pair is still open.
+ */
+static pgsocket polar_dispatcher_socks[POLAR_DISPATCHER_MAX_COUNT];
+static bool dispatcher_had_restart = false;
+static bool pm_wait_set_accepts_connections = false;
 
 /* still more option variables */
 bool		EnableSSL = false;
@@ -432,9 +444,11 @@ static void PostmasterStateMachine(void);
 static void ExitPostmaster(int status) pg_attribute_noreturn();
 static int	ServerLoop(void);
 static int	BackendStartup(ClientSocket *client_sock);
+static int	polar_backend_startup(ClientSocket *client_sock, int dispatcher_id,
+								  char *startup_packet, int32 startup_len);
 static void report_fork_failure_to_client(ClientSocket *client_sock, int errnum);
+static void polar_report_error_to_client(pgsocket sock, const char *msg);
 static CAC_state canAcceptConnections(int backend_type);
-static bool RandomCancelKey(int32 *cancel_key);
 static void signal_child(pid_t pid, int signal);
 static void sigquit_child(pid_t pid);
 static bool SignalSomeChildren(int signal, int target);
@@ -447,6 +461,18 @@ static bool assign_backendlist_entry(RegisteredBgWorker *rw);
 static void maybe_start_bgworkers(void);
 static bool CreateOptsFile(int argc, char *argv[], char *fullprogname);
 static pid_t StartChildProcess(BackendType type);
+
+/* POLAR: Native Pooler */
+static void polar_dispatcher_start(void);
+static void polar_dispatcher_close_exited(void);
+static bool polar_dispatcher_running(void);
+static void polar_dispatcher_handle_signal(int signal);
+static void polar_dispatcher_worker_start(int id);
+static bool polar_conn_create_from_dispatcher(pgsocket serverFd, ClientSocket *client_sock,
+											  char **startup_buf, int32 *startup_len);
+static void polar_handle_dispatcher_event(WaitEvent *event);
+
+/* POLAR end */
 static void StartAutovacuumWorker(void);
 static void MaybeStartWalReceiver(void);
 static void MaybeStartWalSummarizer(void);
@@ -574,7 +600,7 @@ PostmasterMain(int argc, char *argv[])
 
 	InitProcessGlobals();
 
-	PostmasterPid = MyProcPid;
+	MySessionPid = PostmasterPid = MyProcPid;
 
 	IsPostmasterEnvironment = true;
 
@@ -1317,6 +1343,10 @@ PostmasterMain(int argc, char *argv[])
 	ListenSockets = palloc(MAXLISTEN * sizeof(pgsocket));
 	on_proc_exit(CloseServerPorts, 0);
 
+	/* POLAR: Native Pooler */
+	for (int i = 0; i < POLAR_DISPATCHER_MAX_COUNT; i++)
+		polar_dispatcher_socks[i] = PGINVALID_SOCKET;
+
 	if (ListenAddresses)
 	{
 		char	   *rawstring;
@@ -1623,6 +1653,9 @@ PostmasterMain(int argc, char *argv[])
 	/* Some workers may be scheduled to start now */
 	maybe_start_bgworkers();
 
+	/* POLAR: Native Pooler - start dispatchers */
+	polar_dispatcher_start();
+
 	status = ServerLoop();
 
 	/*
@@ -1866,7 +1899,8 @@ ConfigurePostmasterWaitSet(bool accept_connections)
 	pm_wait_set = NULL;
 
 	pm_wait_set = CreateWaitEventSet(NULL,
-									 accept_connections ? (1 + NumListenSockets) : 1);
+									 (accept_connections ? (1 + NumListenSockets) : 1) +
+									 POLAR_DISPATCHER_MAX_COUNT);
 	AddWaitEventToSet(pm_wait_set, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch,
 					  NULL);
 
@@ -1876,7 +1910,132 @@ ConfigurePostmasterWaitSet(bool accept_connections)
 			AddWaitEventToSet(pm_wait_set, WL_SOCKET_ACCEPT, ListenSockets[i],
 							  NULL, NULL);
 	}
+
+	/*
+	 * Native Pooler: dispatchers pass connections back to us.  Their
+	 * user_data points to the slot, to tell them from the listen sockets.
+	 */
+	for (int i = 0; i < POLAR_DISPATCHER_MAX_COUNT; i++)
+	{
+		if (polar_dispatcher_socks[i] != PGINVALID_SOCKET)
+			AddWaitEventToSet(pm_wait_set, WL_SOCKET_READABLE,
+							  polar_dispatcher_socks[i], NULL,
+							  &polar_dispatcher_socks[i]);
+	}
+	pm_wait_set_accepts_connections = accept_connections;
+	dispatcher_had_restart = false;
+	/* POLAR end */
 }
+
+/**
+ * This function tries to estimate workload of proxy.
+ * We have a lot of information about proxy state in polar_dispatcher_proc array:
+ * total number of clients, SSL clients, backends, traffic, number of transactions,...
+ * So in principle it is possible to implement much more sophisticated evaluation function,
+ * but right now we take in account only number of clients and SSL connections (which requires much more CPU)
+ */
+static uint64
+GetConnectionProxyWorkload(int id)
+{
+	return polar_dispatcher_proc[id].n_clients + polar_dispatcher_proc[id].n_ssl_clients * 3;
+}
+
+/**
+ * Choose connection pool for this session.
+ * Right now sessions can not be moved between pools (in principle it is not so difficult to implement it),
+ * so to support order balancing we should do some smart work here.
+ *
+ * Only a running dispatcher is chosen, NULL if there is none.  A slot that is
+ * not running can show the least workload and would win otherwise.
+ */
+static PolarDispatcherProc *
+polar_select_dispatcher(void)
+{
+	/*
+	 * index used for round-robin distribution of connections between
+	 * dispatchers
+	 */
+	static uint32 polar_current_dispatcher_index;
+	int			i;
+	uint32		start;
+	uint64		min_workload = 0;
+	PolarDispatcherProc *least_loaded_proxy = NULL;
+
+	switch (polar_np_client_schedule_policy)
+	{
+		case CLIENT_SCHEDULE_ROUND_ROBIN:
+		case CLIENT_SCHEDULE_RANDOM:
+			if (polar_np_client_schedule_policy == CLIENT_SCHEDULE_ROUND_ROBIN)
+				start = polar_current_dispatcher_index++;
+			else
+				start = (uint32) random();
+
+			for (i = 0; i < polar_np_dispatcher_count; i++)
+			{
+				PolarDispatcherProc *proc = &polar_dispatcher_proc[(start + i) % polar_np_dispatcher_count];
+
+				if (proc->pid != 0)
+					return proc;
+			}
+			return NULL;
+
+		case CLIENT_SCHEDULE_LOAD_BALANCING:
+			for (i = 0; i < polar_np_dispatcher_count; i++)
+			{
+				uint64		workload;
+
+				if (polar_dispatcher_proc[i].pid == 0)
+					continue;
+
+				workload = GetConnectionProxyWorkload(i);
+				if (least_loaded_proxy == NULL || workload < min_workload)
+				{
+					min_workload = workload;
+					least_loaded_proxy = &polar_dispatcher_proc[i];
+				}
+			}
+			return least_loaded_proxy;
+
+		default:
+			elog(ERROR, "invalid polar_np_client_schedule_policy: %d", polar_np_client_schedule_policy);
+	}
+	return NULL;
+}
+
+/*
+ * Hand a new client to a dispatcher, or tell it why that is not possible.
+ */
+static void
+polar_pass_to_dispatcher(ClientSocket *client_sock)
+{
+	PolarDispatcherProc *proc = polar_select_dispatcher();
+	bool		failed = false;
+
+	if (proc == NULL)
+	{
+		elog(LOG, "could not send socket to connection pool: no dispatcher is running");
+		polar_report_error_to_client(client_sock->sock,
+									 _("the database system is not accepting connections: no dispatcher is running"));
+		return;
+	}
+
+#ifdef FAULT_INJECTOR
+	/* a send that fails, for tests */
+	if (SIMPLE_FAULT_INJECTOR("polar_np_send_sock_fail") == FaultInjectorTypeSkip)
+	{
+		errno = EPIPE;
+		failed = true;
+	}
+#endif
+
+	if (failed || polar_pg_send_sock(proc->pipes[0], client_sock->sock) < 0)
+	{
+		elog(LOG, "could not send socket to connection pool: %m");
+		polar_report_error_to_client(client_sock->sock,
+									 _("could not pass the connection to a dispatcher"));
+	}
+}
+
 
 /*
  * Main idle loop of postmaster
@@ -1886,7 +2045,7 @@ ServerLoop(void)
 {
 	time_t		last_lockfile_recheck_time,
 				last_touch_time;
-	WaitEvent	events[MAXLISTEN];
+	WaitEvent	events[MAXLISTEN + POLAR_DISPATCHER_MAX_COUNT];
 	int			nevents;
 
 	ConfigurePostmasterWaitSet(true);
@@ -1895,6 +2054,10 @@ ServerLoop(void)
 	for (;;)
 	{
 		time_t		now;
+
+		/* Native Pooler: a dispatcher's socket pair came or went */
+		if (dispatcher_had_restart)
+			ConfigurePostmasterWaitSet(pm_wait_set_accepts_connections);
 
 		nevents = WaitEventSetWait(pm_wait_set,
 								   DetermineSleepTime(),
@@ -1932,7 +2095,24 @@ ServerLoop(void)
 				ClientSocket s;
 
 				if (AcceptConnection(events[i].fd, &s) == STATUS_OK)
-					BackendStartup(&s);
+				{
+					if (POLAR_NATIVE_POOLER_RUNNING())
+					{
+						CAC_state	cac = canAcceptConnections(BACKEND_TYPE_NORMAL);
+
+						/*
+						 * A client we can't accept gets a dead-end child that
+						 * reports why.  CAC_TOOMANY is checked when the
+						 * dispatcher asks for a backend.
+						 */
+						if (cac != CAC_OK && cac != CAC_TOOMANY)
+							BackendStartup(&s);
+						else
+							polar_pass_to_dispatcher(&s);
+					}
+					else
+						BackendStartup(&s);
+				}
 
 				/* We no longer need the open socket in this process */
 				if (s.sock != PGINVALID_SOCKET)
@@ -1941,6 +2121,11 @@ ServerLoop(void)
 						elog(LOG, "could not close client socket: %m");
 				}
 			}
+
+			/* Native Pooler: a connection passed by a dispatcher */
+			if ((events[i].events & WL_SOCKET_READABLE) &&
+				events[i].user_data != NULL)
+				polar_handle_dispatcher_event(&events[i]);
 		}
 
 		/* If we have lost the log collector, try to start a new one */
@@ -2033,6 +2218,12 @@ ServerLoop(void)
 		/* Get other worker processes running, if needed */
 		if (StartWorkerNeeded || HaveCrashedWorker)
 			maybe_start_bgworkers();
+
+		/* Start dispatchers if accepting connections */
+		polar_dispatcher_close_exited();
+		if (pmState == PM_RUN || pmState == PM_HOT_STANDBY ||
+			pmState == PM_DATAMAX)
+			polar_dispatcher_start();
 
 #ifdef HAVE_PTHREAD_IS_THREADED_NP
 
@@ -2127,6 +2318,7 @@ processCancelRequest(int backendPID, int32 cancelAuthCode)
 	int			i;
 #endif
 
+	elog(DEBUG1, "PID %d(%d)in cancel request", backendPID, cancelAuthCode);
 	/* POLAR: cancel request for proxy sid */
 	if (POLAR_IS_PROXY_SID(backendPID))
 	{
@@ -2148,7 +2340,7 @@ processCancelRequest(int backendPID, int32 cancelAuthCode)
 							backendPID)));
 			return;
 		}
-		else
+		else if (!POLAR_IS_SESSION_ID(realBackendPID))
 		{
 			/* Found a match; signal that backend to cancel current op */
 			ereport(DEBUG2,
@@ -2157,6 +2349,29 @@ processCancelRequest(int backendPID, int32 cancelAuthCode)
 			signal_child(realBackendPID, SIGINT);
 			return;
 		}
+	}
+
+	if (POLAR_IS_SESSION_ID(backendPID))
+	{
+		if (!polar_send_signal(backendPID, &cancelAuthCode, SIGINT))
+		{
+			if (polar_session_exists(backendPID))
+				/* Right PID, wrong key: no way, Jose */
+				ereport(LOG,
+						(errmsg("wrong key in cancel request for process %d",
+								backendPID)));
+			else
+				ereport(LOG,
+						(errmsg("PID %d in cancel request did not match any process",
+								backendPID)));
+		}
+		else
+		{
+			ereport(DEBUG2,
+					(errmsg_internal("processing cancel request: sending SIGINT to session %d",
+									 backendPID)));
+		}
+		return;
 	}
 	/* POLAR end */
 
@@ -2315,6 +2530,18 @@ ClosePostmasterPorts(bool am_syslogger)
 	}
 	NumListenSockets = 0;
 	ListenSockets = NULL;
+
+	/* Native Pooler: also FD_CLOEXEC in EXEC_BACKEND mode */
+	for (int i = 0; i < POLAR_DISPATCHER_MAX_COUNT; i++)
+	{
+		if (polar_dispatcher_socks[i] != PGINVALID_SOCKET)
+		{
+			if (closesocket(polar_dispatcher_socks[i]) != 0)
+				elog(LOG, "could not close dispatcher socket: %m");
+			polar_dispatcher_socks[i] = PGINVALID_SOCKET;
+		}
+	}
+	/* POLAR end */
 #endif
 
 	/*
@@ -2475,6 +2702,9 @@ process_pm_reload_request(void)
 		/* POLAR: signal logindex background process */
 		if (LogIndexBgPID != 0)
 			signal_child(LogIndexBgPID, SIGHUP);
+
+		/* POLAR: Native Pooler - signal dispatchers */
+		polar_dispatcher_handle_signal(SIGHUP);
 
 		/* Reload authentication config files too */
 		if (!load_hba())
@@ -2677,6 +2907,8 @@ process_pm_shutdown_request(void)
 			/* (note we don't apply send_abort_for_crash here) */
 			SetQuitSignalReason(PMQUIT_FOR_STOP);
 			TerminateChildren(SIGQUIT);
+			/* POLAR: Native Pooler - signal dispatchers */
+			polar_dispatcher_handle_signal(SIGQUIT);
 			pmState = PM_WAIT_BACKENDS;
 
 			/* set stopwatch for them to die */
@@ -2714,6 +2946,9 @@ process_pm_child_exit(void)
 
 	while ((pid = waitpid(-1, &exitstatus, WNOHANG)) > 0)
 	{
+		ereport(DEBUG4,
+				(errmsg_internal("reaping dead processes %d", pid)));
+
 		/*
 		 * Check if this child was a startup process.
 		 */
@@ -2830,6 +3065,9 @@ process_pm_child_exit(void)
 			if (PgArchStartupAllowed() && PgArchPID == 0)
 				PgArchPID = StartChildProcess(B_ARCHIVER);
 			MaybeStartSlotSyncWorker();
+
+			/* POLAR: Native Pooler - start dispatchers */
+			polar_dispatcher_start();
 
 			/* workers may be scheduled to start now */
 			maybe_start_bgworkers();
@@ -3072,6 +3310,32 @@ process_pm_child_exit(void)
 				HandleChildCrash(pid, exitstatus, _("logindex background process"));
 			continue;
 		}
+
+		/*
+		 * POLAR: Native Pooler - was it one of our dispatchers?
+		 */
+		if (POLAR_NATIVE_POOLER_RUNNING())
+		{
+			int			i;
+			bool		found = false;
+
+			for (i = 0; i < polar_np_dispatcher_count; i++)
+			{
+				if (pid == polar_dispatcher_proc[i].pid)
+				{
+					polar_dispatcher_proc[i].pid = 0;
+					found = true;
+
+					if (!EXIT_STATUS_0(exitstatus))
+						HandleChildCrash(pid, exitstatus,
+										 _("polar dispatcher process"));
+					break;
+				}
+			}
+			if (found)
+				continue;
+		}
+		/* POLAR end */
 
 		/* Was it one of our background workers? */
 		if (CleanupBackgroundWorker(pid, exitstatus))
@@ -3476,6 +3740,21 @@ HandleChildCrash(int pid, int exitstatus, const char *procname)
 	else if (LogIndexBgPID != 0 && take_action)
 		sigquit_child(LogIndexBgPID);
 
+	/* POLAR: Native Pooler - take care of dispatchers too */
+	if (POLAR_NATIVE_POOLER_RUNNING())
+	{
+		int			i;
+
+		for (i = 0; i < polar_np_dispatcher_count; i++)
+		{
+			if (pid == polar_dispatcher_proc[i].pid)
+				polar_dispatcher_proc[i].pid = 0;
+			else if (polar_dispatcher_proc[i].pid != 0 && take_action)
+				sigquit_child(polar_dispatcher_proc[i].pid);
+		}
+	}
+	/* POLAR end */
+
 	/* We do NOT restart the syslogger */
 
 	if (Shutdown != ImmediateShutdown)
@@ -3637,6 +3916,10 @@ PostmasterStateMachine(void)
 			/* and the logindex background process too */
 			if (LogIndexBgPID != 0)
 				signal_child(LogIndexBgPID, SIGTERM);
+
+			/* POLAR: Native Pooler - signal dispatchers */
+			polar_dispatcher_handle_signal(SIGTERM);
+
 			/* checkpointer, archiver, stats, and syslogger may continue */
 		}
 
@@ -3671,7 +3954,8 @@ PostmasterStateMachine(void)
 			WalWriterPID == 0 &&
 			AutoVacPID == 0 &&
 			LogIndexBgPID == 0 &&
-			SlotSyncWorkerPID == 0)
+			SlotSyncWorkerPID == 0 &&
+			!polar_dispatcher_running())
 		{
 			if (Shutdown >= ImmediateShutdown || FatalError)
 			{
@@ -4035,6 +4319,8 @@ TerminateChildren(int signal)
 	/* POLAR: signal logindex background process */
 	if (LogIndexBgPID != 0)
 		signal_child(LogIndexBgPID, signal);
+
+	polar_dispatcher_handle_signal(signal);
 }
 
 /*
@@ -4047,9 +4333,22 @@ TerminateChildren(int signal)
 static int
 BackendStartup(ClientSocket *client_sock)
 {
+	return polar_backend_startup(client_sock, -1, NULL, 0);
+}
+
+/*
+ * Native Pooler: BackendStartup() for a connection that may come
+ * from dispatcher dispatcher_id (-1 if none) with the startup packet it has
+ * already read.
+ */
+static int
+polar_backend_startup(ClientSocket *client_sock, int dispatcher_id,
+					  char *startup_packet, int32 startup_len)
+{
 	Backend    *bn;				/* for backend cleanup */
 	pid_t		pid;
-	BackendStartupData startup_data;
+	BackendStartupData *startup_data;
+	size_t		startup_data_len;
 
 	/*
 	 * Create backend data structure.  Better before the fork() so we can
@@ -4078,9 +4377,26 @@ BackendStartup(ClientSocket *client_sock)
 		return STATUS_ERROR;
 	}
 
+	/* Native Pooler: pass down the dispatcher's startup packet */
+	startup_data_len = offsetof(BackendStartupData, polar_startup_packet) + startup_len;
+	startup_data = palloc_extended(startup_data_len, MCXT_ALLOC_NO_OOM);
+	if (!startup_data)
+	{
+		pfree(bn);
+		ereport(LOG,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("out of memory")));
+		return STATUS_ERROR;
+	}
+	startup_data->polar_dispatcher_id = dispatcher_id;
+	startup_data->polar_startup_len = startup_len;
+	if (startup_len > 0)
+		memcpy(startup_data->polar_startup_packet, startup_packet, startup_len);
+	/* POLAR end */
+
 	/* Pass down canAcceptConnections state */
-	startup_data.canAcceptConnections = canAcceptConnections(BACKEND_TYPE_NORMAL);
-	bn->dead_end = (startup_data.canAcceptConnections != CAC_OK);
+	startup_data->canAcceptConnections = canAcceptConnections(BACKEND_TYPE_NORMAL);
+	bn->dead_end = (startup_data->canAcceptConnections != CAC_OK);
 	bn->cancel_key = MyCancelKey;
 
 	/*
@@ -4095,8 +4411,9 @@ BackendStartup(ClientSocket *client_sock)
 	bn->bgworker_notify = false;
 
 	pid = postmaster_child_launch(B_BACKEND,
-								  (char *) &startup_data, sizeof(startup_data),
+								  (char *) startup_data, startup_data_len,
 								  client_sock);
+	pfree(startup_data);
 	if (pid < 0)
 	{
 		/* in parent, fork failed */
@@ -4162,6 +4479,31 @@ report_fork_failure_to_client(ClientSocket *client_sock, int errnum)
 		rc = send(client_sock->sock, buffer, strlen(buffer) + 1, 0);
 	} while (rc < 0 && errno == EINTR);
 }
+
+/*
+ * Send an error to a client that cannot be passed to a dispatcher, the way
+ * report_fork_failure_to_client() does.
+ */
+static void
+polar_report_error_to_client(pgsocket sock, const char *msg)
+{
+	char		buffer[1000];
+	int			rc;
+
+	/* Format the error message packet (always V2 protocol) */
+	snprintf(buffer, sizeof(buffer), "E%s\n", msg);
+
+	/* Set port to non-blocking.  Don't do send() if this fails */
+	if (!pg_set_noblock(sock))
+		return;
+
+	/* We'll retry after EINTR, but ignore all other failures */
+	do
+	{
+		rc = send(sock, buffer, strlen(buffer) + 1, 0);
+	} while (rc < 0 && errno == EINTR);
+}
+
 
 /*
  * ExitPostmaster -- cleanup
@@ -4267,6 +4609,12 @@ process_pm_pmsignal(void)
 		pmState = PM_HOT_STANDBY;
 		connsAllowed = true;
 
+		/*
+		 * Start dispatchers now, not at the end of the ServerLoop() pass:
+		 * that pass accepts clients first.
+		 */
+		polar_dispatcher_start();
+
 		/* Some workers may be scheduled to start now */
 		StartWorkerNeeded = true;
 	}
@@ -4288,6 +4636,9 @@ process_pm_pmsignal(void)
 
 		AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_DATAMAX);
 		pmState = PM_DATAMAX;
+
+		/* As for PM_HOT_STANDBY */
+		polar_dispatcher_start();
 
 		StartWorkerNeeded = true;
 	}
@@ -4421,7 +4772,8 @@ dummy_handler(SIGNAL_ARGS)
 /*
  * Generate a random cancel key.
  */
-static bool
+/* POLAR: Native Pooler - made non-static for dispatcher access */
+bool
 RandomCancelKey(int32 *cancel_key)
 {
 	return pg_strong_random(cancel_key, sizeof(int32));
@@ -4702,6 +5054,7 @@ int
 MaxLivePostmasterChildren(void)
 {
 	return 2 * (MaxConnections + autovacuum_max_workers + 1 +
+				MaxPolarDispatcher +	/* POLAR: Native Pooler */
 				max_wal_senders + max_worker_processes);
 }
 
@@ -5425,3 +5778,273 @@ polar_postmaster_online_promote(void)
 	if (LogIndexBgPID != 0)
 		signal_child(LogIndexBgPID, SIGUSR2);
 }
+
+/*
+ * POLAR: Native Pooler - Dispatcher Functions
+ */
+
+/*
+ * polar_dispatcher_start
+ *		Start dispatcher processes if native pooler is enabled.
+ */
+static void
+polar_dispatcher_start(void)
+{
+	if (POLAR_NATIVE_POOLER_RUNNING())
+	{
+		int			i;
+
+		for (i = 0; i < polar_np_dispatcher_count; i++)
+		{
+			/*
+			 * Wait for polar_dispatcher_close_exited() if the old pair is
+			 * still open.
+			 */
+			if (0 == polar_dispatcher_proc[i].pid &&
+				polar_dispatcher_socks[i] == PGINVALID_SOCKET)
+			{
+				PolarDispatcherProc *proc = &polar_dispatcher_proc[i];
+
+				if (socketpair(AF_UNIX, SOCK_STREAM, 0, proc->pipes) < 0)
+					ereport(FATAL,
+							(errcode_for_file_access(),
+							 errmsg_internal("could not create socket pair for launching sessions: %m")));
+
+#ifdef EXEC_BACKEND
+				/* children don't need our end, cf. ClosePostmasterPorts() */
+				if (fcntl(proc->pipes[0], F_SETFD, FD_CLOEXEC) < 0)
+					ereport(FATAL,
+							(errcode_for_socket_access(),
+							 errmsg_internal("could not set socket pair to close-on-exec mode: %m")));
+#endif
+
+				polar_dispatcher_worker_start(i);
+
+				/*
+				 * pipes[1] is the dispatcher's.  Our copy would be inherited
+				 * by every later child and keep the pair alive after the
+				 * dispatcher exits.  The value stays: the child reads it.
+				 */
+				closesocket(proc->pipes[1]);
+				if (proc->pid == 0)
+				{
+					closesocket(proc->pipes[0]);
+					proc->pipes[0] = proc->pipes[1] = PGINVALID_SOCKET;
+					continue;
+				}
+
+				polar_dispatcher_socks[i] = proc->pipes[0];
+				dispatcher_had_restart = true;
+			}
+		}
+	}
+}
+
+/*
+ * polar_dispatcher_close_exited
+ *		Close our end of the socket pair of each dispatcher that has exited,
+ *		which frees the pair with any client still queued in it.
+ */
+static void
+polar_dispatcher_close_exited(void)
+{
+	int			i;
+
+	if (!POLAR_NATIVE_POOLER_RUNNING())
+		return;
+
+	for (i = 0; i < polar_np_dispatcher_count; i++)
+	{
+		if (polar_dispatcher_proc[i].pid == 0 &&
+			polar_dispatcher_socks[i] != PGINVALID_SOCKET)
+		{
+			closesocket(polar_dispatcher_socks[i]);
+			polar_dispatcher_socks[i] = PGINVALID_SOCKET;
+			polar_dispatcher_proc[i].pipes[0] = PGINVALID_SOCKET;
+			polar_dispatcher_proc[i].pipes[1] = PGINVALID_SOCKET;
+			dispatcher_had_restart = true;
+		}
+	}
+}
+
+/*
+ * polar_dispatcher_running
+ *		Whether a dispatcher has not exited yet.  It uses shared memory, so
+ *		shared memory must not be re-created under it.
+ */
+static bool
+polar_dispatcher_running(void)
+{
+	int			i;
+
+	if (!POLAR_NATIVE_POOLER_RUNNING())
+		return false;
+
+	for (i = 0; i < polar_np_dispatcher_count; i++)
+	{
+		if (polar_dispatcher_proc[i].pid != 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * polar_dispatcher_handle_signal
+ *		Send signal to all dispatcher processes.
+ */
+static void
+polar_dispatcher_handle_signal(int signal)
+{
+	if (POLAR_NATIVE_POOLER_RUNNING())
+	{
+		int			i;
+
+		elog(LOG, "polar_dispatcher_handle_signal %d", signal);
+		for (i = 0; i < polar_np_dispatcher_count; i++)
+		{
+			if (polar_dispatcher_proc[i].pid != 0)
+				signal_child(polar_dispatcher_proc[i].pid, signal);
+		}
+	}
+}
+
+/*
+ * polar_dispatcher_worker_start
+ *		Start a native pooler dispatcher worker process.
+ *
+ * The dispatcher is not in BackendList: polar_dispatcher_proc tracks it.
+ */
+static void
+polar_dispatcher_worker_start(int id)
+{
+	pid_t		pid;
+
+#ifdef FAULT_INJECTOR
+	/* a fork that fails, for tests */
+	if (SIMPLE_FAULT_INJECTOR("polar_np_dispatcher_fork_fail") == FaultInjectorTypeSkip)
+		return;
+#endif
+
+	pid = postmaster_child_launch(B_POLAR_DISPATCHER,
+								  (char *) &id, sizeof(id), NULL);
+	if (pid < 0)
+	{
+		ereport(LOG,
+				(errmsg("could not fork dispatcher worker process: %m")));
+		return;
+	}
+
+	elog(LOG, "Start dispatcher process id:%d, pid:%d", id, (int) pid);
+	polar_dispatcher_proc[id].id = id;
+	polar_dispatcher_proc[id].pid = pid;
+}
+
+/*
+ * polar_conn_create_from_dispatcher
+ *		Receive a client socket and its startup packet from a dispatcher.
+ *		The packet is palloc'd.
+ */
+static bool
+polar_conn_create_from_dispatcher(pgsocket serverFd, ClientSocket *client_sock,
+								  char **startup_buf, int32 *startup_len)
+{
+	pgsocket	backend_sock;
+	int32		total;
+	int32		offset;
+	ssize_t		rc;
+
+	*startup_buf = NULL;
+	backend_sock = polar_pg_recv_sock(serverFd);
+	if (backend_sock == PGINVALID_SOCKET)
+		goto io_error;
+
+	/* get the startup len */
+	for (offset = 0; offset < 4; offset += rc)
+	{
+		while ((rc = recv(serverFd, ((char *) &total) + offset, 4 - offset, 0)) < 0 && errno == EINTR);
+		if (rc <= 0)
+			goto io_error;
+	}
+
+	total = pg_ntoh32(total);
+	if (total < 4 || total > MAX_STARTUP_PACKET_LENGTH)
+	{
+		ereport(LOG,
+				(errmsg("invalid startup packet length %d from dispatcher", total)));
+		goto io_error;
+	}
+	total -= 4;
+	*startup_len = total;
+
+	*startup_buf = palloc_extended(Max(total, 1), MCXT_ALLOC_NO_OOM);
+	if (!*startup_buf)
+	{
+		ereport(LOG,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("out of memory")));
+		goto io_error;
+	}
+
+	/* get the total startup packet */
+	for (offset = 0; offset < total; offset += rc)
+	{
+		while ((rc = recv(serverFd, *startup_buf + offset, total - offset, 0)) < 0 && errno == EINTR);
+		if (rc <= 0)
+			goto io_error;
+	}
+
+	/* the rest of the setup is pq_init()'s, as for AcceptConnection() */
+	memset(client_sock, 0, sizeof(ClientSocket));
+	client_sock->sock = backend_sock;
+	client_sock->raddr.salen = sizeof(client_sock->raddr.addr);
+	if (getpeername(backend_sock, (struct sockaddr *) &client_sock->raddr.addr,
+					&client_sock->raddr.salen) < 0)
+	{
+		ereport(LOG,
+				(errmsg("%s() failed: %m", "getpeername")));
+		goto io_error;
+	}
+
+	return true;
+
+io_error:
+	/* Most likely the dispatcher has exited; ServerLoop() closes the pair. */
+	if (backend_sock != PGINVALID_SOCKET)
+		closesocket(backend_sock);
+	if (*startup_buf)
+		pfree(*startup_buf);
+	*startup_buf = NULL;
+	return false;
+}
+
+/*
+ * polar_handle_dispatcher_event
+ *		Start a backend for a connection a dispatcher passes back.
+ */
+static void
+polar_handle_dispatcher_event(WaitEvent *event)
+{
+	int			idx = (pgsocket *) event->user_data - polar_dispatcher_socks;
+	ClientSocket client_sock;
+	char	   *startup_buf;
+	int32		startup_len;
+
+	Assert(idx >= 0 && idx < POLAR_DISPATCHER_MAX_COUNT);
+
+	/* the pair may have been closed since the wait */
+	if (polar_dispatcher_socks[idx] != event->fd)
+		return;
+
+	if (!polar_conn_create_from_dispatcher(event->fd, &client_sock,
+										   &startup_buf, &startup_len))
+		return;
+
+	polar_backend_startup(&client_sock, idx, startup_buf, startup_len);
+
+	/* We no longer need the open socket in this process */
+	if (closesocket(client_sock.sock) != 0)
+		elog(LOG, "could not close client socket: %m");
+	pfree(startup_buf);
+}
+
+/* POLAR: Native Pooler end */

@@ -474,6 +474,10 @@ pg_blocking_pids(PG_FUNCTION_ARGS)
 	int			i,
 				j;
 
+	/* A session waits in the backend running it */
+	if (polar_is_session_id(blocked_pid))
+		blocked_pid = polar_get_session_backend_pid(blocked_pid);
+
 	/* Collect a snapshot of lock manager state */
 	lockData = GetBlockerStatusData(blocked_pid);
 
@@ -559,7 +563,8 @@ pg_blocking_pids(PG_FUNCTION_ARGS)
 			}
 
 			/* blocked by this entry, so emit a record */
-			arrayelems[narrayelems++] = Int32GetDatum(instance->leaderPid);
+			arrayelems[narrayelems++] =
+				Int32GetDatum(polar_get_session_id(instance->leaderPid));
 		}
 	}
 

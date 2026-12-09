@@ -269,6 +269,14 @@ typedef enum
 #define POLAR_GUC_IS_UNCHANGABLE POLAR_GUC_IS_UNCHANGEABLE	/* Compatible with
 															 * previous typo errors */
 
+/* POLAR: Native Pooler */
+#define GUC_SESSION_DEDICATED		0x100000	/* guc need in dedicated mode */
+#define GUC_ASSIGN_IN_TRANS			0x200000	/* assign need in trans */
+#define GUC_CHECK_ON_RESTORE		0x400000	/* extra is valid only in the
+												 * backend that checked it;
+												 * strings only */
+/* POLAR end */
+
 extern struct config_generic *polar_parameter_check_name_internal(const char *guc_name);
 
 /* POLAR end */
@@ -420,6 +428,8 @@ extern int	polar_check_checkpoint_interval;
  */
 extern double polar_instance_spec_cpu;
 extern int	polar_instance_spec_mem;
+
+extern bool polar_enable_shm_aset;
 
 /* POLAR wal pipeline */
 

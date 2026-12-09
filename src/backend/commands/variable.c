@@ -761,6 +761,30 @@ check_client_encoding(char **newval, void **extra, GucSource source)
 	return true;
 }
 
+/*
+ * Native Pooler: check_client_encoding() for a session that moved to this
+ * backend, with the conversion functions it was set up with rather than the
+ * defaults of now.  newval is the canonical name it was saved under.
+ */
+bool
+polar_check_client_encoding_again(const char *newval, void **extra,
+								  Oid to_server_proc, Oid to_client_proc)
+{
+	int			encoding = pg_valid_client_encoding(newval);
+
+	if (encoding < 0 ||
+		polar_prepare_client_encoding_procs(encoding, to_server_proc,
+											to_client_proc) < 0)
+		return false;
+
+	*extra = guc_malloc(LOG, sizeof(int));
+	if (!*extra)
+		return false;
+	*((int *) *extra) = encoding;
+
+	return true;
+}
+
 void
 assign_client_encoding(const char *newval, void *extra)
 {

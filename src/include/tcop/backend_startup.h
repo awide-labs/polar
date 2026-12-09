@@ -34,8 +34,23 @@ typedef enum CAC_state
 typedef struct BackendStartupData
 {
 	CAC_state	canAcceptConnections;
+
+	/*
+	 * Native Pooler: a connection passed by a dispatcher comes with the
+	 * startup packet the dispatcher has already read.
+	 */
+	int			polar_dispatcher_id;	/* -1 if not from a dispatcher */
+	int32		polar_startup_len;	/* length of polar_startup_packet */
+	char		polar_startup_packet[FLEXIBLE_ARRAY_MEMBER];
 } BackendStartupData;
 
 extern void BackendMain(char *startup_data, size_t startup_data_len) pg_attribute_noreturn();
+
+/* POLAR: Native Pooler */
+extern int	polar_parse_startup_packet(struct Port *port, MemoryContext memctx,
+									   char *buf, int len, bool ssl_done,
+									   bool gss_done);
+
+/* POLAR end */
 
 #endif							/* BACKEND_STARTUP_H */

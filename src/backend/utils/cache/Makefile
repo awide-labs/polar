@@ -27,6 +27,7 @@ OBJS = \
 	syscache.o \
 	ts_cache.o \
 	typcache.o \
-	polar_local_cache.o
+	polar_local_cache.o \
+	polar_session_inval.o
 
 include $(top_srcdir)/src/backend/common.mk

@@ -247,6 +247,20 @@ extern int	polar_mark_slow_log(bool is_slow_log);
 #define elog(elevel, ...)  \
 	ereport(elevel, errmsg_internal(__VA_ARGS__))
 
+/* POLAR: Native Pooler - debug logging */
+extern bool polar_np_enable_output_to_client;
+extern bool polar_enable_native_pooler_log;
+
+#define ELOG_PNP(elevel, fmt,...) \
+	do { \
+		if (unlikely(polar_enable_native_pooler_log)) \
+		{ \
+			polar_np_enable_output_to_client = false; \
+			elog(elevel, "PNP: " fmt, ## __VA_ARGS__); \
+			polar_np_enable_output_to_client = true; \
+		} \
+	} while(0)
+/* POLAR end */
 
 /*----------
  * Support for reporting "soft" errors that don't require a full transaction
@@ -606,6 +620,7 @@ extern int64 polar_last_audit_log_flush_time;
 extern void polar_write_audit_log(ErrorData *edata, const char *fmt,...) pg_attribute_printf(2, 3);
 extern void polar_audit_log_flush(void);
 extern bool polar_audit_log_buffer_is_null(void);
+extern char *polar_get_backtrace(void); /* POLAR: Native Pooler */
 
 /* POLAR end */
 

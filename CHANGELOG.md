@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add Native Pooler, a connection pool built into the server: many client
+  connections share a small pool of backends. Disabled by default,
+  enabled with `polar_enable_shm_aset` and `polar_enable_native_pooler`.
+  While it runs, clients cannot use SSL, and pooled ones authenticate with
+  `trust` or `md5` only (XCOM-274)
 - Add the `unflushed` counter to the `polar_stat_proxy_info` view in
   `polar_monitor`: the number of statements whose WAL was not immediately
   flushed to storage, so the proxy kept the next query on the primary

@@ -331,13 +331,14 @@ LogRecoveryConflict(ProcSignalReason reason, TimestampTz wait_start,
 			/* proc can be NULL if the target backend is not active */
 			if (proc)
 			{
+				/* Named by the session it is running */
 				if (nprocs == 0)
 				{
 					initStringInfo(&buf);
-					appendStringInfo(&buf, "%d", proc->pid);
+					appendStringInfo(&buf, "%d", proc->polar_session_pid);
 				}
 				else
-					appendStringInfo(&buf, ", %d", proc->pid);
+					appendStringInfo(&buf, ", %d", proc->polar_session_pid);
 
 				nprocs++;
 			}

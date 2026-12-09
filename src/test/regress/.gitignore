@@ -7,6 +7,14 @@
 /log/
 /tmp_check_polar/
 /output_polar/
+/tmp_check_np_fifo/
+/tmp_check_np_disposable/
+/tmp_check_np_dedicated/
+/tmp_check_np_oom/
+/output_np_fifo/
+/output_np_disposable/
+/output_np_dedicated/
+/output_np_oom/
 
 # Note: regression.* are only left behind on a failure; that's why they're not ignored
 #/regression.diffs

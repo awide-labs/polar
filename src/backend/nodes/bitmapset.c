@@ -1445,3 +1445,102 @@ bitmap_match(const void *key1, const void *key2, Size keysize)
 	return !bms_equal(*((const Bitmapset *const *) key1),
 					  *((const Bitmapset *const *) key2));
 }
+
+/* POLAR: Native Pooler */
+uint32
+polar_bms_alloc_size(const int upper)
+{
+	return BITMAPSET_SIZE(WORDNUM(upper) + 1);
+}
+
+void
+polar_bms_reset(Bitmapset *a, const int upper)
+{
+	if (upper < 0)
+		elog(ERROR, "negative bitmapset member not allowed");
+	memset(a, 0, polar_bms_alloc_size(upper));
+	a->type = T_Bitmapset;
+	a->nwords = WORDNUM(upper) + 1;
+}
+
+/*
+ * The polar_bms_* functions work on a fixed-size set in shared memory set up
+ * by polar_bms_reset().  Such a set may have trailing zero words, so it is not
+ * a valid Bitmapset for the bms_* functions; use polar_bms_copy() to get one.
+ */
+bool
+polar_bms_is_member(const Bitmapset *a, int x)
+{
+	int			wordnum,
+				bitnum;
+
+	if (x < 0)
+		elog(ERROR, "negative bitmapset member not allowed");
+
+	wordnum = WORDNUM(x);
+	bitnum = BITNUM(x);
+	if (wordnum >= a->nwords)
+		return false;
+	return (a->words[wordnum] & ((bitmapword) 1 << bitnum)) != 0;
+}
+
+int
+polar_bms_num_members(const Bitmapset *a)
+{
+	int			result = 0;
+
+	for (int wordnum = 0; wordnum < a->nwords; wordnum++)
+	{
+		bitmapword	w = a->words[wordnum];
+
+		if (w != 0)
+			result += bmw_popcount(w);
+	}
+	return result;
+}
+
+/*
+ * polar_bms_copy - make a palloc'd valid copy of a fixed-size set, or NULL
+ * if it is empty
+ */
+Bitmapset *
+polar_bms_copy(const Bitmapset *a)
+{
+	Bitmapset  *result;
+	int			nwords = a->nwords;
+
+	while (nwords > 0 && a->words[nwords - 1] == 0)
+		nwords--;
+	if (nwords == 0)
+		return NULL;
+
+	result = (Bitmapset *) palloc(BITMAPSET_SIZE(nwords));
+	result->type = T_Bitmapset;
+	result->nwords = nwords;
+	memcpy(result->words, a->words, nwords * sizeof(bitmapword));
+	return result;
+}
+
+/*
+ * polar_bms_add_member - add a specified member to set
+ *
+ * Note: This version doesn't reallocate, assuming the bitmapset
+ * was pre-allocated with enough space.
+ */
+void
+polar_bms_add_member(Bitmapset *a, int x)
+{
+	int			wordnum,
+				bitnum;
+
+	if (x < 0)
+		elog(ERROR, "negative bitmapset member not allowed");
+
+	wordnum = WORDNUM(x);
+	bitnum = BITNUM(x);
+
+	if (wordnum >= a->nwords)
+		elog(ERROR, "bitmapset member out of range");
+
+	a->words[wordnum] |= ((bitmapword) 1 << bitnum);
+}

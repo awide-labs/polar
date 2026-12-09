@@ -61,6 +61,9 @@
 #include "storage/procarray.h"
 #include "storage/sinvaladt.h"
 #include "storage/smgr.h"
+
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
 #include "utils/builtins.h"
 #include "utils/combocid.h"
 #include "utils/guc.h"
@@ -2201,6 +2204,9 @@ StartTransaction(void)
 	vxid.procNumber = MyProcNumber;
 	vxid.localTransactionId = GetNextLocalTransactionId();
 
+	/* POLAR: Native Pooler - increment session's local transaction ID */
+	polar_session_info()->m_nextLocalTransactionId++;
+
 	/*
 	 * Lock the virtual transaction id before we announce it in the proc array
 	 */
@@ -2361,6 +2367,14 @@ CommitTransaction(void)
 	 * cursors, to avoid dangling-reference problems)
 	 */
 	PreCommit_on_commit_actions();
+
+	/*
+	 * Decide whether this session may hand its backend back to the pool while
+	 * it owns a temporary schema.  Has to be after
+	 * PreCommit_on_commit_actions(), so that ON COMMIT DROP relations are
+	 * already gone, and while catalog access is still legal.
+	 */
+	polar_np_settle_temp_namespace();
 
 	/*
 	 * Synchronize files that are created and not WAL-logged during this

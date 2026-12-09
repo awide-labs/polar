@@ -117,6 +117,33 @@ REGRESS_OPTS = --dlpath=. --max-concurrent-tests=20 \
 check: all
 	$(pg_regress_check) $(REGRESS_OPTS) --schedule=$(srcdir)/parallel_schedule $(MAXCONNOPT) $(EXTRA_TESTS)
 
+check_np_fifo: all | temp-install
+	$(pg_regress_check) $(REGRESS_OPTS) \
+		--temp-instance=./tmp_check_np_fifo --outputdir=./output_np_fifo \
+		--temp-config=$(srcdir)/np_fifo.conf \
+		--schedule=$(srcdir)/np_setup_schedule --schedule=$(srcdir)/np_schedule \
+		$(MAXCONNOPT) $(EXTRA_TESTS)
+
+check_np_disposable: all | temp-install
+	$(pg_regress_check) $(REGRESS_OPTS) \
+		--temp-instance=./tmp_check_np_disposable --outputdir=./output_np_disposable \
+		--temp-config=$(srcdir)/np_disposable.conf \
+		--schedule=$(srcdir)/parallel_schedule --schedule=$(srcdir)/np_schedule \
+		$(MAXCONNOPT) $(EXTRA_TESTS)
+
+check_np_dedicated: all | temp-install
+	$(pg_regress_check) $(REGRESS_OPTS) \
+		--temp-instance=./tmp_check_np_dedicated --outputdir=./output_np_dedicated \
+		--temp-config=$(srcdir)/np_dedicated.conf \
+		--schedule=$(srcdir)/parallel_schedule $(MAXCONNOPT) $(EXTRA_TESTS)
+
+check_np_oom: all | temp-install
+	$(pg_regress_check) $(REGRESS_OPTS) \
+		--temp-instance=./tmp_check_np_oom --outputdir=./output_np_oom \
+		--temp-config=$(srcdir)/np_oom.conf \
+		--schedule=$(srcdir)/parallel_schedule --schedule=$(srcdir)/np_schedule \
+		$(MAXCONNOPT) $(EXTRA_TESTS)
+
 # Separate temp instance and output directory, so that polar-check can run
 # concurrently with check.
 polar-check: all | temp-install
@@ -162,3 +189,4 @@ clean distclean: clean-lib
 	rm -f pg_regress_main.o pg_regress.o pg_regress$(X)
 # things created by various check targets
 	rm -rf $(pg_regress_clean_files) tmp_check_polar/ output_polar/
+	rm -rf tmp_check_np_* output_np_*

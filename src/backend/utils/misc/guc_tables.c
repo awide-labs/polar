@@ -105,6 +105,7 @@
 #include "executor/nodeModifyTable.h"
 #include "mb/pg_wchar.h"
 #include "postmaster/polar_async_lock_replay.h"
+#include "postmaster/polar_dispatcher.h"
 #include "postmaster/polar_wal_pipeliner.h"
 #include "access/polar_csnlog.h"
 #include "storage/bulk_write.h"
@@ -597,6 +598,23 @@ static const struct config_enum_entry polar_parallel_replay_mode_options[] = {
 	{NULL, 0, false}
 };
 
+/* SessionSchedulePolicy is defined in miscadmin.h */
+
+static const struct config_enum_entry client_schedule_options[] = {
+	{"round-robin", CLIENT_SCHEDULE_ROUND_ROBIN, false},
+	{"random", CLIENT_SCHEDULE_RANDOM, false},
+	{"load-balancing", CLIENT_SCHEDULE_LOAD_BALANCING, false},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry session_schedule_options[] = {
+	{"fifo", SESSION_SCHEDULE_FIFO, false},
+	{"random", SESSION_SCHEDULE_RANDOM, false},
+	{"disposable", SESSION_SCHEDULE_DISPOSABLE, false},
+	{"dedicated", SESSION_SCHEDULE_DEDICATED, false},
+	{NULL, 0, false}
+};
+
 /* POLAR enum GUC options end */
 
 /*
@@ -724,6 +742,29 @@ bool		polar_enable_simply_redo_error_log = false;
  * received all WAL the upstream holds, unless the operator forces promote.
  */
 bool		polar_enable_promote_wait_for_walreceive_done = false;
+
+/* POLAR: Native Pooler */
+bool		polar_enable_shm_aset = false;
+bool		polar_enable_native_pooler = false;
+bool		polar_enable_native_pooler_log = false;
+bool		polar_enable_native_pooler_hang = false;
+bool		polar_enable_native_pooler_testmode = false;
+bool		polar_np_enable_output_to_client = true;
+int			polar_np_dispatcher_count = 2;
+int			polar_np_backend_max_count = -5;
+int			polar_np_backend_idle_timeout = 180;
+int			polar_np_backend_keepalive_timeout = 0;
+int			polar_np_backend_pool_min_size = 0;
+int			polar_np_session_wait_timeout = 5000;
+int			polar_np_db_role_setting_max_size = 100;
+int			polar_np_shared_memory_size = -1;
+int			polar_np_client_schedule_policy = 2;	/* CLIENT_SCHEDULE_LOAD_BALANCING */
+int			polar_np_session_schedule_policy = 0;	/* SESSION_SCHEDULE_FIFO */
+char	   *polar_np_dedicated_guc_names = NULL;
+char	   *polar_np_dedicated_extension_names = NULL;
+char	   *polar_np_dedicated_dbuser_names = NULL;
+
+/* POLAR: Native Pooler end */
 
 bool		polar_enable_switch_wal_in_backup;
 
@@ -1015,6 +1056,7 @@ const char *const config_group_names[] =
 	[POLAR_LOGINDEX] = gettext_noop("PolarDB LogIndex"),
 	[POLAR_PROXY] = gettext_noop("PolarDB Proxy"),
 	[POLAR_CSN] = gettext_noop("PolarDB Commit Sequence Number (CSN)"),
+	[POLAR_NATIVE_POOLER] = gettext_noop("POLAR Native Pooler"),
 	/* POLAR end */
 
 	[DEVELOPER_OPTIONS] = gettext_noop("Developer Options"),
@@ -1867,6 +1909,50 @@ struct config_bool ConfigureNamesBool[] =
 		},
 		&polar_enable_parameters_inconsistency,
 		true,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_enable_native_pooler", PGC_USERSET, POLAR_NATIVE_POOLER,
+			gettext_noop("polar enable native pooler mode. Depend on global guc polar_enable_shm_aset."),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_enable_native_pooler,
+		false,
+		NULL, polar_assign_native_pooler_enable, NULL
+	},
+
+	{
+		{"polar_enable_native_pooler_log", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("polar enable native pooler log. If off, do not print log."),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_enable_native_pooler_log,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_enable_native_pooler_hang", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("polar enable native pooler hang without abort."),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_enable_native_pooler_hang,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_enable_native_pooler_testmode", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("polar enable native pooler testmode for special case."),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_enable_native_pooler_testmode,
+		false,
 		NULL, NULL, NULL
 	},
 
@@ -3211,6 +3297,18 @@ struct config_bool ConfigureNamesBool[] =
 		},
 		&polar_enable_output_search_path_to_log,
 		true,
+		NULL, NULL, NULL
+	},
+
+	/* POLAR: Native Pooler bool GUCs */
+	{
+		{"polar_enable_shm_aset", PGC_POSTMASTER, UNGROUPED,
+			gettext_noop("Enable AllocSet memory context based on shared memory"),
+			NULL,
+			GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_SUPERUSER_ONLY | POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_enable_shm_aset,
+		false,
 		NULL, NULL, NULL
 	},
 
@@ -4598,6 +4696,94 @@ struct config_int ConfigureNamesInt[] =
 		&polar_replica_max_wal_sender_timeout,
 		100, 0, INT_MAX,
 		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_backend_idle_timeout", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("Sets the maximum allowed idle timeout of native pooler(backend). If it reaches threshold, it is shut down peacefully."),
+			gettext_noop("A value of 0 turns off the timeout."),
+			GUC_UNIT_S | POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_backend_idle_timeout,
+		3 * 60, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_backend_keepalive_timeout", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("Sets the maximum allowed killalive timeout of native pooler(backend) since created. If it reaches threshold, it is shut down peacefully."),
+			gettext_noop("A value of 0 turns off the timeout."),
+			GUC_UNIT_S | POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_backend_keepalive_timeout,
+		0, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_dispatcher_count", PGC_POSTMASTER, POLAR_NATIVE_POOLER,
+			gettext_noop("Sets count of connection dispatcher."),
+			gettext_noop("Postmaster spawns separate worker process for each dispatcher, each dispatcher launches its own subset of backends(native pooler)"),
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_dispatcher_count,
+		2, 1, POLAR_DISPATCHER_MAX_COUNT,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_backend_max_count", PGC_POSTMASTER, POLAR_NATIVE_POOLER,
+			gettext_noop("Sets max count of total shared backend."),
+			gettext_noop("A value of 0/-1 means use 'max_connection', -2 means use 'max_connection' / 2,  -3 means use 'max_connection' / 3, and so on"),
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_backend_max_count,
+		-5, -1000, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_backend_pool_min_size", PGC_POSTMASTER, POLAR_NATIVE_POOLER,
+			gettext_noop("Sets min size of shared backend pool without idle timeout considering"),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_backend_pool_min_size,
+		0, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_session_wait_timeout", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("Sets the maximum allowed wait time(milliseconds) of any session for new backend."),
+			gettext_noop("A value of 0 turns off the timeout."),
+			GUC_UNIT_MS | POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_session_wait_timeout,
+		5000, 0, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_db_role_setting_max_size", PGC_POSTMASTER, POLAR_NATIVE_POOLER,
+			gettext_noop("Sets max rolw count of pg_db_role_setting. Only valid when polar_enable_native_pooler is on."),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_db_role_setting_max_size,
+		100, 1, INT_MAX,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_shared_memory_size", PGC_POSTMASTER, POLAR_NATIVE_POOLER,
+			gettext_noop("Sets the shared memory for polar native pooler"),
+			gettext_noop("-1 sets it from max_connections. A value of 0 turns off"),
+			GUC_UNIT_KB | POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_shared_memory_size,
+		-1, -1, INT_MAX,
+		check_polar_np_shared_memory_size, NULL, NULL
 	},
 
 	{
@@ -6663,7 +6849,7 @@ struct config_string ConfigureNamesString[] =
 		{"polar_rename_wal_ready_file", PGC_SUSET, WAL_SETTINGS,
 			gettext_noop("rename file under /<shared_storage>/pg_wal/archive_status from .ready to .done."),
 			NULL,
-			GUC_SUPERUSER_ONLY | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | POLAR_GUC_IS_INVISIBLE | POLAR_GUC_IS_CHANGEABLE
+			GUC_SUPERUSER_ONLY | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | POLAR_GUC_IS_INVISIBLE | POLAR_GUC_IS_CHANGEABLE | GUC_SESSION_DEDICATED
 		},
 		&polar_rename_wal_ready_file,
 		"",
@@ -6814,7 +7000,7 @@ struct config_string ConfigureNamesString[] =
 		{"client_encoding", PGC_USERSET, CLIENT_CONN_LOCALE,
 			gettext_noop("Sets the client's character set encoding."),
 			NULL,
-			GUC_IS_NAME | GUC_REPORT
+			GUC_IS_NAME | GUC_REPORT | GUC_ASSIGN_IN_TRANS | GUC_CHECK_ON_RESTORE
 		},
 		&client_encoding_string,
 		"SQL_ASCII",
@@ -6827,7 +7013,7 @@ struct config_string ConfigureNamesString[] =
 			gettext_noop("If blank, no prefix is used.")
 		},
 		&Log_line_prefix,
-		"%m [%p] ",
+		"%m [%p] [%P] ",
 		NULL, NULL, NULL
 	},
 
@@ -6882,7 +7068,7 @@ struct config_string ConfigureNamesString[] =
 		{"temp_tablespaces", PGC_USERSET, CLIENT_CONN_STATEMENT,
 			gettext_noop("Sets the tablespace(s) to use for temporary tables and sort files."),
 			NULL,
-			GUC_LIST_INPUT | GUC_LIST_QUOTE
+			GUC_LIST_INPUT | GUC_LIST_QUOTE | GUC_SESSION_DEDICATED
 		},
 		&temp_tablespaces,
 		"",
@@ -7051,7 +7237,7 @@ struct config_string ConfigureNamesString[] =
 		{"role", PGC_USERSET, UNGROUPED,
 			gettext_noop("Sets the current role."),
 			NULL,
-			GUC_IS_NAME | GUC_NO_SHOW_ALL | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST
+			GUC_IS_NAME | GUC_NO_SHOW_ALL | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST | GUC_SESSION_DEDICATED
 		},
 		&role_string,
 		"none",
@@ -7063,7 +7249,7 @@ struct config_string ConfigureNamesString[] =
 		{"session_authorization", PGC_USERSET, UNGROUPED,
 			gettext_noop("Sets the session user name."),
 			NULL,
-			GUC_IS_NAME | GUC_REPORT | GUC_NO_SHOW_ALL | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST
+			GUC_IS_NAME | GUC_REPORT | GUC_NO_SHOW_ALL | GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE | GUC_NOT_WHILE_SEC_REST | GUC_SESSION_DEDICATED
 		},
 		&session_authorization_string,
 		NULL,
@@ -7130,7 +7316,7 @@ struct config_string ConfigureNamesString[] =
 		{"TimeZone", PGC_USERSET, CLIENT_CONN_LOCALE,
 			gettext_noop("Sets the time zone for displaying and interpreting time stamps."),
 			NULL,
-			GUC_REPORT | POLAR_GUC_IS_VISIBLE,
+			GUC_REPORT | POLAR_GUC_IS_VISIBLE | GUC_CHECK_ON_RESTORE,
 			gettext_noop("(((UTC)(-){0,1}(\\d|[1-9]\\d|1([0-5]\\d|6[0-7])))|((GMT)(-){0,1}(\\d|[1-9]\\d|1([0-5]\\d|6[0-7])))|Asia/Saigon|Asia/Manila|Asia/Bangkok|Asia/Jakarta|CST6CDT|Poland|Kwajalein|MST|NZ|Universal|Libya|Turkey|EST5EDT|Greenwich|NZ-CHAT|MET|Portugal|GMT-0|CET|Eire|PST8PDT|Jamaica|GMT|Zulu|Japan|ROC|GB-Eire|ROK|Navajo|Singapore|posixrules|GB|EST|GMT0|Hongkong|PRC|Iran|MST7MDT|WET|W-SU|UCT|Cuba|Egypt|EET|Israel|UTC|HST|Iceland)")
 		},
 		&timezone_string,
@@ -7140,7 +7326,8 @@ struct config_string ConfigureNamesString[] =
 	{
 		{"timezone_abbreviations", PGC_USERSET, CLIENT_CONN_LOCALE,
 			gettext_noop("Selects a file of time zone abbreviations."),
-			NULL
+			NULL,
+			GUC_CHECK_ON_RESTORE
 		},
 		&timezone_abbreviations_string,
 		NULL,
@@ -7466,6 +7653,39 @@ struct config_string ConfigureNamesString[] =
 		&restrict_nonsystem_relation_kind_string,
 		"",
 		check_restrict_nonsystem_relation_kind, assign_restrict_nonsystem_relation_kind, NULL
+	},
+
+	{
+		{"polar_np_dedicated_guc_names", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("guc will not session cached in native pooler"),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_dedicated_guc_names,
+		"",
+		polar_check_dedicated_names, polar_assign_dedicated_guc_names, NULL
+	},
+
+	{
+		{"polar_np_dedicated_extension_names", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("extension will use dedicated mode in native pooler, extension name from pg_proc.probin"),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_dedicated_extension_names,
+		"",
+		polar_check_dedicated_names, polar_assign_dedicated_extension_names, NULL
+	},
+
+	{
+		{"polar_np_dedicated_dbuser_names", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("db/user will use dedicated mode in native pooler, format like 'd1/*,*/u1,d2/u2'"),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_dedicated_dbuser_names,
+		"",
+		polar_check_dedicated_names, polar_assign_dedicated_dbuser_names, NULL
 	},
 
 	{
@@ -8050,6 +8270,28 @@ struct config_enum ConfigureNamesEnum[] =
 		},
 		&debug_logical_replication_streaming,
 		DEBUG_LOGICAL_REP_STREAMING_BUFFERED, debug_logical_replication_streaming_options,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_client_schedule_policy", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("Client schedule policy between dispatchers: round-robin, random, load-balancing"),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_client_schedule_policy,
+		CLIENT_SCHEDULE_LOAD_BALANCING, client_schedule_options,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_np_session_schedule_policy", PGC_SIGHUP, POLAR_NATIVE_POOLER,
+			gettext_noop("Session schedule policy between backend: fifo, random, disposable, dedicated"),
+			NULL,
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_np_session_schedule_policy,
+		SESSION_SCHEDULE_FIFO, session_schedule_options,
 		NULL, NULL, NULL
 	},
 

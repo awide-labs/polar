@@ -2275,10 +2275,20 @@ _SPI_prepare_plan(const char *src, SPIPlanPtr plan)
 		/*
 		 * Create the CachedPlanSource before we do parse analysis, since it
 		 * needs to see the unmodified raw parse tree.
+		 *
+		 * Under Native Pooler, this one stays with the process.  Its owner is
+		 * an SPI plan, which _SPI_save_plan() puts under CacheMemoryContext
+		 * and hands to a caller -- a PL function's plan cache, say -- that is
+		 * process-wide itself.  A session plan under a process-wide owner is
+		 * the mismatch this whole change is about, only the other way round:
+		 * the owner would outlive the plan.  Moving those owners into the
+		 * session is a change of its own; until then both halves belong in
+		 * the process.
 		 */
 		plansource = CreateCachedPlan(parsetree,
 									  src,
-									  CreateCommandTag(parsetree->stmt));
+									  CreateCommandTag(parsetree->stmt),
+									  false, NULL);
 
 		/*
 		 * Parameter datatypes are driven by parserSetup hook if provided,
@@ -3268,7 +3278,7 @@ _SPI_save_plan(SPIPlanPtr plan)
 		CachedPlanSource *plansource = (CachedPlanSource *) lfirst(lc);
 		CachedPlanSource *newsource;
 
-		newsource = CopyCachedPlan(plansource);
+		newsource = CopyCachedPlan(plansource, NULL);
 		newplan->plancache_list = lappend(newplan->plancache_list, newsource);
 	}
 

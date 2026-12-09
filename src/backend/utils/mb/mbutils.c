@@ -42,7 +42,11 @@
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/relcache.h"
+#include "utils/syscache.h"
 #include "varatt.h"
+
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
 
 /*
  * We maintain a simple linked list caching the fmgr lookup info for the
@@ -59,6 +63,7 @@ typedef struct ConvProcInfo
 	int			c_encoding;
 	FmgrInfo	to_server_info; /* lookup info for conversion procs */
 	FmgrInfo	to_client_info;
+	bool		polar_session_entry;	/* a shared session's, leaves with it */
 } ConvProcInfo;
 
 static List *ConvProcList = NIL;	/* List of ConvProcInfo */
@@ -94,6 +99,14 @@ static bool backend_startup_complete = false;
 static int	pending_client_encoding = PG_SQL_ASCII;
 
 bool		polar_skip_null_char_in_string = false;
+
+/*
+ * Native Pooler: true while the backend applies its own settings, at startup
+ * and at each client's login.  A conversion entry made then is the backend's
+ * own; one made while a shared session is current otherwise is the session's.
+ */
+bool		polar_applying_backend_settings = false;
+
 
 /* Internal functions */
 static char *perform_default_encoding_conversion(const char *src,
@@ -132,6 +145,35 @@ polar_strip_null_bytes(const char *s, int len, int *newlen)
 	result[j] = '\0';
 	*newlen = j;
 	return result;
+}
+
+/*
+ * Adds an entry for the pair at the head of the list, where
+ * SetClientEncoding() takes it.  A shared session's entry leaves with the
+ * session.
+ */
+static void
+prepare_conversion_procs(int server_encoding, int encoding,
+						 Oid to_server_proc, Oid to_client_proc,
+						 bool session_entry)
+{
+	ConvProcInfo *convinfo;
+	MemoryContext oldcontext;
+
+	/* Load the fmgr info into TopMemoryContext (could still fail here) */
+	convinfo = (ConvProcInfo *) MemoryContextAlloc(TopMemoryContext,
+												   sizeof(ConvProcInfo));
+	convinfo->s_encoding = server_encoding;
+	convinfo->c_encoding = encoding;
+	fmgr_info_cxt(to_server_proc, &convinfo->to_server_info,
+				  TopMemoryContext);
+	fmgr_info_cxt(to_client_proc, &convinfo->to_client_info,
+				  TopMemoryContext);
+	convinfo->polar_session_entry = session_entry;
+
+	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	ConvProcList = lcons(convinfo, ConvProcList);
+	MemoryContextSwitchTo(oldcontext);
 }
 
 /*
@@ -176,8 +218,6 @@ PrepareClientEncoding(int encoding)
 		 */
 		Oid			to_server_proc,
 					to_client_proc;
-		ConvProcInfo *convinfo;
-		MemoryContext oldcontext;
 
 		to_server_proc = FindDefaultConversionProc(encoding,
 												   current_server_encoding);
@@ -188,22 +228,11 @@ PrepareClientEncoding(int encoding)
 		if (!OidIsValid(to_client_proc))
 			return -1;
 
-		/*
-		 * Load the fmgr info into TopMemoryContext (could still fail here)
-		 */
-		convinfo = (ConvProcInfo *) MemoryContextAlloc(TopMemoryContext,
-													   sizeof(ConvProcInfo));
-		convinfo->s_encoding = current_server_encoding;
-		convinfo->c_encoding = encoding;
-		fmgr_info_cxt(to_server_proc, &convinfo->to_server_info,
-					  TopMemoryContext);
-		fmgr_info_cxt(to_client_proc, &convinfo->to_client_info,
-					  TopMemoryContext);
-
-		/* Attach new info to head of list */
-		oldcontext = MemoryContextSwitchTo(TopMemoryContext);
-		ConvProcList = lcons(convinfo, ConvProcList);
-		MemoryContextSwitchTo(oldcontext);
+		/* the backend's own unless a shared session is making it */
+		prepare_conversion_procs(current_server_encoding, encoding,
+								 to_server_proc, to_client_proc,
+								 IS_POLAR_SESSION_SHARED() &&
+								 !polar_applying_backend_settings);
 
 		/*
 		 * We cannot yet remove any older entry for the same encoding pair,
@@ -236,6 +265,113 @@ PrepareClientEncoding(int encoding)
 }
 
 /*
+ * Native Pooler: the conversion functions in effect, which a session takes
+ * along when it moves to another backend; InvalidOid where nothing is
+ * converted.
+ */
+void
+polar_get_client_conversion_procs(Oid *to_server_proc, Oid *to_client_proc)
+{
+	*to_server_proc = ToServerConvProc ? ToServerConvProc->fn_oid : InvalidOid;
+	*to_client_proc = ToClientConvProc ? ToClientConvProc->fn_oid : InvalidOid;
+}
+
+/*
+ * PrepareClientEncoding() for a session that moved to this backend, with the
+ * conversion functions it was set up with.  Looked up again, the defaults may
+ * have changed or left the session's search_path, which never matters to a
+ * backend that keeps the functions it prepared.
+ *
+ * Returns 0 if okay, -1 if a function is gone or cannot be looked up, which
+ * it cannot outside a transaction.
+ */
+int
+polar_prepare_client_encoding_procs(int encoding, Oid to_server_proc,
+									Oid to_client_proc)
+{
+	int			current_server_encoding;
+	ConvProcInfo *convinfo;
+	ListCell   *lc;
+
+	if (!PG_VALID_FE_ENCODING(encoding))
+		return -1;
+
+	current_server_encoding = GetDatabaseEncoding();
+
+	if (current_server_encoding == encoding ||
+		current_server_encoding == PG_SQL_ASCII ||
+		encoding == PG_SQL_ASCII)
+		return 0;
+
+	/* the entry SetClientEncoding() would take: usually the backend's own */
+	foreach(lc, ConvProcList)
+	{
+		convinfo = (ConvProcInfo *) lfirst(lc);
+		if (convinfo->s_encoding == current_server_encoding &&
+			convinfo->c_encoding == encoding)
+		{
+			if (convinfo->to_server_info.fn_oid == to_server_proc &&
+				convinfo->to_client_info.fn_oid == to_client_proc)
+				return 0;
+			break;
+		}
+	}
+
+	if (!IsTransactionState() ||
+		!SearchSysCacheExists1(PROCOID, ObjectIdGetDatum(to_server_proc)) ||
+		!SearchSysCacheExists1(PROCOID, ObjectIdGetDatum(to_client_proc)))
+		return -1;
+
+	prepare_conversion_procs(current_server_encoding, encoding,
+							 to_server_proc, to_client_proc, true);
+
+	return 0;
+}
+
+/*
+ * Native Pooler: drops the entries a session set up or brought, as it leaves
+ * the backend.  Its own entries stay, so that the reset of its client_encoding
+ * that follows finds them; until then the pointers name its own entry for the
+ * encoding in effect, or nothing.
+ */
+void
+polar_forget_session_client_encoding_procs(void)
+{
+	ListCell   *lc;
+	bool		in_use = false;
+
+	foreach(lc, ConvProcList)
+	{
+		ConvProcInfo *convinfo = (ConvProcInfo *) lfirst(lc);
+
+		if (!convinfo->polar_session_entry)
+			continue;
+		if (ToServerConvProc == &convinfo->to_server_info)
+			in_use = true;
+		ConvProcList = foreach_delete_current(ConvProcList, lc);
+		pfree(convinfo);
+	}
+
+	if (!in_use)
+		return;
+
+	ToServerConvProc = NULL;
+	ToClientConvProc = NULL;
+	foreach(lc, ConvProcList)
+	{
+		ConvProcInfo *convinfo = (ConvProcInfo *) lfirst(lc);
+
+		if (convinfo->s_encoding == GetDatabaseEncoding() &&
+			convinfo->c_encoding == ClientEncoding->encoding)
+		{
+			ToServerConvProc = &convinfo->to_server_info;
+			ToClientConvProc = &convinfo->to_client_info;
+			break;
+		}
+	}
+}
+
+/*
  * Set the active client encoding and set up the conversion-function pointers.
  * PrepareClientEncoding should have been called previously for this encoding.
  *
@@ -246,6 +382,7 @@ SetClientEncoding(int encoding)
 {
 	int			current_server_encoding;
 	bool		found;
+	bool		session_entry = false;
 	ListCell   *lc;
 
 	if (!PG_VALID_FE_ENCODING(encoding))
@@ -293,14 +430,16 @@ SetClientEncoding(int encoding)
 				ClientEncoding = &pg_enc2name_tbl[encoding];
 				ToServerConvProc = &convinfo->to_server_info;
 				ToClientConvProc = &convinfo->to_client_info;
+				session_entry = convinfo->polar_session_entry;
 				found = true;
 			}
-			else
+			else if (convinfo->polar_session_entry == session_entry)
 			{
 				/* Duplicate entry, release it */
 				ConvProcList = foreach_delete_current(ConvProcList, lc);
 				pfree(convinfo);
 			}
+			/* a backend's own entry outlives a session's in front of it */
 		}
 	}
 
@@ -322,6 +461,7 @@ InitializeClientEncoding(void)
 	Assert(!backend_startup_complete);
 	backend_startup_complete = true;
 
+	polar_applying_backend_settings = true;
 	if (PrepareClientEncoding(pending_client_encoding) < 0 ||
 		SetClientEncoding(pending_client_encoding) < 0)
 	{
@@ -335,6 +475,7 @@ InitializeClientEncoding(void)
 						pg_enc2name_tbl[pending_client_encoding].name,
 						GetDatabaseEncodingName())));
 	}
+	polar_applying_backend_settings = false;
 
 	/*
 	 * Also look up the UTF8-to-server conversion function if needed.  Since

@@ -120,6 +120,7 @@ typedef struct CreateDBRelInfo
 static void createdb_failure_callback(int code, Datum arg);
 static void movedb(const char *dbname, const char *tblspcname);
 static void movedb_failure_callback(int code, Datum arg);
+static void polar_reopen_db_backends_callback(int code, Datum arg);
 static bool get_db_info(const char *name, LOCKMODE lockmode,
 						Oid *dbIdP, Oid *ownerIdP,
 						int *encodingP, bool *dbIsTemplateP, bool *dbAllowConnP, bool *dbHasLoginEvtP,
@@ -1693,6 +1694,7 @@ dropdb(const char *dbname, bool missing_ok, bool force)
 	int			nslots,
 				nslots_active;
 	int			nsubscriptions;
+	Datum		reopen_arg = ObjectIdGetDatum(InvalidOid);
 
 	/*
 	 * Look up the target database's OID, and get exclusive lock on it. We
@@ -1750,58 +1752,79 @@ dropdb(const char *dbname, bool missing_ok, bool force)
 				 errmsg("cannot drop the currently open database")));
 
 	/*
-	 * Check whether there are active logical slots that refer to the
-	 * to-be-dropped database. The database lock we are holding prevents the
-	 * creation of new slots using the database or existing slots becoming
-	 * active.
-	 */
-	(void) ReplicationSlotsCountDBSlots(db_id, &nslots, &nslots_active);
-	if (nslots_active)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_IN_USE),
-				 errmsg("database \"%s\" is used by an active logical replication slot",
-						dbname),
-				 errdetail_plural("There is %d active slot.",
-								  "There are %d active slots.",
-								  nslots_active, nslots_active)));
-	}
-
-	/*
-	 * Check if there are subscriptions defined in the target database.
-	 *
-	 * We can't drop them automatically because they might be holding
-	 * resources in other databases/instances.
-	 */
-	if ((nsubscriptions = CountDBSubscriptions(db_id)) > 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_IN_USE),
-				 errmsg("database \"%s\" is being used by logical replication subscription",
-						dbname),
-				 errdetail_plural("There is %d subscription.",
-								  "There are %d subscriptions.",
-								  nsubscriptions, nsubscriptions)));
-
-
-	/*
-	 * Attempt to terminate all existing connections to the target database if
-	 * the user has requested to do so.
+	 * The lock keeps new backends out of the database, but not a session that
+	 * starts on a pooled backend already in it.  Stop those now, not after
+	 * the checks below, and let them go again if the command fails anywhere
+	 * before the drop, by ERROR or FATAL: nothing is terminated before the
+	 * checks have passed, and nothing stays marked after a drop that did not
+	 * happen.
 	 */
 	if (force)
-		TerminateOtherDBBackends(db_id);
+	{
+		polar_close_db_backends(db_id);
+		reopen_arg = ObjectIdGetDatum(db_id);
+	}
 
-	/*
-	 * Check for other backends in the target database.  (Because we hold the
-	 * database lock, no new ones can start after this.)
-	 *
-	 * As in CREATE DATABASE, check this after other error conditions.
-	 */
-	if (CountOtherDBBackends(db_id, &notherbackends, &npreparedxacts))
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_IN_USE),
-				 errmsg("database \"%s\" is being accessed by other users",
-						dbname),
-				 errdetail_busy_db(notherbackends, npreparedxacts)));
+	PG_ENSURE_ERROR_CLEANUP(polar_reopen_db_backends_callback, reopen_arg);
+	{
+		/*
+		 * Check whether there are active logical slots that refer to the
+		 * to-be-dropped database. The database lock we are holding prevents
+		 * the creation of new slots using the database or existing slots
+		 * becoming active.
+		 */
+		(void) ReplicationSlotsCountDBSlots(db_id, &nslots, &nslots_active);
+		if (nslots_active)
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_IN_USE),
+					 errmsg("database \"%s\" is used by an active logical replication slot",
+							dbname),
+					 errdetail_plural("There is %d active slot.",
+									  "There are %d active slots.",
+									  nslots_active, nslots_active)));
+		}
+
+		/*
+		 * Check if there are subscriptions defined in the target database.
+		 *
+		 * We can't drop them automatically because they might be holding
+		 * resources in other databases/instances.
+		 */
+		if ((nsubscriptions = CountDBSubscriptions(db_id)) > 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_IN_USE),
+					 errmsg("database \"%s\" is being used by logical replication subscription",
+							dbname),
+					 errdetail_plural("There is %d subscription.",
+									  "There are %d subscriptions.",
+									  nsubscriptions, nsubscriptions)));
+
+		/*
+		 * Attempt to terminate all existing connections to the target
+		 * database if the user has requested to do so.
+		 */
+		if (force)
+			TerminateOtherDBBackends(db_id);
+
+		/*
+		 * Check for other backends in the target database.  (Because we hold
+		 * the database lock, no new ones can start after this.)
+		 *
+		 * Except a session on a pooled backend already in the database, which
+		 * takes no lock.  CountOtherDBBackends() succeeds only once no such
+		 * backend is left.
+		 *
+		 * As in CREATE DATABASE, check this after other error conditions.
+		 */
+		if (CountOtherDBBackends(db_id, &notherbackends, &npreparedxacts))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_IN_USE),
+					 errmsg("database \"%s\" is being accessed by other users",
+							dbname),
+					 errdetail_busy_db(notherbackends, npreparedxacts)));
+	}
+	PG_END_ENSURE_ERROR_CLEANUP(polar_reopen_db_backends_callback, reopen_arg);
 
 	/*
 	 * Delete any comments or security labels associated with the database.
@@ -1915,6 +1938,19 @@ dropdb(const char *dbname, bool missing_ok, bool force)
 	 * according to pg_database, which is not good.
 	 */
 	ForceSyncCommit();
+}
+
+/*
+ * Error cleanup callback for dropdb: a FORCE that fails, or dies, after
+ * marking the database's pooled backends closing lets them go again.
+ */
+static void
+polar_reopen_db_backends_callback(int code, Datum arg)
+{
+	Oid			db_id = DatumGetObjectId(arg);
+
+	if (OidIsValid(db_id))
+		polar_reopen_db_backends(db_id);
 }
 
 
@@ -2117,6 +2153,10 @@ movedb(const char *dbname, const char *tblspcname)
 	/*
 	 * Check for other backends in the target database.  (Because we hold the
 	 * database lock, no new ones can start after this.)
+	 *
+	 * Except a session on a pooled backend already in the database, which
+	 * takes no lock.  CountOtherDBBackends() succeeds only once no such
+	 * backend is left.
 	 *
 	 * As in CREATE DATABASE, check this after other error conditions.
 	 */

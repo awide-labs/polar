@@ -33,6 +33,9 @@
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
+
 /*
  * Hooks for function calls
  */
@@ -391,6 +394,9 @@ fmgr_info_C_lang(Oid functionId, FmgrInfo *finfo, HeapTuple procedureTuple)
 
 		/* Cache the addresses for later calls */
 		record_C_func(procedureTuple, user_fn, inforec);
+
+		/* Rechecked before each command */
+		polar_np_note_resolved_library(probinstring);
 
 		pfree(prosrcstring);
 		pfree(probinstring);

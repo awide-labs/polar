@@ -34,4 +34,5 @@ typedef char *(*auth_password_hook_typ) (char *input);
 /* Default LDAP password mutator hook, can be overridden by a shared library */
 extern PGDLLIMPORT auth_password_hook_typ ldap_password_hook;
 
+extern void polar_session_client_authentication(Port *port);
 #endif							/* AUTH_H */

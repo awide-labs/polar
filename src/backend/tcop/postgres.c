@@ -35,12 +35,15 @@
 #include "access/parallel.h"
 #include "access/printtup.h"
 #include "access/xact.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
+#include "catalog/namespace.h"
 #include "commands/async.h"
 #include "commands/event_trigger.h"
 #include "commands/prepare.h"
 #include "common/pg_prng.h"
 #include "jit/jit.h"
+#include "libpq/auth.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
 #include "libpq/pqsignal.h"
@@ -75,6 +78,8 @@
 #include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
+#include "utils/acl.h"
+#include "utils/builtins.h"
 #include "utils/guc_hooks.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
@@ -90,6 +95,8 @@
 #include "catalog/namespace.h"
 #include "libpq/polar_network_stats.h"
 #include "postmaster/syslogger.h"
+#include "storage/polar_session_context.h"
+#include "utils/faultinjector.h"
 
 /* ----------------
  *		global variables
@@ -172,8 +179,12 @@ static bool ignore_till_sync = false;
  * If an unnamed prepared statement exists, it's stored here.
  * We keep it separate from the hashtable kept by commands/prepare.c
  * in order to reduce overhead for short-lived queries.
+ *
+ * Native Pooler: the session holds it.  It stays in the memory of the backend
+ * that parsed it until that backend leaves the session, which moves it into
+ * session memory for the next one (polar_move_unnamed_stmt()).
  */
-static CachedPlanSource *unnamed_stmt_psrc = NULL;
+#define unnamed_stmt_psrc	POLAR_SESSION(unnamed_stmt_psrc)
 
 /* assorted command-line switches */
 static const char *userDoption = NULL;	/* -D switch */
@@ -217,9 +228,6 @@ static void log_disconnections(int code, Datum arg);
 static void enable_statement_timeout(void);
 static void disable_statement_timeout(void);
 
-/* POLAR: for sigusr2 */
-static void polar_procsignal_sigusr2_handler(SIGNAL_ARGS);
-
 /* POLAR */
 static bool polar_stmt_type_needs_mask(NodeTag tag);
 static char *polar_get_errmsg_params(ParamListInfo params);
@@ -257,6 +265,9 @@ valgrind_report_error_query(const char *query)
 #define valgrind_report_error_query(query) ((void) 0)
 #endif							/* USE_VALGRIND */
 
+
+static MemoryContext polar_unnamed_stmt_context(void);
+static void polar_move_unnamed_stmt(void);
 
 /* ----------------------------------------------------------------
  *		routines to obtain user input
@@ -446,6 +457,7 @@ SocketBackend(StringInfo inBuf)
 			break;
 
 		case PqMsg_Terminate:
+		case 'Y':				/* POLAR: Native Pooler */
 			maxmsglen = PQ_SMALL_MESSAGE_LIMIT;
 			doing_extended_query_message = false;
 			ignore_till_sync = false;
@@ -1517,6 +1529,7 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	List	   *querytree_list;
 	CachedPlanSource *psrc;
 	bool		is_named;
+	MemoryContext raw_context = NULL;
 	bool		save_log_statement_stats = log_statement_stats;
 	char		msec_str[32];
 
@@ -1568,11 +1581,16 @@ exec_parse_message(const char *query_string,	/* string to execute */
 	{
 		/* Unnamed prepared statement --- release any prior unnamed stmt */
 		drop_unnamed_stmt();
+		/* Native Pooler: the raw parse tree goes where the move will copy to */
+		if (POLAR_NP_NOT_DEDICATED())
+		{
+			raw_context = polar_unnamed_stmt_context();
+			MemoryContextReset(raw_context);
+		}
 		/* Create context for parsing */
-		unnamed_stmt_context =
-			AllocSetContextCreate(MessageContext,
-								  "unnamed prepared statement",
-								  ALLOCSET_DEFAULT_SIZES);
+		unnamed_stmt_context = AllocSetContextCreateExtended(MessageContext,
+															 "unnamed prepared statement",
+															 ALLOCSET_DEFAULT_SIZES);
 		oldcontext = MemoryContextSwitchTo(unnamed_stmt_context);
 	}
 
@@ -1619,7 +1637,9 @@ exec_parse_message(const char *query_string,	/* string to execute */
 		 * needs to see the unmodified raw parse tree.
 		 */
 		psrc = CreateCachedPlan(raw_parse_tree, query_string,
-								CreateCommandTag(raw_parse_tree->stmt));
+								CreateCommandTag(raw_parse_tree->stmt),
+								POLAR_NP_NOT_DEDICATED() && is_named,
+								raw_context);
 
 		/*
 		 * Set up a snapshot if parse analysis will need one.
@@ -1650,7 +1670,9 @@ exec_parse_message(const char *query_string,	/* string to execute */
 		/* Empty input string.  This is legal. */
 		raw_parse_tree = NULL;
 		psrc = CreateCachedPlan(raw_parse_tree, query_string,
-								CMDTAG_UNKNOWN);
+								CMDTAG_UNKNOWN,
+								POLAR_NP_NOT_DEDICATED() && is_named,
+								raw_context);
 		querytree_list = NIL;
 	}
 
@@ -3121,6 +3143,44 @@ drop_unnamed_stmt(void)
 	}
 }
 
+/*
+ * Native Pooler: the next backend must find the unnamed statement as Parse
+ * left it, not parse its text again under other settings.  It goes into a
+ * context the session keeps: the raw parse tree at Parse, the rest when the
+ * backend leaves.  Each unnamed Parse resets it, so a statement that fits the
+ * first block takes none of the shared allocator's locks.
+ */
+#define POLAR_UNNAMED_STMT_CONTEXT_SIZE	(16 * 1024)
+
+static MemoryContext
+polar_unnamed_stmt_context(void)
+{
+	if (POLAR_SESSION(unnamed_stmt_context) == NULL)
+		POLAR_SESSION(unnamed_stmt_context) =
+			polar_session_alloc_set_context_create(polar_session()->memory_context,
+												   TopMemoryContext,
+												   "unnamed prepared statement",
+												   POLAR_UNNAMED_STMT_CONTEXT_SIZE,
+												   ALLOCSET_DEFAULT_INITSIZE,
+												   ALLOCSET_DEFAULT_MAXSIZE);
+	return POLAR_SESSION(unnamed_stmt_context);
+}
+
+static void
+polar_move_unnamed_stmt(void)
+{
+	CachedPlanSource *psrc = unnamed_stmt_psrc;
+	CachedPlanSource *copy;
+
+	if (psrc == NULL || psrc->polar_on_session_context)
+		return;
+
+	copy = CopyCachedPlan(psrc, polar_unnamed_stmt_context());
+	SaveCachedPlan(copy);
+	unnamed_stmt_psrc = copy;
+	DropCachedPlan(psrc);
+}
+
 
 /* --------------------------------
  *		signal handler routines used in PostgresMain()
@@ -3534,6 +3594,7 @@ ProcessInterrupts(void)
 		ProcDiePending = false;
 		QueryCancelPending = false; /* ProcDie trumps QueryCancel */
 		LockErrorCleanup();
+		SIMPLE_FAULT_INJECTOR("polar_proc_die_processing");
 		/* As in quickdie, don't risk sending to client during auth */
 		if (ClientAuthInProgress && whereToSendOutput == DestRemote)
 			whereToSendOutput = DestNone;
@@ -3772,7 +3833,7 @@ ProcessInterrupts(void)
 	{
 
 		MemoryContextDumpPending = false;
-		polar_monitor_hook(POLAR_CHECK_SIGNAL_MCTX);
+		polar_monitor_hook(POLAR_CHECK_SIGNAL_MCTX, NULL);
 	}
 
 	if (polar_enable_track_network_stat)
@@ -4885,6 +4946,7 @@ PostgresMain(const char *dbname, const char *username)
 	{
 		int			firstchar;
 		StringInfoData input_message;
+		bool		session_unrestored = false;
 
 		/*
 		 * At top of loop, reset extended-query-message flag, so that any
@@ -4913,6 +4975,13 @@ PostgresMain(const char *dbname, const char *username)
 		 * not preventing advance of global xmin while we wait for the client.
 		 */
 		InvalidateCatalogSnapshotConditionally();
+
+		/* POLAR: Native Pooler - increment command count */
+		if (POLAR_NATIVE_POOLER_RUNNING())
+		{
+			pg_atomic_fetch_add_u64(&polar_session()->finished_command_count, 1);
+		}
+		/* POLAR end */
 
 		/*
 		 * (1) If we've reached idle state, tell the frontend we're ready for
@@ -5013,8 +5082,26 @@ PostgresMain(const char *dbname, const char *username)
 				}
 			}
 
-			/* Report any recently-changed GUC options */
+			/*
+			 * Report any recently-changed GUC options.  Before leaving the
+			 * session, which resets its settings.
+			 */
 			ReportChangedGUCOptions();
+
+			if (polar_need_switch_session())
+			{
+				/* POLAR: Native Pooler */
+				if (IS_POLAR_SESSION_SHARED())
+					polar_move_unnamed_stmt();
+				/* the move can dedicate the backend, which then stays */
+				if (polar_need_switch_session())
+				{
+					polar_switch_to_session(polar_private_session);
+					pg_write_barrier();
+					SIMPLE_FAULT_INJECTOR("polar_np_left_session");
+				}
+				/* POLAR end */
+			}
 
 			ReadyForQuery(whereToSendOutput);
 			send_ready_for_query = false;
@@ -5032,6 +5119,29 @@ PostgresMain(const char *dbname, const char *username)
 		 * (3) read a command (loop blocks here)
 		 */
 		firstchar = ReadCommand(&input_message);
+
+		/* POLAR: Native Pooler - switch session after reading command */
+		if (polar_need_switch_session())
+		{
+			/*
+			 * barrier keep order between ReadCommand and reading
+			 * polar_shared_session
+			 */
+			pg_read_barrier();
+			/* a session left behind holds its entry in its own memory */
+			Assert(unnamed_stmt_psrc == NULL || !IS_POLAR_SESSION_SHARED() ||
+				   unnamed_stmt_psrc->polar_on_session_context ||
+				   polar_current_session == MyProc->polar_shared_session);
+			if (MyProc->polar_shared_session == NULL)
+				polar_switch_to_session(polar_private_session);
+			else if (!polar_switch_to_session(MyProc->polar_shared_session))
+			{
+				/* drop the command, and end the session as Terminate does */
+				session_unrestored = true;
+				firstchar = 'X';
+			}
+		}
+		/* POLAR end */
 
 		/*
 		 * (4) turn off the idle-in-transaction and idle-session timeouts if
@@ -5068,11 +5178,28 @@ PostgresMain(const char *dbname, const char *username)
 		 * (6) check for any other interesting events that happened while we
 		 * slept.
 		 */
-		if (ConfigReloadPending)
+		if (ConfigReloadPending ||
+			(POLAR_NATIVE_POOLER_RUNNING() && polar_session_info()->m_ConfigReloadPending))
 		{
+			polar_session_info()->m_ConfigReloadPending = false;
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
+
+			/*
+			 * Native Pooler. Keep parsed_hba_context, parsed_hba_lines,
+			 * parsed_ident_context, parsed_ident_lines existing and updated
+			 * on shared backend.
+			 */
+			if (POLAR_NATIVE_POOLER_RUNNING())
+			{
+				load_hba();
+				load_ident();
+			}
+			/* POLAR end */
 		}
+
+		/* Recheck resolved libraries after the reload above */
+		polar_np_recheck_resolved_libraries();
 
 		/*
 		 * (7) process the command.  But ignore it if we're skipping till
@@ -5383,6 +5510,148 @@ PostgresMain(const char *dbname, const char *username)
 				/* FALLTHROUGH */
 
 			case PqMsg_Terminate:
+				if (firstchar == PqMsg_Terminate &&
+					IS_POLAR_SESSION_SHARED())
+				{
+					PolarSessionContext *current_session = polar_session();
+
+					SIMPLE_FAULT_INJECTOR("polar_np_session_closing");
+
+					/* recovery backend state to idle */
+					AbortOutOfAnyTransaction();
+					if (polar_session_has_temp_namespace(polar_session()))
+					{
+						/*
+						 * Remove all temp tables from the temporary
+						 * namespace.
+						 *
+						 * The deletion reaches catalogs with toastable
+						 * columns, which insist on an active snapshot, so
+						 * this has to set one up the same way
+						 * RemoveTempRelationsCallback() does.
+						 */
+						StartTransactionCommand();
+						PushActiveSnapshot(GetTransactionSnapshot());
+						ResetTempTableNamespace();
+						PopActiveSnapshot();
+						CommitTransactionCommand();
+					}
+					/* we don't send_ready_for_query. update process display */
+					if (IsAbortedTransactionBlockState())
+					{
+						set_ps_display("idle in transaction (aborted)");
+						pgstat_report_activity(STATE_IDLEINTRANSACTION_ABORTED, NULL);
+
+						/* Start the idle-in-transaction timer */
+						if (IdleInTransactionSessionTimeout > 0
+							&& (IdleInTransactionSessionTimeout < TransactionTimeout || TransactionTimeout == 0))
+						{
+							idle_in_transaction_timeout_enabled = true;
+							enable_timeout_after(IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+												 IdleInTransactionSessionTimeout);
+						}
+					}
+					else if (IsTransactionOrTransactionBlock())
+					{
+						set_ps_display("idle in transaction");
+						pgstat_report_activity(STATE_IDLEINTRANSACTION, NULL);
+
+						/* Start the idle-in-transaction timer */
+						if (IdleInTransactionSessionTimeout > 0
+							&& (IdleInTransactionSessionTimeout < TransactionTimeout || TransactionTimeout == 0))
+						{
+							idle_in_transaction_timeout_enabled = true;
+							enable_timeout_after(IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+												 IdleInTransactionSessionTimeout);
+						}
+					}
+					else
+					{
+						long		stats_timeout;
+
+						/*
+						 * Process incoming notifies (including
+						 * self-notifies), if any, and send relevant messages
+						 * to the client.  Doing it here helps ensure stable
+						 * behavior in tests: if any notifies were received
+						 * during the just-finished transaction, they'll be
+						 * seen by the client before ReadyForQuery is.
+						 */
+						if (notifyInterruptPending)
+							ProcessNotifyInterrupt(false);
+
+						/*
+						 * Check if we need to report stats. If
+						 * pgstat_report_stat() decides it's too soon to flush
+						 * out pending stats / lock contention prevented
+						 * reporting, it'll tell us when we should try to
+						 * report stats again (so that stats updates aren't
+						 * unduly delayed if the connection goes idle for a
+						 * long time). We only enable the timeout if we don't
+						 * already have a timeout in progress, because we
+						 * don't disable the timeout below.
+						 * enable_timeout_after() needs to determine the
+						 * current timestamp, which can have a negative
+						 * performance impact. That's OK because
+						 * pgstat_report_stat() won't have us wake up sooner
+						 * than a prior call.
+						 */
+						stats_timeout = pgstat_report_stat(false);
+						if (stats_timeout > 0)
+						{
+							if (!get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
+								enable_timeout_after(IDLE_STATS_UPDATE_TIMEOUT,
+													 stats_timeout);
+						}
+						else
+						{
+							/* all stats flushed, no need for the timeout */
+							if (get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
+								disable_timeout(IDLE_STATS_UPDATE_TIMEOUT, false);
+						}
+
+						set_ps_display("idle");
+						pgstat_report_activity(STATE_IDLE, NULL);
+
+						/* Start the idle-session timer */
+						if (IdleSessionTimeout > 0)
+						{
+							idle_session_timeout_enabled = true;
+							enable_timeout_after(IDLE_SESSION_TIMEOUT,
+												 IdleSessionTimeout);
+						}
+					}
+
+					/* before the session's private contexts go */
+					drop_unnamed_stmt();
+					if (POLAR_SESSION(unnamed_stmt_context))
+					{
+						MemoryContextDelete(POLAR_SESSION(unnamed_stmt_context));
+						POLAR_SESSION(unnamed_stmt_context) = NULL;
+					}
+					polar_delete_local_memory_context(polar_session()->memory_context);
+					current_session->will_close = 1;
+					polar_switch_to_session(polar_private_session);
+
+					/*
+					 * Close the session before answering 'X'.  The dispatcher
+					 * frees it once it has the 'X'.
+					 */
+					SpinLockAcquire(&current_session->holding_lock);
+					pg_atomic_write_u32(&current_session->status, PNPE_CLOSED);
+					SpinLockRelease(&current_session->holding_lock);
+
+					/*
+					 * The client's next commands may be in the socket
+					 * already.  Exit, which drops them unread.
+					 */
+					if (session_unrestored)
+						polar_session_guc_report_unrestored();
+
+					pq_putemptymessage('X');
+					pq_flush();
+					break;
+				}
 
 				/*
 				 * Reset whereToSendOutput to prevent ereport from attempting
@@ -5400,6 +5669,84 @@ PostgresMain(const char *dbname, const char *username)
 				 */
 				proc_exit(0);
 
+				/* POLAR: new added command used for by polar */
+			case 'Y':			/* describe */
+				{
+					int			sub_type;
+
+					sub_type = pq_getmsgbyte(&input_message);
+					if (sub_type == 'A' &&
+						IS_POLAR_SESSION_SHARED())
+					{
+						char		remote_ps_data[NI_MAXHOST];
+						bool		use_local_resource;
+
+						ELOG_PNP(DEBUG5, "polar native pooler process Y cmd");
+
+						/*
+						 * native pooler, shared session init, only sended by
+						 * dispatcher
+						 */
+						/* auth */
+						if (!polar_private_session->info->is_inited)
+						{
+							MyProcPort->polar_startup_gucs_hash = polar_session_info()->client_port->polar_startup_gucs_hash;
+							if (polar_session_info()->client_port->remote_port[0] == '\0')
+								snprintf(remote_ps_data, sizeof(remote_ps_data), "%s",
+										 polar_session_info()->client_port->remote_host);
+							else
+								snprintf(remote_ps_data, sizeof(remote_ps_data), "%s(%s)",
+										 polar_session_info()->client_port->remote_host,
+										 polar_session_info()->client_port->remote_port);
+						}
+
+						pq_getmsgend(&input_message);
+						StartTransactionCommand();
+						(void) GetTransactionSnapshot();
+
+						use_local_resource = (CurrentResourceOwner == NULL);
+						if (use_local_resource)
+							CurrentResourceOwner = ResourceOwnerCreate(NULL, "session_info_init");
+
+						if (object_aclcheck(DatabaseRelationId, MyDatabaseId, GetUserId(),
+											ACL_CONNECT) != ACLCHECK_OK)
+							ereport(FATAL,
+									(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+									 errmsg("permission denied for database \"%s\"",
+											polar_session_info()->client_port->database_name),
+									 errdetail("User does not have CONNECT privilege.")));
+
+						if (use_local_resource)
+						{
+							ResourceOwnerRelease(CurrentResourceOwner,
+												 RESOURCE_RELEASE_BEFORE_LOCKS,
+												 false, true);
+							CurrentResourceOwner = NULL;
+						}
+
+						polar_session_client_authentication(polar_session_info()->client_port);
+						/* process startup guc */
+						polar_process_startup_options(polar_session_info()->client_port, superuser());
+						CommitTransactionCommand();
+						BeginReportingGUCOptions();
+
+						if (!polar_private_session->info->is_inited)
+						{
+							polar_np_init_ps_display(MyProcPort->user_name,
+													 MyProcPort->database_name,
+													 MyProcPort->polar_startup_gucs_hash, remote_ps_data,
+													 update_process_title ? "idle" : "");
+							polar_private_session->info->is_inited = true;
+						}
+						polar_session_info()->is_inited = true;
+						send_ready_for_query = true;
+					}
+					else
+						goto polar_default_label;
+				}
+				break;
+				/* POLAR end */
+
 			case PqMsg_CopyData:
 			case PqMsg_CopyDone:
 			case PqMsg_CopyFail:
@@ -5412,6 +5759,7 @@ PostgresMain(const char *dbname, const char *username)
 				break;
 
 			default:
+		polar_default_label:
 				ereport(FATAL,
 						(errcode(ERRCODE_PROTOCOL_VIOLATION),
 						 errmsg("invalid frontend message type %d",

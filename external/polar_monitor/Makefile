@@ -12,6 +12,8 @@ OBJS += polar_monitor_rsc.o
 OBJS += polar_monitor_xlogbuf.o
 OBJS += polar_monitor_wal_buffer.o
 OBJS += polar_monitor_walsnd.o
+OBJS += polar_monitor_native_pooler.o
+OBJS += polar_monitor_dsa.o
 
 EXTENSION = polar_monitor
 DATA = polar_monitor--1.0.sql \
@@ -19,7 +21,8 @@ DATA = polar_monitor--1.0.sql \
 	polar_monitor--1.1--1.2.sql \
 	polar_monitor--1.2--1.3.sql \
 	polar_monitor--1.3--1.4.sql \
-	polar_monitor--1.4--1.5.sql
+	polar_monitor--1.4--1.5.sql \
+	polar_monitor--1.5--1.6.sql
 PGFILEDESC = "polar_monitor - monitoring of PolarDB information in real-time"
 REGRESS = polar_monitor polar_node_metrics
 POLAR_NO_EXTENSION_USER = 1

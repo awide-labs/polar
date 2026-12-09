@@ -1,0 +1,4 @@
+comment = 'Test code for Native Pooler session memory'
+default_version = '1.0'
+module_pathname = '$libdir/test_polar_np_memory'
+relocatable = true

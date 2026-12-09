@@ -27,6 +27,9 @@
 #include "storage/polar_lock_stats.h"
 #include "utils/guc.h"
 
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
+
 /* lwlock stat summary for local backend */
 polar_lwlock_stat polar_lwlock_stat_local_summary;
 

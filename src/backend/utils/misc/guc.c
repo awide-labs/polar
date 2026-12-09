@@ -54,7 +54,15 @@
 /* POLAR */
 #include "commands/tablecmds.h"
 #include "common/username.h"
+#include "mb/pg_wchar.h"
+#include "postmaster/polar_dispatcher.h"
 #include "storage/polar_fd.h"
+#include "storage/polar_session_context.h"
+#include "storage/proc.h"
+#include "utils/guc_hooks.h"
+#include "utils/memutils_memorychunk.h"
+#include "utils/snapmgr.h"
+#include "utils/varlena.h"
 
 
 #define CONFIG_FILENAME "postgresql.conf"
@@ -189,6 +197,111 @@ static const unit_conversion time_unit_conversion_table[] =
 	{""}						/* end of table marker */
 };
 
+typedef struct PolarSessionGUC
+{
+	dlist_node	node;
+	enum config_array_type array_type;
+	int			array_index;
+	union config_var_val val;
+	void	   *extra;
+	GucSource	source;
+	GucContext	scontext;
+} PolarSessionGUC;
+
+/* the setting polar_session_guc_restore() could not make again */
+static const char *polar_unrestored_guc = NULL;
+
+/* A GUC_REPORT value last sent to a shared session's client */
+typedef struct PolarReportedGUC
+{
+	dlist_node	node;
+	char	   *value;			/* points into name[] */
+	char		name[FLEXIBLE_ARRAY_MEMBER];
+} PolarReportedGUC;
+
+typedef struct PolarName
+{
+	int			id;
+	const char *name;
+} PolarName;
+
+typedef struct PolarNames
+{
+	int			count;
+	PolarName	cell[FLEXIBLE_ARRAY_MEMBER];
+} PolarNames;
+
+static PolarName polar_session_external_guc_bool_names_array[] =
+{
+#include "utils/polar_session_external_guc_bool_names.dat"
+};
+
+static PolarName polar_session_external_guc_int_names_array[] =
+{
+#include "utils/polar_session_external_guc_int_names.dat"
+};
+
+static PolarName polar_session_external_guc_real_names_array[] =
+{
+#include "utils/polar_session_external_guc_real_names.dat"
+};
+
+static PolarName polar_session_external_guc_string_names_array[] =
+{
+#include "utils/polar_session_external_guc_string_names.dat"
+};
+
+static PolarName polar_session_external_guc_enum_names_array[] =
+{
+#include "utils/polar_session_external_guc_enum_names.dat"
+};
+
+static PolarNames *polar_session_dedicated_guc_name_array;
+static PolarNames *polar_session_dedicated_extention_name_array;
+static PolarNames *polar_session_dedicated_dbuser_name_array;
+
+/*
+ * Libraries this process has resolved C functions from.  The type cache and
+ * others keep the FmgrInfo and never return to fmgr, so a list change has to
+ * be rechecked against these before each command.
+ */
+static List *polar_np_resolved_libraries = NIL;
+
+/* First of them on polar_np_dedicated_extension_names, or NULL */
+static const char *polar_np_listed_library = NULL;
+
+const int	polar_session_external_guc_bool_count = sizeof(polar_session_external_guc_bool_names_array) / sizeof(PolarName);
+const int	polar_session_external_guc_int_count = sizeof(polar_session_external_guc_int_names_array) / sizeof(PolarName);
+const int	polar_session_external_guc_real_count = sizeof(polar_session_external_guc_real_names_array) / sizeof(PolarName);
+const int	polar_session_external_guc_string_count = sizeof(polar_session_external_guc_string_names_array) / sizeof(PolarName);
+const int	polar_session_external_guc_enum_count = sizeof(polar_session_external_guc_enum_names_array) / sizeof(PolarName);
+
+static struct config_bool *ConfigureNamesBool_external[sizeof(polar_session_external_guc_bool_names_array) / sizeof(PolarName)] =
+{
+};
+static struct config_int *ConfigureNamesInt_external[sizeof(polar_session_external_guc_int_names_array) / sizeof(PolarName)] =
+{
+};
+static struct config_real *ConfigureNamesReal_external[sizeof(polar_session_external_guc_real_names_array) / sizeof(PolarName)] =
+{
+};
+static struct config_string *ConfigureNamesString_external[sizeof(polar_session_external_guc_string_names_array) / sizeof(PolarName)] =
+{
+};
+static struct config_enum *ConfigureNamesEnum_external[sizeof(polar_session_external_guc_enum_names_array) / sizeof(PolarName)] =
+{
+};
+
+static bool update_session_external_guc_index(struct config_generic *var);
+
+static bool polar_session_guc_need_save(struct config_generic *gconf);
+static void polar_session_guc_save(struct config_generic *gconf, config_var_value *prior_val);
+static bool polar_extension_listed(const char *name);
+static const char *polar_session_last_reported(const char *name);
+static void polar_session_set_last_reported(const char *name, const char *val);
+
+static void polar_native_pooler_guc_initialize(void);
+
 /*
  * To allow continued support of obsolete names for GUC variables, we apply
  * the following mappings to any unrecognized name.  Note that an old name
@@ -256,7 +369,7 @@ static slist_head guc_stack_list;	/* list of variables that have non-NULL
 static slist_head guc_report_list;	/* list of variables that have the
 									 * GUC_NEEDS_REPORT bit set in status */
 
-static bool reporting_enabled;	/* true to enable GUC_REPORT */
+#define reporting_enabled			POLAR_SESSION(reporting_enabled)
 
 static int	GUCNestLevel = 0;	/* 1 when in main transaction */
 
@@ -1060,7 +1173,12 @@ build_guc_variables(void)
 
 		/* Rather than requiring vartype to be filled in by hand, do this: */
 		conf->gen.vartype = PGC_BOOL;
+		conf->gen.polar_array_type = CAT_BOOL;
+		conf->gen.polar_array_index = i;
 		num_vars++;
+
+		if (conf->assign_hook != NULL && !is_session_dedicated_guc(&conf->gen))
+			ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", conf->gen.name);
 	}
 
 	for (i = 0; ConfigureNamesInt[i].gen.name; i++)
@@ -1068,7 +1186,12 @@ build_guc_variables(void)
 		struct config_int *conf = &ConfigureNamesInt[i];
 
 		conf->gen.vartype = PGC_INT;
+		conf->gen.polar_array_type = CAT_INT;
+		conf->gen.polar_array_index = i;
 		num_vars++;
+
+		if (conf->assign_hook != NULL && !is_session_dedicated_guc(&conf->gen))
+			ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", conf->gen.name);
 	}
 
 	for (i = 0; ConfigureNamesReal[i].gen.name; i++)
@@ -1076,7 +1199,12 @@ build_guc_variables(void)
 		struct config_real *conf = &ConfigureNamesReal[i];
 
 		conf->gen.vartype = PGC_REAL;
+		conf->gen.polar_array_type = CAT_REAL;
+		conf->gen.polar_array_index = i;
 		num_vars++;
+
+		if (conf->assign_hook != NULL && !is_session_dedicated_guc(&conf->gen))
+			ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", conf->gen.name);
 	}
 
 	for (i = 0; ConfigureNamesString[i].gen.name; i++)
@@ -1084,7 +1212,12 @@ build_guc_variables(void)
 		struct config_string *conf = &ConfigureNamesString[i];
 
 		conf->gen.vartype = PGC_STRING;
+		conf->gen.polar_array_type = CAT_STRING;
+		conf->gen.polar_array_index = i;
 		num_vars++;
+
+		if (conf->assign_hook != NULL && !is_session_dedicated_guc(&conf->gen))
+			ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", conf->gen.name);
 	}
 
 	for (i = 0; ConfigureNamesEnum[i].gen.name; i++)
@@ -1092,7 +1225,12 @@ build_guc_variables(void)
 		struct config_enum *conf = &ConfigureNamesEnum[i];
 
 		conf->gen.vartype = PGC_ENUM;
+		conf->gen.polar_array_type = CAT_ENUM;
+		conf->gen.polar_array_index = i;
 		num_vars++;
+
+		if (conf->assign_hook != NULL && !is_session_dedicated_guc(&conf->gen))
+			ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", conf->gen.name);
 	}
 
 	/*
@@ -1220,6 +1358,14 @@ add_guc_variable(struct config_generic *var, int elevel)
 	/* POLAR: parameter manage check flag */
 	polar_parameter_manage_check_flag(var);
 	/* POLAR end */
+
+	if (!(var->flags & GUC_CUSTOM_PLACEHOLDER))
+		update_session_external_guc_index(var);
+	else if (POLAR_NP_NOT_DEDICATED())
+	{
+		MyProc->polar_is_backend_dedicated = true;
+		elog(LOG, "polar native pooler set dedicated from custom variable '%s'", var->name);
+	}
 
 	return true;
 }
@@ -1707,6 +1853,8 @@ InitializeGUCOptions(void)
 	 * Create GUCMemoryContext and build hash table of all GUC variables.
 	 */
 	build_guc_variables();
+
+	polar_native_pooler_guc_initialize();
 
 	/*
 	 * Load all variables with their compiled-in defaults, and initialize
@@ -2500,7 +2648,10 @@ AtEOXact_GUC(bool isCommit, int nestLevel)
 				else if (stack->state == GUC_SET)
 				{
 					/* we keep the current active value */
-					discard_stack_value(gconf, &stack->prior);
+					if (polar_session_guc_need_save(gconf))
+						polar_session_guc_save(gconf, &stack->prior);
+					else
+						discard_stack_value(gconf, &stack->prior);
 				}
 				else			/* must be GUC_LOCAL */
 					restorePrior = true;
@@ -2799,6 +2950,13 @@ ReportChangedGUCOptions(void)
 		SetConfigOption("in_hot_standby", "false",
 						PGC_INTERNAL, PGC_S_OVERRIDE);
 
+	/*
+	 * Each backend does that once, for whichever session it serves then;
+	 * another session's client may still have "on".
+	 */
+	if (IS_POLAR_SESSION_SHARED())
+		ReportGUCOption(find_option("in_hot_standby", false, false, ERROR));
+
 	/* Transmit new values of interesting variables */
 	slist_foreach_modify(iter, &guc_report_list)
 	{
@@ -2822,9 +2980,14 @@ static void
 ReportGUCOption(struct config_generic *record)
 {
 	char	   *val = ShowGUCOption(record, false);
+	const char *last_reported = record->last_reported;
 
-	if (record->last_reported == NULL ||
-		strcmp(val, record->last_reported) != 0)
+	/* Kept in the session, which moves */
+	if (IS_POLAR_SESSION_SHARED())
+		last_reported = polar_session_last_reported(record->name);
+
+	if (last_reported == NULL ||
+		strcmp(val, last_reported) != 0)
 	{
 		StringInfoData msgbuf;
 
@@ -2838,8 +3001,13 @@ ReportGUCOption(struct config_generic *record)
 		 * we'll set last_reported to NULL and thereby possibly make a
 		 * duplicate report later.
 		 */
-		guc_free(record->last_reported);
-		record->last_reported = guc_strdup(LOG, val);
+		if (IS_POLAR_SESSION_SHARED())
+			polar_session_set_last_reported(record->name, val);
+		else
+		{
+			guc_free(record->last_reported);
+			record->last_reported = guc_strdup(LOG, val);
+		}
 	}
 
 	pfree(val);
@@ -3886,6 +4054,31 @@ set_config_with_handle(const char *name, config_handle *handle,
 		changeVal = false;
 	}
 
+	/* POLAR: Native Pooler */
+	if (POLAR_NP_NOT_DEDICATED() &&
+		changeVal &&
+		is_session_dedicated_guc(record))
+	{
+		MyProc->polar_is_backend_dedicated = true;
+		elog(LOG, "polar native pooler set dedicated from session private guc '%s'", record->name);
+	}
+
+	/*
+	 * A PGC_INTERNAL default is the server's, not the session's:
+	 * in_hot_standby going off after a promotion.
+	 */
+	if (POLAR_NP_NOT_DEDICATED() &&
+		makeDefault &&
+		record->context != PGC_INTERNAL &&
+		polar_current_session->info->is_inited &&
+		polar_private_session->info->is_inited &&
+		source >= PGC_S_GLOBAL)
+	{
+		MyProc->polar_is_backend_dedicated = true;
+		elog(LOG, "polar native pooler set dedicated from session makeDefault '%s'", record->name);
+		Assert(false);
+	}
+
 	/*
 	 * Evaluate value and set variable.
 	 */
@@ -4453,6 +4646,9 @@ set_config_with_handle(const char *name, config_handle *handle,
 #undef newval
 			}
 	}
+
+	ELOG_PNP(DEBUG1, "set_config_option name:'%s', value:'%s', context:%d, source:%d, action:%d, makeDefault:%d, changeVal:%d, is_reload:%d",
+			 name, value, context, source, action, makeDefault, changeVal, is_reload);
 
 	if (changeVal && (record->flags & GUC_REPORT) &&
 		!(record->status & GUC_NEEDS_REPORT))
@@ -5487,6 +5683,10 @@ DefineCustomBoolVariable(const char *name,
 	var->check_hook = check_hook;
 	var->assign_hook = assign_hook;
 	var->show_hook = show_hook;
+
+	if (var->assign_hook != NULL && !is_session_dedicated_guc(&var->gen))
+		ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", var->gen.name);
+
 	define_custom_variable(&var->gen);
 }
 
@@ -5517,6 +5717,10 @@ DefineCustomIntVariable(const char *name,
 	var->check_hook = check_hook;
 	var->assign_hook = assign_hook;
 	var->show_hook = show_hook;
+
+	if (var->assign_hook != NULL && !is_session_dedicated_guc(&var->gen))
+		ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", var->gen.name);
+
 	define_custom_variable(&var->gen);
 }
 
@@ -5547,6 +5751,10 @@ DefineCustomRealVariable(const char *name,
 	var->check_hook = check_hook;
 	var->assign_hook = assign_hook;
 	var->show_hook = show_hook;
+
+	if (var->assign_hook != NULL && !is_session_dedicated_guc(&var->gen))
+		ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", var->gen.name);
+
 	define_custom_variable(&var->gen);
 }
 
@@ -5572,6 +5780,10 @@ DefineCustomStringVariable(const char *name,
 	var->check_hook = check_hook;
 	var->assign_hook = assign_hook;
 	var->show_hook = show_hook;
+
+	if (var->assign_hook != NULL && !is_session_dedicated_guc(&var->gen))
+		ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", var->gen.name);
+
 	define_custom_variable(&var->gen);
 }
 
@@ -5600,6 +5812,10 @@ DefineCustomEnumVariable(const char *name,
 	var->check_hook = check_hook;
 	var->assign_hook = assign_hook;
 	var->show_hook = show_hook;
+
+	if (var->assign_hook != NULL && !is_session_dedicated_guc(&var->gen))
+		ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", var->gen.name);
+
 	define_custom_variable(&var->gen);
 }
 
@@ -7321,4 +7537,1145 @@ call_enum_check_hook(struct config_enum *conf, int *newval, void **extra,
 	}
 
 	return true;
+}
+
+/*
+ * POLAR:
+ * Calculate the crc of the entire file,
+ * return 0 if parsing the file fails.
+ */
+static int
+polar_name_compare(const void *a, const void *b)
+{
+	const PolarName *namea = (const PolarName *) a;
+	const PolarName *nameb = (const PolarName *) b;
+
+	return guc_name_compare(namea->name, nameb->name);
+}
+
+static bool
+update_session_external_guc_index(struct config_generic *var)
+{
+	static bool is_init = false;
+	const PolarName *session_external_guc_names_array = NULL;
+	int			session_external_guc_count = 0;
+	PolarName  *res;
+	PolarName	temp;
+
+	/* ordering guc_name_array alphabets */
+	if (!is_init)
+	{
+		pg_qsort(polar_session_external_guc_bool_names_array, polar_session_external_guc_bool_count,
+				 sizeof(PolarName), polar_name_compare);
+
+		pg_qsort(polar_session_external_guc_int_names_array, polar_session_external_guc_int_count,
+				 sizeof(PolarName), polar_name_compare);
+
+		pg_qsort(polar_session_external_guc_real_names_array, polar_session_external_guc_real_count,
+				 sizeof(PolarName), polar_name_compare);
+
+		pg_qsort(polar_session_external_guc_string_names_array, polar_session_external_guc_string_count,
+				 sizeof(PolarName), polar_name_compare);
+
+		pg_qsort(polar_session_external_guc_enum_names_array, polar_session_external_guc_enum_count,
+				 sizeof(PolarName), polar_name_compare);
+		is_init = true;
+	}
+
+	/* if the context is defined as internal postmaster sighup, skip it */
+	if (var->context <= PGC_SIGHUP || (var->flags & GUC_CUSTOM_PLACEHOLDER) != 0)
+		return false;
+
+	switch (var->vartype)
+	{
+		case PGC_BOOL:
+			session_external_guc_names_array = polar_session_external_guc_bool_names_array;
+			session_external_guc_count = polar_session_external_guc_bool_count;
+			break;
+		case PGC_INT:
+			session_external_guc_names_array = polar_session_external_guc_int_names_array;
+			session_external_guc_count = polar_session_external_guc_int_count;
+			break;
+		case PGC_REAL:
+			session_external_guc_names_array = polar_session_external_guc_real_names_array;
+			session_external_guc_count = polar_session_external_guc_real_count;
+			break;
+		case PGC_STRING:
+			session_external_guc_names_array = polar_session_external_guc_string_names_array;
+			session_external_guc_count = polar_session_external_guc_string_count;
+			break;
+		case PGC_ENUM:
+			session_external_guc_names_array = polar_session_external_guc_enum_names_array;
+			session_external_guc_count = polar_session_external_guc_enum_count;
+			break;
+		default:
+			Assert(false);
+	}
+	temp.id = -1;
+	temp.name = var->name;
+
+	res = (PolarName *) bsearch((void *) &temp,
+								(void *) session_external_guc_names_array,
+								session_external_guc_count,
+								sizeof(PolarName),
+								polar_name_compare);
+	if (!res)
+	{
+		if (POLAR_NP_NOT_DEDICATED())
+		{
+			MyProc->polar_is_backend_dedicated = true;
+			elog(LOG, "polar native pooler set dedicated from unknown extenal variable '%s'", var->name);
+		}
+		return false;
+	}
+
+	switch (var->vartype)
+	{
+		case PGC_BOOL:
+			var->polar_array_type = CAT_BOOL_EXTERNAL;
+			var->polar_array_index = res->id;
+			ConfigureNamesBool_external[res->id] = (struct config_bool *) var;
+			break;
+		case PGC_INT:
+			var->polar_array_type = CAT_INT_EXTERNAL;
+			var->polar_array_index = res->id;
+			ConfigureNamesInt_external[res->id] = (struct config_int *) var;
+			break;
+		case PGC_REAL:
+			var->polar_array_type = CAT_REAL_EXTERNAL;
+			var->polar_array_index = res->id;
+			ConfigureNamesReal_external[res->id] = (struct config_real *) var;
+			break;
+		case PGC_STRING:
+			var->polar_array_type = CAT_STRING_EXTERNAL;
+			var->polar_array_index = res->id;
+			ConfigureNamesString_external[res->id] = (struct config_string *) var;
+			break;
+		case PGC_ENUM:
+			var->polar_array_type = CAT_ENUM_EXTERNAL;
+			var->polar_array_index = res->id;
+			ConfigureNamesEnum_external[res->id] = (struct config_enum *) var;
+			break;
+		default:
+			Assert(false);
+	}
+
+	ELOG_PNP(DEBUG1, "update_session_external_guc_index '%s'", var->name);
+
+	return true;
+}
+
+/*
+ * -1 stays -1 until polar_np_shared_memory_shmem_size() resolves it.  After
+ * that, a reload has to give it the same value again, or the postmaster would
+ * see a change it can only make on restart.
+ */
+bool
+check_polar_np_shared_memory_size(int *newval, void **extra, GucSource source)
+{
+	if (*newval == -1 && polar_np_shared_memory_size != -1)
+		*newval = polar_np_choose_shared_memory_size();
+	return true;
+}
+
+bool
+polar_check_dedicated_names(char **newval, void **extra, GucSource source)
+{
+	char	   *rawstring;
+	List	   *elemlist;
+	ListCell   *l;
+	PolarNames *tmp_array;
+	Size		size;
+	char	   *names;
+	int			i = 0;
+
+	/* Need a modifiable copy of string */
+	rawstring = pstrdup(*newval);
+
+	/* Parse string into list of identifiers */
+	if (!SplitIdentifierString(rawstring, ',', &elemlist))
+	{
+		/* syntax error in list */
+		GUC_check_errdetail("List syntax is invalid.");
+		pfree(rawstring);
+		list_free(elemlist);
+		return false;
+	}
+
+	/*
+	 * The names follow the array in the same block: the GUC machinery frees a
+	 * replaced extra with a single guc_free().
+	 */
+	size = sizeof(PolarNames) + list_length(elemlist) * sizeof(PolarName);
+	foreach(l, elemlist)
+		size += strlen((char *) lfirst(l)) + 1;
+
+	tmp_array = guc_malloc(FATAL, size);
+	if (!tmp_array)
+		return false;
+
+	tmp_array->count = list_length(elemlist);
+	names = (char *) &tmp_array->cell[tmp_array->count];
+
+	foreach(l, elemlist)
+	{
+		char	   *tok = (char *) lfirst(l);
+		Size		len = strlen(tok) + 1;
+
+		tmp_array->cell[i].id = i;
+		tmp_array->cell[i].name = memcpy(names, tok, len);
+		names += len;
+
+		i++;
+	}
+
+	Assert(tmp_array->count == i);
+
+	pfree(rawstring);
+	list_free(elemlist);
+
+	*extra = tmp_array;
+	return true;
+}
+
+void
+polar_assign_dedicated_guc_names(const char *newval, void *extra)
+{
+	polar_session_dedicated_guc_name_array = (PolarNames *) extra;
+
+	pg_qsort(polar_session_dedicated_guc_name_array->cell,
+			 polar_session_dedicated_guc_name_array->count,
+			 sizeof(PolarName), polar_name_compare);
+}
+
+void
+polar_assign_dedicated_extension_names(const char *newval, void *extra)
+{
+	ListCell   *lc;
+
+	polar_session_dedicated_extention_name_array = (PolarNames *) extra;
+
+	pg_qsort(polar_session_dedicated_extention_name_array->cell,
+			 polar_session_dedicated_extention_name_array->count,
+			 sizeof(PolarName), polar_name_compare);
+
+	polar_np_listed_library = NULL;
+	foreach(lc, polar_np_resolved_libraries)
+	{
+		if (polar_extension_listed((const char *) lfirst(lc)))
+		{
+			polar_np_listed_library = (const char *) lfirst(lc);
+			break;
+		}
+	}
+}
+
+void
+polar_assign_dedicated_dbuser_names(const char *newval, void *extra)
+{
+	polar_session_dedicated_dbuser_name_array = (PolarNames *) extra;
+
+	pg_qsort(polar_session_dedicated_dbuser_name_array->cell,
+			 polar_session_dedicated_dbuser_name_array->count,
+			 sizeof(PolarName), polar_name_compare);
+}
+
+void
+polar_assign_native_pooler_enable(const bool newval, void *extra)
+{
+	if (!newval && POLAR_NP_NOT_DEDICATED())
+	{
+		MyProc->polar_is_backend_dedicated = true;
+		elog(LOG, "polar native pooler set dedicated from disable 'polar_enable_native_pooler'");
+	}
+}
+
+
+static void
+polar_native_pooler_guc_initialize(void)
+{
+	polar_session_dedicated_guc_name_array = guc_malloc(FATAL, sizeof(PolarNames));
+	polar_session_dedicated_guc_name_array->count = 0;
+
+	polar_session_dedicated_extention_name_array = guc_malloc(FATAL, sizeof(PolarNames));
+	polar_session_dedicated_extention_name_array->count = 0;
+
+	polar_session_dedicated_dbuser_name_array = guc_malloc(FATAL, sizeof(PolarNames));
+	polar_session_dedicated_dbuser_name_array->count = 0;
+}
+
+static bool
+polar_extension_listed(const char *name)
+{
+	PolarName	temp;
+
+	if (polar_session_dedicated_extention_name_array->count == 0)
+		return false;
+
+	temp.id = -1;
+	temp.name = name;
+
+	return bsearch((void *) &temp,
+				   (void *) polar_session_dedicated_extention_name_array->cell,
+				   polar_session_dedicated_extention_name_array->count,
+				   sizeof(PolarName),
+				   polar_name_compare) != NULL;
+}
+
+void
+polar_check_extention_dedicated(const char *extention_name)
+{
+	if (POLAR_NP_NOT_DEDICATED() && polar_extension_listed(extention_name))
+	{
+		MyProc->polar_is_backend_dedicated = true;
+		elog(LOG, "polar native pooler set dedicated from dedicated extention '%s'", extention_name);
+	}
+}
+
+void
+polar_np_note_resolved_library(const char *probin)
+{
+	ListCell   *lc;
+
+	foreach(lc, polar_np_resolved_libraries)
+	{
+		if (strcmp((const char *) lfirst(lc), probin) == 0)
+			break;
+	}
+
+	if (lc == NULL)
+	{
+		MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+		char	   *library = pstrdup(probin);
+
+		polar_np_resolved_libraries = lappend(polar_np_resolved_libraries,
+											  library);
+		MemoryContextSwitchTo(oldcxt);
+
+		if (polar_np_listed_library == NULL && polar_extension_listed(library))
+			polar_np_listed_library = library;
+	}
+
+	polar_check_extention_dedicated(probin);
+}
+
+void
+polar_np_recheck_resolved_libraries(void)
+{
+	if (polar_np_listed_library != NULL && POLAR_NP_NOT_DEDICATED())
+	{
+		MyProc->polar_is_backend_dedicated = true;
+		elog(LOG, "polar native pooler set dedicated from dedicated extention '%s'",
+			 polar_np_listed_library);
+	}
+}
+
+bool
+polar_check_dbuser_dedicated(const char *dbname, const char *username)
+{
+	if (dbname &&
+		username &&
+		polar_session_dedicated_dbuser_name_array->count > 0)
+	{
+		char		dbuser_name[2 * NAMEDATALEN];
+		int			i = 0;
+		PolarName	temp;
+
+		temp.id = -1;
+		temp.name = dbuser_name;
+		for (i = 0; i < 3; i++)
+		{
+			snprintf(dbuser_name, sizeof(dbuser_name), "%s/%s", (i == 1 ? "*" : dbname), (i == 0 ? "*" : username));
+			if ((PolarName *) bsearch((void *) &temp,
+									  (void *) polar_session_dedicated_dbuser_name_array->cell,
+									  polar_session_dedicated_dbuser_name_array->count,
+									  sizeof(PolarName),
+									  polar_name_compare))
+			{
+				elog(LOG, "polar native pooler set dedicated from dedicated dbuser '%s'", temp.name);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+polar_session_guc_need_save(struct config_generic *gconf)
+{
+	dlist_iter	iter;
+
+	if (!IS_POLAR_SESSION_SHARED())
+		return false;
+
+	if (!POLAR_NP_NOT_DEDICATED())
+		return false;
+
+	if (gconf->polar_array_type == 0)
+		return false;
+
+	if (polar_session_dedicated_guc_name_array->count > 0)
+	{
+		PolarName	temp;
+		PolarName  *res;
+
+		temp.id = -1;
+		temp.name = gconf->name;
+
+		res = (PolarName *) bsearch((void *) &temp,
+									(void *) polar_session_dedicated_guc_name_array->cell,
+									polar_session_dedicated_guc_name_array->count,
+									sizeof(PolarName),
+									polar_name_compare);
+		if (res)
+		{
+			if (POLAR_NP_NOT_DEDICATED())
+			{
+				MyProc->polar_is_backend_dedicated = true;
+				elog(LOG, "polar native pooler set dedicated from dedicated guc '%s'", gconf->name);
+			}
+			return false;
+		}
+	}
+
+	dlist_foreach(iter, &polar_session_info()->m_saved_guc_list)
+	{
+		PolarSessionGUC *sg = dlist_container(PolarSessionGUC, node, iter.cur);
+
+		if (sg != NULL &&
+			sg->array_type == gconf->polar_array_type &&
+			sg->array_index == gconf->polar_array_index)
+			/* already there */
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * Save changed variables after SET command.
+ * It's important to restore variables as we add them to the list.
+ */
+static void
+polar_session_guc_save(struct config_generic *gconf, config_var_value *prior_val)
+{
+	PolarSessionGUC *sg = NULL;
+
+	sg = MemoryContextAllocZero(polar_session()->memory_context, sizeof(PolarSessionGUC));
+	sg->array_type = gconf->polar_array_type;
+	sg->array_index = gconf->polar_array_index;
+
+	dlist_push_tail(&polar_session_info()->m_saved_guc_list, &sg->node);
+	polar_session_info()->saved_guc_count++;
+
+	ELOG_PNP(DEBUG1, "polar_session_guc_save session:%d, index:%d-%d, name:'%s'",
+			 polar_session()->session_id,
+			 sg->array_type, sg->array_index,
+			 gconf->name
+		);
+}
+
+/*
+ * Bytes a chunk can hold: a GUC extra is a chunk of GUCMemoryContext, a
+ * session's copy one of the session's context.  It may be more than was
+ * asked for, which only costs a few bytes copied along.
+ */
+static Size
+polar_session_guc_chunk_size(void *pointer)
+{
+	return GetMemoryChunkSpace(pointer) - sizeof(MemoryChunk);
+}
+
+/*
+ * Copies an extra into the session's context, or with dest_mctx NULL into
+ * GUCMemoryContext, where the GUC machinery frees it.
+ */
+static bool
+polar_session_guc_copy_extra(void **dest_extra, MemoryContext dest_mctx,
+							 void *source_extra)
+{
+	bool		ret = true;
+
+	if (source_extra)
+	{
+		const Size	source_size = polar_session_guc_chunk_size(source_extra);
+
+		if (*dest_extra != NULL)
+		{
+			/* do not need copy again */
+			const Size	dest_size = polar_session_guc_chunk_size(*dest_extra);
+
+			if (source_size == dest_size && memcmp(*dest_extra, source_extra, dest_size) == 0)
+			{
+				ELOG_PNP(DEBUG5, "polar_session_guc_copy_extra no need copy");
+				return ret;
+			}
+
+			if (dest_mctx != NULL)
+				pfree(*dest_extra);
+			else
+				guc_free(*dest_extra);
+			*dest_extra = NULL;
+		}
+		if (dest_mctx != NULL)
+			*dest_extra = MemoryContextAlloc(dest_mctx, source_size);
+		else
+			*dest_extra = guc_malloc(LOG, source_size);
+		if (*dest_extra != NULL)
+			memcpy(*dest_extra, source_extra, source_size);
+		else
+			ret = false;
+		ELOG_PNP(DEBUG5, "polar_session_guc_copy_extra need copy size %zu", source_size);
+	}
+	else
+	{
+		if (*dest_extra != NULL)
+		{
+			if (dest_mctx != NULL)
+				pfree(*dest_extra);
+			else
+				guc_free(*dest_extra);
+			*dest_extra = NULL;
+		}
+	}
+	return ret;
+}
+
+/* Like polar_session_guc_copy_extra(), for a string value */
+static bool
+polar_session_guc_copy_string(char **dest_str, MemoryContext dest_mctx, const char *source_str)
+{
+	bool		ret = true;
+	const Size	source_size = strlen(source_str) + 1;
+
+	if (*dest_str != NULL)
+	{
+		const Size	dest_size = strlen(*dest_str) + 1;
+
+		/* do not need copy again */
+		if (source_size == dest_size && memcmp(*dest_str, source_str, dest_size) == 0)
+		{
+			ELOG_PNP(DEBUG5, "polar_session_guc_copy_string no need copy");
+			return ret;
+		}
+
+		if (dest_mctx != NULL)
+			pfree(*dest_str);
+		else
+			guc_free(*dest_str);
+		*dest_str = NULL;
+	}
+	if (dest_mctx != NULL)
+		*dest_str = MemoryContextAlloc(dest_mctx, source_size);
+	else
+		*dest_str = guc_malloc(LOG, source_size);
+
+	if (*dest_str != NULL)
+		memcpy(*dest_str, source_str, source_size);
+	else
+		ret = false;
+
+	return ret;
+}
+
+static struct config_generic *
+get_config_from_array(const enum config_array_type polar_array_type, const int polar_array_index)
+{
+	struct config_generic *ret = NULL;
+
+	Assert(polar_array_index >= 0);
+	switch (polar_array_type)
+	{
+		case CAT_BOOL:
+			{
+				ret = &ConfigureNamesBool[polar_array_index].gen;
+				break;
+			}
+		case CAT_INT:
+			{
+				ret = &ConfigureNamesInt[polar_array_index].gen;
+				break;
+			}
+		case CAT_REAL:
+			{
+				ret = &ConfigureNamesReal[polar_array_index].gen;
+				break;
+			}
+		case CAT_STRING:
+			{
+				ret = &ConfigureNamesString[polar_array_index].gen;
+				break;
+			}
+		case CAT_ENUM:
+			{
+				ret = &ConfigureNamesEnum[polar_array_index].gen;
+				break;
+			}
+		case CAT_BOOL_EXTERNAL:
+			{
+				ret = &ConfigureNamesBool_external[polar_array_index]->gen;
+				break;
+			}
+		case CAT_INT_EXTERNAL:
+			{
+				ret = &ConfigureNamesInt_external[polar_array_index]->gen;
+				break;
+			}
+		case CAT_REAL_EXTERNAL:
+			{
+				ret = &ConfigureNamesReal_external[polar_array_index]->gen;
+				break;
+			}
+		case CAT_STRING_EXTERNAL:
+			{
+				ret = &ConfigureNamesString_external[polar_array_index]->gen;
+				break;
+			}
+		case CAT_ENUM_EXTERNAL:
+			{
+				ret = &ConfigureNamesEnum_external[polar_array_index]->gen;
+				break;
+			}
+		default:
+			Assert(false);
+			break;
+	}
+	return ret;
+}
+
+/*
+ * Makes the extra of a GUC_CHECK_ON_RESTORE setting again, in the backend its
+ * session moved to.  client_encoding is set up with the conversion functions
+ * saved in place of its extra.
+ */
+static bool
+polar_session_guc_check_again(struct config_string *conf, PolarSessionGUC *sg,
+							  PolarSessionGUC *new_value)
+{
+	const Oid  *procs = (const Oid *) sg->extra;
+	volatile bool ok = false;
+
+	if (conf->check_hook != check_client_encoding)
+		return call_string_check_hook(conf, &new_value->val.stringval,
+									  &new_value->extra, new_value->source,
+									  LOG);
+
+	Assert(procs != NULL);
+
+	/*
+	 * The value is a guc_malloc'd copy and the catalog lookups can throw:
+	 * free it on the way out, as call_string_check_hook() does.
+	 */
+	PG_TRY();
+	{
+		ok = polar_check_client_encoding_again(new_value->val.stringval,
+											   &new_value->extra,
+											   procs[0], procs[1]);
+	}
+	PG_CATCH();
+	{
+		guc_free(new_value->val.stringval);
+		new_value->val.stringval = NULL;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	if (ok)
+		return true;
+
+	ereport(LOG,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("invalid value for parameter \"%s\": \"%s\"",
+					conf->gen.name, new_value->val.stringval),
+			 errdetail("A conversion function it was set up with no longer exists.")));
+	return false;
+}
+
+/*
+ * Puts a shared session's saved settings in place in the backend or, leaving
+ * the session, the backend's own back, after saving the session's values
+ * into it if save is true.
+ */
+bool
+polar_session_guc_restore(PolarSessionContext *session, bool to_session,
+						  bool save)
+{
+	dlist_iter	iter;
+
+	Assert(session != NULL);
+
+	if (polar_enable_native_pooler_testmode)
+		usleep(100);
+
+	dlist_foreach(iter, &session->info->m_saved_guc_list)
+	{
+		PolarSessionGUC *sg = dlist_container(PolarSessionGUC, node, iter.cur);
+		struct config_generic *gconf = get_config_from_array(sg->array_type, sg->array_index);
+
+		/* a transaction of its own unless one is open */
+		bool		need_in_trans = is_session_in_trans_guc(gconf) &&
+			!IsTransactionOrTransactionBlock();
+		PolarSessionGUC new_value;
+
+		memset(&new_value, 0, sizeof(PolarSessionGUC));
+
+		if (polar_enable_native_pooler_testmode)
+			usleep(500);
+
+		/* restore actual values */
+		switch (gconf->vartype)
+		{
+			case PGC_BOOL:
+				{
+					struct config_bool *conf = (struct config_bool *) gconf;
+
+					if (to_session)
+					{
+						new_value.val.boolval = sg->val.boolval;
+						polar_session_guc_copy_extra(&new_value.extra, NULL, sg->extra);
+						new_value.source = sg->source;
+						new_value.scontext = sg->scontext;
+					}
+					else
+					{
+						/* deep copy */
+						if (save)
+						{
+							sg->val.boolval = *conf->variable;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra))
+								return false;
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
+
+						new_value.val.boolval = conf->reset_val;
+						new_value.extra = conf->reset_extra;
+						new_value.source = gconf->reset_source;
+						new_value.scontext = gconf->reset_scontext;
+					}
+
+					if (need_in_trans)
+					{
+						StartTransactionCommand();
+						PushActiveSnapshot(GetTransactionSnapshot());
+					}
+
+					/* free old */
+					set_extra_field(gconf, &(gconf->extra), NULL);
+
+					if (conf->assign_hook)
+						conf->assign_hook(new_value.val.boolval, new_value.extra);
+					*conf->variable = new_value.val.boolval;
+					set_extra_field(gconf, &gconf->extra, new_value.extra);
+					set_guc_source(gconf, new_value.source);
+					gconf->scontext = new_value.scontext;
+
+					if (need_in_trans)
+					{
+						PopActiveSnapshot();
+						CommitTransactionCommand();
+					}
+
+					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%d'",
+							 session->session_id, to_session,
+							 sg->array_type, sg->array_index,
+							 gconf->name,
+							 new_value.val.boolval
+						);
+
+					break;
+				}
+			case PGC_INT:
+				{
+					struct config_int *conf = (struct config_int *) gconf;
+
+					if (to_session)
+					{
+						new_value.val.intval = sg->val.intval;
+						polar_session_guc_copy_extra(&new_value.extra, NULL, sg->extra);
+						new_value.source = sg->source;
+						new_value.scontext = sg->scontext;
+					}
+					else
+					{
+						/* deep copy */
+						if (save)
+						{
+							sg->val.intval = *conf->variable;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra))
+								return false;
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
+
+						new_value.val.intval = conf->reset_val;
+						new_value.extra = conf->reset_extra;
+						new_value.source = gconf->reset_source;
+						new_value.scontext = gconf->reset_scontext;
+					}
+
+					if (need_in_trans)
+					{
+						StartTransactionCommand();
+						PushActiveSnapshot(GetTransactionSnapshot());
+					}
+
+					/* free old */
+					set_extra_field(gconf, &(gconf->extra), NULL);
+
+					if (conf->assign_hook)
+						conf->assign_hook(new_value.val.intval, new_value.extra);
+					*conf->variable = new_value.val.intval;
+					set_extra_field(gconf, &gconf->extra, new_value.extra);
+					set_guc_source(gconf, new_value.source);
+					gconf->scontext = new_value.scontext;
+
+					if (need_in_trans)
+					{
+						PopActiveSnapshot();
+						CommitTransactionCommand();
+					}
+
+					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%d'",
+							 session->session_id, to_session,
+							 sg->array_type, sg->array_index,
+							 gconf->name,
+							 new_value.val.intval
+						);
+					break;
+				}
+			case PGC_REAL:
+				{
+					struct config_real *conf = (struct config_real *) gconf;
+
+					if (to_session)
+					{
+						new_value.val.realval = sg->val.realval;
+						polar_session_guc_copy_extra(&new_value.extra, NULL, sg->extra);
+						new_value.source = sg->source;
+						new_value.scontext = sg->scontext;
+					}
+					else
+					{
+						/* deep copy */
+						if (save)
+						{
+							sg->val.realval = *conf->variable;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra))
+								return false;
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
+
+						new_value.val.realval = conf->reset_val;
+						new_value.extra = conf->reset_extra;
+						new_value.source = gconf->reset_source;
+						new_value.scontext = gconf->reset_scontext;
+					}
+
+					if (need_in_trans)
+					{
+						StartTransactionCommand();
+						PushActiveSnapshot(GetTransactionSnapshot());
+					}
+
+					/* free old */
+					set_extra_field(gconf, &(gconf->extra), NULL);
+
+					if (conf->assign_hook)
+						conf->assign_hook(new_value.val.realval, new_value.extra);
+					*conf->variable = new_value.val.realval;
+					set_extra_field(gconf, &gconf->extra, new_value.extra);
+					set_guc_source(gconf, new_value.source);
+					gconf->scontext = new_value.scontext;
+
+					if (need_in_trans)
+					{
+						PopActiveSnapshot();
+						CommitTransactionCommand();
+					}
+
+					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%lf'",
+							 session->session_id, to_session,
+							 sg->array_type, sg->array_index,
+							 gconf->name,
+							 new_value.val.realval
+						);
+					break;
+				}
+			case PGC_STRING:
+				{
+					struct config_string *conf = (struct config_string *) gconf;
+					bool		check_on_restore = is_session_check_on_restore_guc(gconf);
+
+					if (to_session)
+					{
+						polar_session_guc_copy_string(&new_value.val.stringval, NULL, sg->val.stringval);
+						if (!check_on_restore)
+							polar_session_guc_copy_extra(&new_value.extra, NULL, sg->extra);
+						new_value.source = sg->source;
+						new_value.scontext = sg->scontext;
+					}
+					else
+					{
+						/* deep copy */
+						if (save)
+						{
+							if (!polar_session_guc_copy_string(&sg->val.stringval, session->memory_context, *conf->variable))
+								return false;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context,
+															  check_on_restore ? NULL : gconf->extra))
+								return false;
+
+							/*
+							 * In place of its extra, client_encoding keeps
+							 * the conversion functions it is set up with.
+							 */
+							if (conf->check_hook == check_client_encoding)
+							{
+								Oid		   *procs;
+
+								procs = MemoryContextAlloc(session->memory_context,
+														   2 * sizeof(Oid));
+								polar_get_client_conversion_procs(&procs[0],
+																  &procs[1]);
+								sg->extra = procs;
+							}
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
+
+						/* its conversion functions leave with the session */
+						if (conf->check_hook == check_client_encoding)
+							polar_forget_session_client_encoding_procs();
+
+						new_value.val.stringval = conf->reset_val;
+						new_value.extra = conf->reset_extra;
+						new_value.source = gconf->reset_source;
+						new_value.scontext = gconf->reset_scontext;
+					}
+
+					if (need_in_trans)
+					{
+						StartTransactionCommand();
+						PushActiveSnapshot(GetTransactionSnapshot());
+					}
+
+					/*
+					 * The saved extra is no good in this backend, so make it
+					 * again.  If that fails, the session cannot go on: the
+					 * command its client sent was written for the saved
+					 * value.
+					 */
+					if (to_session && check_on_restore &&
+						(new_value.val.stringval == NULL ||
+						 !polar_session_guc_check_again(conf, sg, &new_value)))
+					{
+						guc_free(new_value.val.stringval);
+						guc_free(new_value.extra);
+						if (need_in_trans)
+						{
+							PopActiveSnapshot();
+							CommitTransactionCommand();
+						}
+						polar_unrestored_guc = gconf->name;
+						return false;
+					}
+
+					/* free old */
+					set_string_field(conf, conf->variable, NULL);
+					set_extra_field(gconf, &(gconf->extra), NULL);
+
+					if (conf->assign_hook)
+						conf->assign_hook(new_value.val.stringval, new_value.extra);
+					set_string_field(conf, conf->variable, new_value.val.stringval);
+					set_extra_field(gconf, &gconf->extra, new_value.extra);
+					set_guc_source(gconf, new_value.source);
+					gconf->scontext = new_value.scontext;
+
+					if (need_in_trans)
+					{
+						PopActiveSnapshot();
+						CommitTransactionCommand();
+					}
+
+					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%s'",
+							 session->session_id, to_session,
+							 sg->array_type, sg->array_index,
+							 gconf->name,
+							 new_value.val.stringval
+						);
+					break;
+				}
+			case PGC_ENUM:
+				{
+					struct config_enum *conf = (struct config_enum *) gconf;
+
+					if (to_session)
+					{
+						new_value.val.enumval = sg->val.enumval;
+						polar_session_guc_copy_extra(&new_value.extra, NULL, sg->extra);
+						new_value.source = sg->source;
+						new_value.scontext = sg->scontext;
+					}
+					else
+					{
+						/* deep copy */
+						if (save)
+						{
+							sg->val.enumval = *conf->variable;
+							if (!polar_session_guc_copy_extra(&sg->extra, session->memory_context, gconf->extra))
+								return false;
+							sg->source = gconf->source;
+							sg->scontext = gconf->scontext;
+						}
+
+						new_value.val.enumval = conf->reset_val;
+						new_value.extra = conf->reset_extra;
+						new_value.source = gconf->reset_source;
+						new_value.scontext = gconf->reset_scontext;
+					}
+
+					if (need_in_trans)
+					{
+						StartTransactionCommand();
+						PushActiveSnapshot(GetTransactionSnapshot());
+					}
+
+					/* free old */
+					set_extra_field(gconf, &(gconf->extra), NULL);
+
+					if (conf->assign_hook)
+						conf->assign_hook(new_value.val.enumval, new_value.extra);
+					*conf->variable = new_value.val.enumval;
+					set_extra_field(gconf, &gconf->extra, new_value.extra);
+					set_guc_source(gconf, new_value.source);
+					gconf->scontext = new_value.scontext;
+
+					if (need_in_trans)
+					{
+						PopActiveSnapshot();
+						CommitTransactionCommand();
+					}
+
+					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%d'",
+							 session->session_id, to_session,
+							 sg->array_type, sg->array_index,
+							 gconf->name,
+							 new_value.val.enumval
+						);
+					break;
+				}
+		}
+	}
+	return true;
+}
+
+/*
+ * Ends the backend that could not finish polar_session_guc_restore() for the
+ * session it switched to.
+ */
+void
+polar_session_guc_report_unrestored(void)
+{
+	Assert(polar_unrestored_guc != NULL);
+
+	ereport(FATAL,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("terminating connection because parameter \"%s\" could not be restored",
+					polar_unrestored_guc)));
+}
+
+void
+polar_session_guc_release(PolarSessionContext *session)
+{
+	dlist_mutable_iter iter;
+
+	if (session == NULL)
+		return;
+
+	if (POLAR_NP_NOT_DEDICATED())
+		return;
+
+	dlist_foreach_modify(iter, &session->info->m_saved_guc_list)
+	{
+		PolarSessionGUC *sg = dlist_container(PolarSessionGUC, node, iter.cur);
+		struct config_generic *gconf = get_config_from_array(sg->array_type, sg->array_index);
+
+		ELOG_PNP(DEBUG1, "polar_session_guc_release session:%d, index:%d-%d, name:'%s'",
+				 session->session_id,
+				 sg->array_type, sg->array_index,
+				 gconf->name
+			);
+
+		if (sg->extra != NULL)
+		{
+			pfree(sg->extra);
+		}
+
+		if (gconf->vartype == PGC_STRING && sg->val.stringval != NULL)
+		{
+			pfree(sg->val.stringval);
+		}
+
+		dlist_delete(&sg->node);
+	}
+	polar_session_info()->saved_guc_count = 0;
+}
+
+/*
+ * What ReportGUCOption() last sent the current shared session's client for
+ * the named variable, or NULL.
+ */
+static const char *
+polar_session_last_reported(const char *name)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &polar_session_info()->m_reported_guc_list)
+	{
+		PolarReportedGUC *rg = dlist_container(PolarReportedGUC, node, iter.cur);
+
+		if (strcmp(rg->name, name) == 0)
+			return rg->value;
+	}
+	return NULL;
+}
+
+/*
+ * Record val as what the current shared session's client was last sent for
+ * the named variable.  Out of session memory the old record is dropped rather
+ * than raising an error at the idle point; like a failed strdup() of
+ * last_reported, that only costs a duplicate report.
+ */
+static void
+polar_session_set_last_reported(const char *name, const char *val)
+{
+	dlist_head *list = &polar_session_info()->m_reported_guc_list;
+	dlist_mutable_iter iter;
+	Size		namelen = strlen(name) + 1;
+	PolarReportedGUC *rg;
+
+	dlist_foreach_modify(iter, list)
+	{
+		rg = dlist_container(PolarReportedGUC, node, iter.cur);
+
+		if (strcmp(rg->name, name) == 0)
+		{
+			dlist_delete(&rg->node);
+			pfree(rg);
+			break;
+		}
+	}
+
+	rg = MemoryContextAllocExtended(polar_session()->memory_context,
+									offsetof(PolarReportedGUC, name) +
+									namelen + strlen(val) + 1,
+									MCXT_ALLOC_NO_OOM);
+	if (rg == NULL)
+		return;
+
+	memcpy(rg->name, name, namelen);
+	rg->value = rg->name + namelen;
+	strcpy(rg->value, val);
+	dlist_push_tail(list, &rg->node);
 }

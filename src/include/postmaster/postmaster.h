@@ -89,6 +89,11 @@ const char *PostmasterChildName(BackendType child_type);
 extern void SubPostmasterMain(int argc, char *argv[]) pg_attribute_noreturn();
 #endif
 
+/* POLAR: Native Pooler */
+extern bool RandomCancelKey(int32 *cancel_key);
+
+/* POLAR end */
+
 /*
  * Note: MAX_BACKENDS is limited to 2^18-1 because that's the width reserved
  * for buffer references in buf_internals.h.  This limitation could be lifted

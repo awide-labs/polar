@@ -68,6 +68,7 @@ fork_process(void)
 	{
 		/* fork succeeded, in child */
 		MyProcPid = getpid();
+		MySessionPid = MyProcPid;
 #ifdef LINUX_PROFILE
 		setitimer(ITIMER_PROF, &prof_itimer, NULL);
 #endif

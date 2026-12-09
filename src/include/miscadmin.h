@@ -189,6 +189,7 @@ extern PGDLLIMPORT pid_t PostmasterPid;
 extern PGDLLIMPORT bool IsPostmasterEnvironment;
 extern PGDLLIMPORT bool IsUnderPostmaster;
 extern PGDLLIMPORT bool IsBinaryUpgrade;
+extern PGDLLIMPORT bool IsPolarDispatcher;	/* POLAR: Native Pooler */
 
 extern PGDLLIMPORT bool ExitOnAnyError;
 
@@ -209,7 +210,47 @@ extern PGDLLIMPORT int serializable_buffers;
 extern PGDLLIMPORT int subtransaction_buffers;
 extern PGDLLIMPORT int transaction_buffers;
 
+/* POLAR: Native Pooler */
+extern PGDLLIMPORT int MaxPolarDispatcher;
+extern PGDLLIMPORT int MaxPolarSessions;
+extern PGDLLIMPORT int MaxPolarSharedBackends;
+extern PGDLLIMPORT int MaxPolarSessionsPerDispatcher;
+extern PGDLLIMPORT int MaxPolarSharedBackendsPerDispatcher;
+
+/* POLAR: Native Pooler schedule policy enum options */
+enum ClientSchedulePolicy
+{
+	CLIENT_SCHEDULE_ROUND_ROBIN,
+	CLIENT_SCHEDULE_RANDOM,
+	CLIENT_SCHEDULE_LOAD_BALANCING
+};
+
+enum SessionSchedulePolicy
+{
+	SESSION_SCHEDULE_FIFO,
+	SESSION_SCHEDULE_RANDOM,
+	SESSION_SCHEDULE_DISPOSABLE,
+	SESSION_SCHEDULE_DEDICATED,
+};
+
+extern PGDLLIMPORT int polar_np_dispatcher_count;
+extern PGDLLIMPORT int polar_np_backend_max_count;
+extern PGDLLIMPORT int polar_np_backend_pool_min_size;
+extern PGDLLIMPORT int polar_np_backend_idle_timeout;
+extern PGDLLIMPORT int polar_np_backend_keepalive_timeout;
+extern PGDLLIMPORT int polar_np_session_wait_timeout;
+
+extern PGDLLIMPORT int polar_np_db_role_setting_max_size;
+extern PGDLLIMPORT int polar_np_client_schedule_policy;
+extern PGDLLIMPORT int polar_np_session_schedule_policy;
+extern PGDLLIMPORT char *polar_np_dedicated_guc_names;
+extern PGDLLIMPORT char *polar_np_dedicated_extension_names;
+extern PGDLLIMPORT char *polar_np_dedicated_dbuser_names;
+
+/* POLAR end */
+
 extern PGDLLIMPORT int MyProcPid;
+extern PGDLLIMPORT int MySessionPid;	/* POLAR: Native Pooler */
 extern PGDLLIMPORT pg_time_t MyStartTime;
 extern PGDLLIMPORT TimestampTz MyStartTimestamp;
 extern PGDLLIMPORT struct Port *MyProcPort;
@@ -372,6 +413,7 @@ typedef enum BackendType
 	B_BG_WORKER,
 	B_WAL_SENDER,
 	B_SLOTSYNC_WORKER,
+	B_POLAR_DISPATCHER,			/* Native Pooler */
 
 	B_STANDALONE_BACKEND,
 
@@ -411,6 +453,7 @@ extern PGDLLIMPORT BackendType MyBackendType;
 #define AmBackgroundWorkerProcess() (MyBackendType == B_BG_WORKER)
 #define AmWalSenderProcess()        (MyBackendType == B_WAL_SENDER)
 #define AmLogicalSlotSyncWorkerProcess() (MyBackendType == B_SLOTSYNC_WORKER)
+#define AmPolarDispatcherProcess()	(MyBackendType == B_POLAR_DISPATCHER)
 #define AmArchiverProcess()			(MyBackendType == B_ARCHIVER)
 #define AmBackgroundWriterProcess() (MyBackendType == B_BG_WRITER)
 #define AmCheckpointerProcess()		(MyBackendType == B_CHECKPOINTER)
@@ -458,6 +501,7 @@ extern const char *GetSystemUser(void);
 /* in utils/misc/superuser.c */
 extern bool superuser(void);	/* current user is superuser */
 extern bool superuser_arg(Oid roleid);	/* given user is superuser */
+extern void polar_inval_superuser_cache(void);
 
 
 /* POLAR */
@@ -529,6 +573,7 @@ extern void InitPostgres(const char *in_dbname, Oid dboid,
 						 bits32 flags,
 						 char *out_dbname);
 extern void BaseInit(void);
+extern void polar_process_startup_options(struct Port *port, bool am_superuser);
 
 /* POLAR */
 extern const char *polar_show_max_connections(void);
@@ -553,6 +598,7 @@ extern PGDLLIMPORT char *local_preload_libraries_string;
 
 /* POLAR */
 extern PGDLLIMPORT char *polar_internal_shared_preload_libraries;
+extern PGDLLIMPORT bool polar_session_preload_libraries_in_progress;
 
 /* POLAR end */
 

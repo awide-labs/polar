@@ -46,6 +46,7 @@
 #include "postmaster/bgwriter.h"
 #include "postmaster/fork_process.h"
 #include "postmaster/pgarch.h"
+#include "postmaster/polar_dispatcher.h"
 #include "postmaster/polar_wal_pipeliner.h"
 #include "postmaster/postmaster.h"
 #include "postmaster/startup.h"
@@ -202,6 +203,7 @@ child_process_kind child_process_kinds[] = {
 	 */
 	[B_WAL_SENDER] = {"wal sender", NULL, true},
 	[B_SLOTSYNC_WORKER] = {"slot sync worker", ReplSlotSyncWorkerMain, true},
+	[B_POLAR_DISPATCHER] = {"polar dispatcher", polar_dispatcher_main, true},
 
 	[B_STANDALONE_BACKEND] = {"standalone backend", NULL, false},
 
