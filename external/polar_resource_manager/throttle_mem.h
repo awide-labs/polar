@@ -45,6 +45,13 @@
 #define CGROUPMEMUSAGEFILE_V2 "memory.current"	/* cgroup v2 */
 #define CGROUPMEM_LIMIT_FILE "memory.max"
 
+/*
+ * Limits at or above this value mean "no limit": cgroup v1 reports it as
+ * LONG_MAX rounded down to the page size, and cgroup v2 as "max", which
+ * polar_get_ins_memorystat() returns as LLONG_MAX.
+ */
+#define POLAR_CGROUP_MEM_UNLIMITED ((Size) 1 << 62)
+
 extern char polar_cgroup_mem_path[MAXPGPATH];
 extern char polar_cgroup_mem_usage_path[MAXPGPATH];
 extern char polar_cgroup_mem_limit_path[MAXPGPATH];

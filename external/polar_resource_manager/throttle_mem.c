@@ -119,14 +119,13 @@ polar_get_procrss_by_name(char *procname, int *pid, Size *rss)
 	char		cmd[MAXPGPATH];
 	FILE	   *fd = NULL;
 	char		tty_null[64];
-	DIR		   *dir;
+	DIR		   *dir = NULL;
 	struct dirent *ptr;
 	char		pidstr[64];
 	int			procpid = InvalidPid;
 	int			i = 0;
 
 	*rss = 0;
-	dir = opendir("/proc");
 
 	while (*rss == 0)
 	{
@@ -141,28 +140,28 @@ polar_get_procrss_by_name(char *procname, int *pid, Size *rss)
 			 * If the pid is invalid, get the process rss according to the
 			 * name
 			 */
-			if (NULL != dir)
-			{
-				ptr = readdir(dir);
+			if (dir == NULL && (dir = opendir("/proc")) == NULL)
+				break;
 
-				if (ptr == NULL)
-					break;
+			ptr = readdir(dir);
 
-				/* Ignore invalid directories and filenames */
-				if ((strcmp(ptr->d_name, ".") == 0) || (strcmp(ptr->d_name, "..") == 0))
-					continue;
-				if (DT_DIR != ptr->d_type)
-					continue;
-				if (ptr->d_name[0] < '0' || ptr->d_name[0] > '9')
-					continue;
+			if (ptr == NULL)
+				break;
 
-				memset(paths, 0, sizeof(paths));
-				memset(procbuf, 0, MAXSTATLEN);
+			/* Ignore invalid directories and filenames */
+			if ((strcmp(ptr->d_name, ".") == 0) || (strcmp(ptr->d_name, "..") == 0))
+				continue;
+			if (DT_DIR != ptr->d_type)
+				continue;
+			if (ptr->d_name[0] < '0' || ptr->d_name[0] > '9')
+				continue;
 
-				/* Get the statm file name according to ptr->d_name */
-				snprintf(paths, sizeof(paths), "/proc/%s/stat", ptr->d_name);
-				fd = fopen(paths, "r");
-			}
+			memset(paths, 0, sizeof(paths));
+			memset(procbuf, 0, MAXSTATLEN);
+
+			/* Get the statm file name according to ptr->d_name */
+			snprintf(paths, sizeof(paths), "/proc/%s/stat", ptr->d_name);
+			fd = fopen(paths, "r");
 		}
 
 		/* Continue if the current file handle is invalid */
@@ -208,7 +207,8 @@ polar_get_procrss_by_name(char *procname, int *pid, Size *rss)
 		break;
 	}
 
-	closedir(dir);
+	if (dir != NULL)
+		closedir(dir);
 	if (*rss == 0)
 		return 1;
 	else
@@ -327,6 +327,9 @@ polar_get_procrss_by_pidstatm(int pid, int procflag, Size *rss)
  * For cgroup v1: parses /sys/fs/cgroup/memory/memory.stat.
  * For cgroup v2: parses /sys/fs/cgroup/memory.stat and reads
  * /sys/fs/cgroup/memory.max for the limit.
+ *
+ * If the limit is POLAR_CGROUP_MEM_UNLIMITED or above, *rss and *mapped_file
+ * may be left at zero.
  */
 int
 polar_get_ins_memorystat(Size *rss, Size *mapped_file, Size *limit)
@@ -341,32 +344,13 @@ polar_get_ins_memorystat(Size *rss, Size *mapped_file, Size *limit)
 	*mapped_file = 0;
 	*limit = 0;
 
-	/* Get the memory.stat file handle */
-	fd = fopen(polar_cgroup_mem_path, "r");
-
-	if (NULL == fd)
-		return 1;
-
 	if (polar_cgroup_v2)
 	{
 		/*
-		 * cgroup v2: "anon" is the anonymous memory usage (equivalent of
-		 * cgroup v1 "rss"), "file_mapped" is the file-backed mapped memory
-		 * (equivalent of cgroup v1 "mapped_file").  The memory limit is
-		 * stored in a separate file (memory.max).
+		 * cgroup v2: the memory limit is stored in a separate file
+		 * (memory.max).  Read it first: without a limit there is nothing to
+		 * enforce, and memory.stat is more expensive to read.
 		 */
-		while (fgets(procbuf, MAXSTATLEN, fd) != NULL)
-		{
-			curstr = readone(procbuf, key, PROCSTR);
-			if (strcmp(key, "anon") == 0)
-				curstr = readone(curstr, rss, PROCNUM);
-			else if (strcmp(key, "file_mapped") == 0)
-				curstr = readone(curstr, mapped_file, PROCNUM);
-		}
-
-		fclose(fd);
-
-		/* Read memory limit from memory.max */
 		fd = fopen(polar_cgroup_mem_limit_path, "r");
 		if (NULL == fd)
 			return 1;
@@ -380,9 +364,36 @@ polar_get_ins_memorystat(Size *rss, Size *mapped_file, Size *limit)
 		}
 
 		fclose(fd);
+
+		if (*limit >= POLAR_CGROUP_MEM_UNLIMITED)
+			return 0;
+
+		/*
+		 * "anon" is the anonymous memory usage (equivalent of cgroup v1
+		 * "rss"), "file_mapped" is the file-backed mapped memory (equivalent
+		 * of cgroup v1 "mapped_file").
+		 */
+		fd = fopen(polar_cgroup_mem_path, "r");
+		if (NULL == fd)
+			return 1;
+
+		while (fgets(procbuf, MAXSTATLEN, fd) != NULL)
+		{
+			curstr = readone(procbuf, key, PROCSTR);
+			if (strcmp(key, "anon") == 0)
+				curstr = readone(curstr, rss, PROCNUM);
+			else if (strcmp(key, "file_mapped") == 0)
+				curstr = readone(curstr, mapped_file, PROCNUM);
+		}
+
+		fclose(fd);
 	}
 	else
 	{
+		fd = fopen(polar_cgroup_mem_path, "r");
+		if (NULL == fd)
+			return 1;
+
 		/*
 		 * cgroup v1: hierarchical_memory_limit is the instance memory limit.
 		 * Rss and mapped_file is the instance memory usage.

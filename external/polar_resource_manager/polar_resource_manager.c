@@ -819,6 +819,42 @@ report_memstat_failure(void)
 }
 
 /*
+ * Finding pfsdaemon by name reads /proc/<pid>/stat of every process on the
+ * host (or in the container), so while it is not running, look for it again
+ * only after this interval rather than on every check.
+ */
+#define PFSD_RESCAN_INTERVAL_MS		(60 * 1000)
+
+static TimestampTz pfsd_next_scan = 0;
+
+/*
+ * Return the pfsdaemon rss, or 0 if it is not accounted or not running.
+ */
+static Size
+get_pfsd_rss(void)
+{
+	Size		rss = 0;
+
+	if (!enable_account_otherproc)
+		return 0;
+
+	if (PidIsInvalid(pfsd_pid) && pfsd_next_scan != 0 &&
+		GetCurrentTimestamp() < pfsd_next_scan)
+		return 0;
+
+	if (polar_get_procrss_by_name("(pfsdaemon)", &pfsd_pid, &rss) != 0)
+	{
+		pfsd_pid = InvalidPid;
+		pfsd_next_scan = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+													 PFSD_RESCAN_INTERVAL_MS);
+		elog(DEBUG1, "Failed to get the pfsdaemon rss");
+		return 0;
+	}
+
+	return rss;
+}
+
+/*
  * check ins memory
  */
 void
@@ -847,18 +883,17 @@ polar_check_mem_exceed(void)
 	mem_warn_backoff_ms = 0;
 	mem_warn_suppressed = 0;
 
+	/* Without a cgroup memory limit there is nothing to enforce */
+	if (ins_rss_limit >= POLAR_CGROUP_MEM_UNLIMITED)
+		return;
+
 	if (polar_get_ins_memoryusage(&cgroup_memory_usage) != 0)
 	{
 		elog(WARNING, "Failed to get the instance memory usage");
 		return;
 	}
 
-	/* Get the pfsdaemon process rss */
-	if (enable_account_otherproc && polar_get_procrss_by_name("(pfsdaemon)", &pfsd_pid, &pfsd_rss) != 0)
-	{
-		pfsd_pid = InvalidPid;
-		elog(DEBUG1, "Failed to get the pfsdaemon rss");
-	}
+	pfsd_rss = get_pfsd_rss();
 
 	/* Calculate memory limit, memory request and memory usage */
 	ins_mem_limit = Min(ins_rss_limit / 100 * total_mem_limit_rate, ins_rss_limit - total_mem_limit_remain_size * 1024);
@@ -905,11 +940,7 @@ polar_check_mem_exceed(void)
 			return;
 		}
 
-		if (enable_account_otherproc && polar_get_procrss_by_name("(pfsdaemon)", &pfsd_pid, &pfsd_rss) != 0)
-		{
-			pfsd_pid = InvalidPid;
-			elog(DEBUG1, "Failed to get the pfsdaemon rss");
-		}
+		pfsd_rss = get_pfsd_rss();
 
 		ins_mem_usage = ins_rss + ins_mapped_file + pfsd_rss;
 

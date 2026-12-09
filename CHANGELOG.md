@@ -46,6 +46,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   report `PANIC: WAL contains references to invalid pages` for a page the
   truncation had already removed (XCOM-273)
 
+### Performance
+
+- `polar_resource_manager` no longer reads the `/proc/<pid>/stat` file of
+  every process twice a second when `pfsdaemon` is not running, and does
+  nothing when the cgroup has no memory limit. Before, with many processes
+  on the host this took noticeable CPU time, and in parallel test runs
+  about a third of the busy CPU (XCOM-275)
+
 ## [17.12.3] - 2026-12-04
 
 ### Fixed
