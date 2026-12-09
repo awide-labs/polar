@@ -17440,8 +17440,13 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 		PolarSessionGUC *sg = dlist_container(PolarSessionGUC, node, iter.cur);
 		struct config_generic *gconf = get_config_from_array(sg->array_type, sg->array_index);
 
-		/* a transaction of its own unless one is open */
-		bool		need_in_trans = is_session_in_trans_guc(gconf) &&
+		/*
+		 * Only a value made again in the session reads catalogs, and without
+		 * a snapshot, as SET: one can wait for other transactions.  Leaving
+		 * holds the session's spinlock.
+		 */
+		bool		need_in_trans = to_session &&
+			is_session_in_trans_guc(gconf) &&
 			!IsTransactionOrTransactionBlock();
 		PolarSessionGUC new_value;
 
@@ -17483,10 +17488,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					}
 
 					if (need_in_trans)
-					{
 						StartTransactionCommand();
-						PushActiveSnapshot(GetTransactionSnapshot());
-					}
 
 					/* free old */
 					set_extra_field(gconf, &(gconf->extra), NULL);
@@ -17499,10 +17501,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					gconf->scontext = new_value.scontext;
 
 					if (need_in_trans)
-					{
-						PopActiveSnapshot();
 						CommitTransactionCommand();
-					}
 
 					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%d'",
 							 session->session_id, to_session,
@@ -17543,10 +17542,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					}
 
 					if (need_in_trans)
-					{
 						StartTransactionCommand();
-						PushActiveSnapshot(GetTransactionSnapshot());
-					}
 
 					/* free old */
 					set_extra_field(gconf, &(gconf->extra), NULL);
@@ -17559,10 +17555,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					gconf->scontext = new_value.scontext;
 
 					if (need_in_trans)
-					{
-						PopActiveSnapshot();
 						CommitTransactionCommand();
-					}
 
 					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%d'",
 							 session->session_id, to_session,
@@ -17602,10 +17595,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					}
 
 					if (need_in_trans)
-					{
 						StartTransactionCommand();
-						PushActiveSnapshot(GetTransactionSnapshot());
-					}
 
 					/* free old */
 					set_extra_field(gconf, &(gconf->extra), NULL);
@@ -17618,10 +17608,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					gconf->scontext = new_value.scontext;
 
 					if (need_in_trans)
-					{
-						PopActiveSnapshot();
 						CommitTransactionCommand();
-					}
 
 					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%lf'",
 							 session->session_id, to_session,
@@ -17684,10 +17671,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					}
 
 					if (need_in_trans)
-					{
 						StartTransactionCommand();
-						PushActiveSnapshot(GetTransactionSnapshot());
-					}
 
 					/*
 					 * The saved extra is no good in this backend, so make it
@@ -17702,10 +17686,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 						free(new_value.val.stringval);
 						free(new_value.extra);
 						if (need_in_trans)
-						{
-							PopActiveSnapshot();
 							CommitTransactionCommand();
-						}
 						polar_unrestored_guc = gconf->name;
 						return false;
 					}
@@ -17722,10 +17703,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					gconf->scontext = new_value.scontext;
 
 					if (need_in_trans)
-					{
-						PopActiveSnapshot();
 						CommitTransactionCommand();
-					}
 
 					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%s'",
 							 session->session_id, to_session,
@@ -17765,10 +17743,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					}
 
 					if (need_in_trans)
-					{
 						StartTransactionCommand();
-						PushActiveSnapshot(GetTransactionSnapshot());
-					}
 
 					/* free old */
 					set_extra_field(gconf, &(gconf->extra), NULL);
@@ -17781,10 +17756,7 @@ polar_session_guc_restore(PolarSessionContext *session, bool to_session,
 					gconf->scontext = new_value.scontext;
 
 					if (need_in_trans)
-					{
-						PopActiveSnapshot();
 						CommitTransactionCommand();
-					}
 
 					ELOG_PNP(DEBUG1, "polar_session_guc_restore session:%d-%d, index:%d-%d, name:'%s', value:'%d'",
 							 session->session_id, to_session,
