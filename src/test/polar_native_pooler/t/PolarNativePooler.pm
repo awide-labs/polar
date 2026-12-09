@@ -57,6 +57,11 @@ sub new
 # does that dedicates a backend needs more than 1: the dedicated backend
 # leaves the pool, and the next client needs a new one to arrive.
 #
+# session_wait_timeout is the test timeout rather than its 5 s default: the
+# dispatcher hangs up a client that waits longer for a backend, and a backend
+# can take that long to start on a loaded host, or to get past a lock a test
+# holds on purpose.
+#
 # restart_after_crash is off so that a backend that dies takes the instance
 # with it.  Otherwise the rest of a file would go on passing against a server
 # that had quietly restarted underneath it.
@@ -66,6 +71,7 @@ sub np_conf
 {
 	my (%opt) = @_;
 
+	my $wait_timeout = $PostgreSQL::Test::Utils::timeout_default;
 	my $conf = <<"NP_CONF";
 
 polar_enable_shm_aset = true
@@ -75,6 +81,7 @@ polar_np_backend_max_count = $opt{backend_max_count}
 polar_np_backend_pool_min_size = 1
 polar_np_backend_idle_timeout = 0
 polar_np_backend_keepalive_timeout = 0
+polar_np_session_wait_timeout = '${wait_timeout}s'
 restart_after_crash = off
 NP_CONF
 
