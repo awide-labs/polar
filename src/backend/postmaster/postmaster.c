@@ -2095,7 +2095,13 @@ ServerLoop(void)
 			if (pending_pm_pmsignal)
 				process_pm_pmsignal();
 
-			if (events[i].events & WL_SOCKET_ACCEPT)
+			/*
+			 * Native Pooler: WL_SOCKET_ACCEPT is WL_SOCKET_READABLE on Unix,
+			 * so a dispatcher's socket pair matches it too; only the listen
+			 * sockets have no user_data.
+			 */
+			if ((events[i].events & WL_SOCKET_ACCEPT) &&
+				events[i].user_data == NULL)
 			{
 				ClientSocket s;
 
