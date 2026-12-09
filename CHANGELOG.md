@@ -54,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Performance
 
+- Reduced latency of multi-block reads and writes on PolarFS (XCOM-277)
 - `polar_resource_manager` no longer reads the `/proc/<pid>/stat` file of
   every process twice a second when `pfsdaemon` is not running, and does
   nothing when the cgroup has no memory limit. Before, with many processes
