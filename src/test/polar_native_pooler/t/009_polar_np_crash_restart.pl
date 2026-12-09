@@ -16,9 +16,9 @@
 # primary crash, replica reads fail with "Read a future page" until replay
 # catches up.
 #
-# polar_enable_send_stop holds window 2 open: after a crash the postmaster
-# SIGSTOPs its children instead of killing them, and waits until the setting
-# is turned off again.
+# A stopped checkpointer holds window 2 open: it cannot exit on the
+# postmaster's SIGQUIT, so the postmaster waits for it until it SIGKILLs its
+# children, 5 s after the crash.
 #
 # Sections 6 and 7 inject faults: a send to a dispatcher that fails, and a
 # dispatcher fork that fails.
@@ -102,13 +102,14 @@ $replica->stop;
 
 my $fds = fd_count($primary);
 
-# 2. Postmaster waiting for its stopped children.  From now on a crash stops
-#    them instead of killing them.
-$np_primary->reload_setting('polar_enable_send_stop', 'on');
+# 2. Postmaster waiting for a stopped child.
+my $checkpointer = $primary->safe_psql('postgres',
+	"SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'");
+kill 'STOP', $checkpointer;
 crash_pooled_backend($np_primary);
 
-# Logged as the postmaster stops its children, in the same signal handler,
-# so a client accepted afterwards finds them stopped.
+# Logged as the postmaster signals its children, so a client accepted
+# afterwards finds it waiting for them.
 my $crash_handled = qr/terminating any other active server processes/;
 $np_primary->wait_log_count($crash_handled, 1);
 
@@ -128,11 +129,7 @@ like(
 	qr/FATAL:  the database system is in recovery mode/,
 	'waiting for children: client refused with a reason');
 
-# End the window: with the setting off, the postmaster SIGKILLs its stopped
-# children itself, 5 s after the crash.
-$primary->append_conf('postgresql.conf', 'polar_enable_send_stop = off');
-$primary->reload;
-
+# The window ends when the postmaster SIGKILLs the stopped checkpointer.
 ok($primary->poll_query_until('postgres', 'SELECT 1', '1'),
 	'primary: serves after first restart');
 
