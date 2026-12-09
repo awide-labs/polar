@@ -60,6 +60,12 @@ static bool polar_encode_client_conn(char *host, char *port, SockAddr *sock);
 static char *polar_dispatcher_startup_buf = NULL;
 static int32 polar_dispatcher_startup_len = 0;
 
+/*
+ * Launched by a Native Pooler dispatcher for its pool: the backend has no
+ * client of its own, only the sessions the dispatcher gives it.
+ */
+bool		polar_np_pooled_backend = false;
+
 /* POLAR end */
 
 /*
@@ -82,6 +88,7 @@ BackendMain(char *startup_data, size_t startup_data_len)
 	if (bsdata->polar_dispatcher_id >= 0)
 	{
 		polar_my_dispatcher_id = bsdata->polar_dispatcher_id;
+		polar_np_pooled_backend = bsdata->polar_pooled;
 		polar_dispatcher_startup_buf = bsdata->polar_startup_packet;
 		polar_dispatcher_startup_len = bsdata->polar_startup_len;
 	}

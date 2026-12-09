@@ -633,15 +633,25 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	client->backend->tx_size = client->pt_tmp.msg_len;
 	PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, client_channel_write(client));
 
+	/*
+	 * 'N' and 'E' come from the session's login event triggers: their notices,
+	 * or the FATAL that rejects the connection.
+	 */
 	do
 	{
 		/* dispatcher <-- backend: 'S' command */
 		PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, backend_read_and_parse_command(client->backend, &client->pt_tmp.msg_len));
-		if (client->backend->buf[0] != 'S')
+		if (client->backend->buf[0] != 'S' &&
+			client->backend->buf[0] != 'N' &&
+			client->backend->buf[0] != 'E')
 			break;
-		/* client <-- dispatcher: 'S' coomand */
+		/* the write moves the next message to the front */
+		client->pt_tmp.is_error_response = (client->backend->buf[0] == 'E');
+		/* client <-- dispatcher: 'S', 'N' or 'E' command */
 		client->backend->tx_size = client->pt_tmp.msg_len;
 		PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, client_channel_write(client));
+		if (client->pt_tmp.is_error_response)
+			goto error;
 	} while(true);
 
 	if (!(client->backend->buf[0] == 'Z' && client->backend->buf[5] == 'I'))
@@ -1119,7 +1129,7 @@ PT_THREAD(fiber_backend_main(BackendChannel* backend, ScheduleSource schedule_so
 
 		*dst++ = 0;
 		startup_len = dst - backend->buf;
-		*(int32*)backend->buf = pg_hton32(startup_len);
+		*(int32*)backend->buf = pg_hton32(startup_len | POLAR_NP_POOLED_STARTUP_FLAG);
 		backend->tx_pos = 0;
 		backend->tx_size = startup_len;
 	}

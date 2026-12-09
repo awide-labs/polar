@@ -74,6 +74,7 @@
 #include "storage/procarray.h"
 #include "storage/procsignal.h"
 #include "storage/sinval.h"
+#include "tcop/backend_startup.h"
 #include "tcop/fastpath.h"
 #include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
@@ -87,6 +88,7 @@
 #include "utils/polar_features.h"
 #include "utils/ps_status.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/varlena.h"
@@ -268,6 +270,8 @@ valgrind_report_error_query(const char *query)
 
 static MemoryContext polar_unnamed_stmt_context(void);
 static void polar_move_unnamed_stmt(void);
+static void polar_np_refresh_login_event_triggers(void);
+static void polar_np_on_login(void);
 
 /* ----------------------------------------------------------------
  *		routines to obtain user input
@@ -3181,6 +3185,40 @@ polar_move_unnamed_stmt(void)
 	DropCachedPlan(psrc);
 }
 
+/*
+ * Native Pooler: the pg_database.dathasloginevt that InitPostgres() read is
+ * as old as the backend, and a login event trigger may have been created
+ * since.  Read it again for the session starting.  Inside a transaction.
+ */
+static void
+polar_np_refresh_login_event_triggers(void)
+{
+	HeapTuple	tuple;
+
+	tuple = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for database %u", MyDatabaseId);
+	MyDatabaseHasLoginEventTriggers =
+		((Form_pg_database) GETSTRUCT(tuple))->dathasloginevt;
+	ReleaseSysCache(tuple);
+}
+
+/*
+ * Native Pooler: fire the login event triggers for a session starting, as
+ * PostgresMain() does for a backend's own client.  There they run before the
+ * main loop sets up its error handler, so an error in one is FATAL and rejects
+ * the connection; it has to be the same here, where the handler is set up.
+ */
+static void
+polar_np_on_login(void)
+{
+	sigjmp_buf *save_exception_stack = PG_exception_stack;
+
+	PG_exception_stack = NULL;
+	EventTriggerOnLogin();
+	PG_exception_stack = save_exception_stack;
+}
+
 
 /* --------------------------------
  *		signal handler routines used in PostgresMain()
@@ -4792,8 +4830,12 @@ PostgresMain(const char *dbname, const char *username)
 	initStringInfo(&row_description_buf);
 	MemoryContextSwitchTo(TopMemoryContext);
 
-	/* Fire any defined login event triggers, if appropriate */
-	EventTriggerOnLogin();
+	/*
+	 * Fire any defined login event triggers, if appropriate.  A pooled
+	 * backend has no client yet; each session fires them when it starts.
+	 */
+	if (!polar_np_pooled_backend)
+		EventTriggerOnLogin();
 
 	/*
 	 * POSTGRES main processing loop begins here
@@ -5727,6 +5769,7 @@ PostgresMain(const char *dbname, const char *username)
 						polar_session_client_authentication(polar_session_info()->client_port);
 						/* process startup guc */
 						polar_process_startup_options(polar_session_info()->client_port, superuser());
+						polar_np_refresh_login_event_triggers();
 						CommitTransactionCommand();
 						BeginReportingGUCOptions();
 
@@ -5739,6 +5782,8 @@ PostgresMain(const char *dbname, const char *username)
 							polar_private_session->info->is_inited = true;
 						}
 						polar_session_info()->is_inited = true;
+						/* now that the session's messages reach its client */
+						polar_np_on_login();
 						send_ready_for_query = true;
 					}
 					else

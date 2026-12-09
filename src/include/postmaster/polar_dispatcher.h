@@ -48,6 +48,14 @@
 #define  POLAR_DISPATCHER_MAX_COUNT	64
 /* MaxPolarDispatcher is now a global variable in miscadmin.h */
 
+/*
+ * Set in the length word of the startup packet a dispatcher hands to the
+ * postmaster to launch a pooled backend, as opposed to a client it gives up
+ * on.  A client's packet never has it: the dispatcher rejects any length over
+ * MAX_STARTUP_PACKET_LENGTH.
+ */
+#define POLAR_NP_POOLED_STARTUP_FLAG	0x40000000
+
 extern int	polar_np_dispatcher_count;
 
 typedef struct PolarSessionContext PolarSessionContext;
@@ -178,6 +186,7 @@ typedef struct ClientChannel
 	{
 		int32		msg_len;
 		char	   *error;
+		bool		is_error_response;	/* the handshake is rejected */
 	}			pt_tmp;
 
 	PolarSessionContext *session;

@@ -445,7 +445,8 @@ static void ExitPostmaster(int status) pg_attribute_noreturn();
 static int	ServerLoop(void);
 static int	BackendStartup(ClientSocket *client_sock);
 static int	polar_backend_startup(ClientSocket *client_sock, int dispatcher_id,
-								  char *startup_packet, int32 startup_len);
+								  bool pooled, char *startup_packet,
+								  int32 startup_len);
 static void report_fork_failure_to_client(ClientSocket *client_sock, int errnum);
 static void polar_report_error_to_client(pgsocket sock, const char *msg);
 static CAC_state canAcceptConnections(int backend_type);
@@ -469,7 +470,8 @@ static bool polar_dispatcher_running(void);
 static void polar_dispatcher_handle_signal(int signal);
 static void polar_dispatcher_worker_start(int id);
 static bool polar_conn_create_from_dispatcher(pgsocket serverFd, ClientSocket *client_sock,
-											  char **startup_buf, int32 *startup_len);
+											  char **startup_buf, int32 *startup_len,
+											  bool *pooled);
 static void polar_handle_dispatcher_event(WaitEvent *event);
 
 /* POLAR end */
@@ -4333,17 +4335,18 @@ TerminateChildren(int signal)
 static int
 BackendStartup(ClientSocket *client_sock)
 {
-	return polar_backend_startup(client_sock, -1, NULL, 0);
+	return polar_backend_startup(client_sock, -1, false, NULL, 0);
 }
 
 /*
  * Native Pooler: BackendStartup() for a connection that may come
  * from dispatcher dispatcher_id (-1 if none) with the startup packet it has
- * already read.
+ * already read.  pooled: the dispatcher launches it for its pool, rather than
+ * giving up a client.
  */
 static int
 polar_backend_startup(ClientSocket *client_sock, int dispatcher_id,
-					  char *startup_packet, int32 startup_len)
+					  bool pooled, char *startup_packet, int32 startup_len)
 {
 	Backend    *bn;				/* for backend cleanup */
 	pid_t		pid;
@@ -4389,6 +4392,7 @@ polar_backend_startup(ClientSocket *client_sock, int dispatcher_id,
 		return STATUS_ERROR;
 	}
 	startup_data->polar_dispatcher_id = dispatcher_id;
+	startup_data->polar_pooled = pooled;
 	startup_data->polar_startup_len = startup_len;
 	if (startup_len > 0)
 		memcpy(startup_data->polar_startup_packet, startup_packet, startup_len);
@@ -5942,11 +5946,13 @@ polar_dispatcher_worker_start(int id)
 /*
  * polar_conn_create_from_dispatcher
  *		Receive a client socket and its startup packet from a dispatcher.
- *		The packet is palloc'd.
+ *		The packet is palloc'd.  *pooled is set if the socket is for a pooled
+ *		backend rather than a client's.
  */
 static bool
 polar_conn_create_from_dispatcher(pgsocket serverFd, ClientSocket *client_sock,
-								  char **startup_buf, int32 *startup_len)
+								  char **startup_buf, int32 *startup_len,
+								  bool *pooled)
 {
 	pgsocket	backend_sock;
 	int32		total;
@@ -5967,6 +5973,8 @@ polar_conn_create_from_dispatcher(pgsocket serverFd, ClientSocket *client_sock,
 	}
 
 	total = pg_ntoh32(total);
+	*pooled = (total & POLAR_NP_POOLED_STARTUP_FLAG) != 0;
+	total &= ~POLAR_NP_POOLED_STARTUP_FLAG;
 	if (total < 4 || total > MAX_STARTUP_PACKET_LENGTH)
 	{
 		ereport(LOG,
@@ -6028,6 +6036,7 @@ polar_handle_dispatcher_event(WaitEvent *event)
 	ClientSocket client_sock;
 	char	   *startup_buf;
 	int32		startup_len;
+	bool		pooled;
 
 	Assert(idx >= 0 && idx < POLAR_DISPATCHER_MAX_COUNT);
 
@@ -6036,10 +6045,10 @@ polar_handle_dispatcher_event(WaitEvent *event)
 		return;
 
 	if (!polar_conn_create_from_dispatcher(event->fd, &client_sock,
-										   &startup_buf, &startup_len))
+										   &startup_buf, &startup_len, &pooled))
 		return;
 
-	polar_backend_startup(&client_sock, idx, startup_buf, startup_len);
+	polar_backend_startup(&client_sock, idx, pooled, startup_buf, startup_len);
 
 	/* We no longer need the open socket in this process */
 	if (closesocket(client_sock.sock) != 0)

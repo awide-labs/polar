@@ -40,6 +40,7 @@ typedef struct BackendStartupData
 	 * startup packet the dispatcher has already read.
 	 */
 	int			polar_dispatcher_id;	/* -1 if not from a dispatcher */
+	bool		polar_pooled;	/* launched for the dispatcher's pool */
 	int32		polar_startup_len;	/* length of polar_startup_packet */
 	char		polar_startup_packet[FLEXIBLE_ARRAY_MEMBER];
 } BackendStartupData;
@@ -47,6 +48,8 @@ typedef struct BackendStartupData
 extern void BackendMain(char *startup_data, size_t startup_data_len) pg_attribute_noreturn();
 
 /* POLAR: Native Pooler */
+extern PGDLLIMPORT bool polar_np_pooled_backend;
+
 extern int	polar_parse_startup_packet(struct Port *port, MemoryContext memctx,
 									   char *buf, int len, bool ssl_done,
 									   bool gss_done);
