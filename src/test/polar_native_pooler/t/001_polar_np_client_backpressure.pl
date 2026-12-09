@@ -480,7 +480,7 @@ kill 'STOP', $backend;
 syswrite($sock, fe_query('SELECT 42')) or die "could not send the query: $!";
 terminate_session('unswitched', $sid);
 kill 'CONT', $backend;
-my $res = pump($sock, '');
+$res = pump($sock, '');
 is($res->{count}{D} // 0, 0, 'unswitched: the statement was not answered');
 like(
 	$res->{errors},
