@@ -5724,6 +5724,13 @@ PostgresMain(const char *dbname, const char *username)
 
 						pq_getmsgend(&input_message);
 						StartTransactionCommand();
+
+						/*
+						 * The backend's defaults can be serializable: a login
+						 * must not wait for a safe snapshot, nor fail in
+						 * recovery.  InitPostgres() does the same.
+						 */
+						XactIsoLevel = XACT_READ_COMMITTED;
 						(void) GetTransactionSnapshot();
 
 						use_local_resource = (CurrentResourceOwner == NULL);

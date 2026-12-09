@@ -1702,6 +1702,12 @@ polar_session_info_init(PolarSessionContext *session, PolarSessionContext *old_s
 						 session->info->client_port->remote_port);
 
 			StartTransactionCommand();
+
+			/*
+			 * The backend's defaults can be serializable: this must not wait
+			 * for a safe snapshot, nor fail in recovery.
+			 */
+			XactIsoLevel = XACT_READ_COMMITTED;
 			GetTransactionSnapshot();
 
 			/* process startup guc */
