@@ -49,13 +49,19 @@ $node->polar_init_primary;
 my $np = PolarNativePooler->new($node);
 
 # A stalled session keeps its backend; later cases need their own.
-$node->append_conf('postgresql.conf', np_conf(backend_max_count => 8));
+#
+# log_statement off: the pipelined batches below are megabytes of statements.
+# Logging them all is no use, and a backend writing to the log waits for the
+# logger, which on a host with a saturated disk waits for a minute and more.
+$node->append_conf('postgresql.conf',
+	np_conf(backend_max_count => 8, extra => 'log_statement = none'));
 
 $node->start;
 
 # No byte moving either way for this long is a stall.  Some cases keep the
-# backend busy for seconds on purpose.
-my $stall_timeout = 30;
+# backend busy for seconds on purpose, and a loaded host stops it for much
+# longer.
+my $stall_timeout = $PostgreSQL::Test::Utils::timeout_default;
 
 my $user = $node->safe_psql('postgres', 'SELECT current_user');
 
