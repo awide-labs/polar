@@ -636,6 +636,7 @@ extern int	polar_prepare_client_encoding_procs(int encoding,
 												Oid to_client_proc);
 extern void polar_forget_session_client_encoding_procs(void);
 extern PGDLLIMPORT bool polar_applying_backend_settings;
+extern PGDLLIMPORT bool polar_reloading_backend_settings;
 extern int	SetClientEncoding(int encoding);
 extern void InitializeClientEncoding(void);
 extern int	pg_get_client_encoding(void);
