@@ -107,6 +107,13 @@ bool		polar_skip_null_char_in_string = false;
  */
 bool		polar_applying_backend_settings = false;
 
+/*
+ * True while a pooled backend applies a configuration reload with a client's
+ * session current.  The values are the backend's own, so only its own entries
+ * may vouch for a client_encoding: a session's leaves with it.
+ */
+bool		polar_reloading_backend_settings = false;
+
 
 /* Internal functions */
 static char *perform_default_encoding_conversion(const char *src,
@@ -207,6 +214,22 @@ PrepareClientEncoding(int encoding)
 		current_server_encoding == PG_SQL_ASCII ||
 		encoding == PG_SQL_ASCII)
 		return 0;
+
+	/* no lookup even in a transaction: it would add a session entry */
+	if (polar_reloading_backend_settings)
+	{
+		foreach(lc, ConvProcList)
+		{
+			ConvProcInfo *oldinfo = (ConvProcInfo *) lfirst(lc);
+
+			if (!oldinfo->polar_session_entry &&
+				oldinfo->s_encoding == current_server_encoding &&
+				oldinfo->c_encoding == encoding)
+				return 0;
+		}
+
+		return -1;
+	}
 
 	if (IsTransactionState())
 	{

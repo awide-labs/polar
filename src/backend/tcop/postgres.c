@@ -5225,7 +5225,18 @@ PostgresMain(const char *dbname, const char *username)
 		{
 			polar_session_info()->m_ConfigReloadPending = false;
 			ConfigReloadPending = false;
-			ProcessConfigFile(PGC_SIGHUP);
+
+			/* the backend's own values, though a client's session is current */
+			polar_reloading_backend_settings = POLAR_NP_NOT_DEDICATED();
+			PG_TRY();
+			{
+				ProcessConfigFile(PGC_SIGHUP);
+			}
+			PG_FINALLY();
+			{
+				polar_reloading_backend_settings = false;
+			}
+			PG_END_TRY();
 
 			/*
 			 * Native Pooler. Keep parsed_hba_context, parsed_hba_lines,
