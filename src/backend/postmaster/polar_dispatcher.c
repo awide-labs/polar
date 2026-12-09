@@ -3453,7 +3453,13 @@ polar_session_SI_get_data_entries(PolarSessionContext* session, SharedInvalidati
 	}
 	else
 	{
-		if (si_seg->maxMsgNum - si_seg->minMsgNum >= MAXNUMMESSAGES_PROCESS_THRESHOLD)
+		/*
+		 * What this session has to catch up on, not how full the queue is:
+		 * the queue is only trimmed once three quarters full, so after its
+		 * first hundred messages that would reset every session on every
+		 * message.
+		 */
+		if (si_seg->maxMsgNum - session->info->nextMsgNum >= MAXNUMMESSAGES_PROCESS_THRESHOLD)
 		{
 			session->info->nextMsgNum = si_seg->maxMsgNum;
 			count = -1;
