@@ -138,21 +138,22 @@ is(has_role($pa, 'grp', 'member'), 'f', 'and sees the REVOKE');
 is(has_role($pa, 'grp', 'usage'), 'f', 'and loses the privileges again');
 
 #
-# 3. A parked session sees rolinherit change.  This is the pg_authid half of
-#    the cache, and it tells the two halves apart: dropping inheritance takes
-#    the privileges away and leaves the membership alone.
+# 3. A parked session sees the grant's INHERIT option change.  It tells the
+#    two role caches apart: dropping inheritance takes the privileges away
+#    and leaves the membership alone.  Since PostgreSQL 16 inheritance is a
+#    property of the grant; ALTER ROLE NOINHERIT only sets the default for
+#    later grants.
 #
 change_catalog($pa, $pb, 'GRANT grp TO pooled');
 is(has_role($pa, 'grp', 'usage'), 't', 'A inherits grp again');
 
-change_catalog($pa, $pb, 'ALTER ROLE pooled NOINHERIT');
+change_catalog($pa, $pb, 'GRANT grp TO pooled WITH INHERIT FALSE');
 
-is(has_role($pa, 'grp', 'usage'), 'f', 'a parked session sees NOINHERIT');
+is(has_role($pa, 'grp', 'usage'), 'f', 'a parked session sees INHERIT FALSE');
 is(has_role($pa, 'grp', 'member'),
 	't', 'which leaves the membership itself alone');
 
-change_catalog($pa, $pb,
-	'ALTER ROLE pooled INHERIT; REVOKE grp FROM pooled');
+change_catalog($pa, $pb, 'REVOKE grp FROM pooled');
 is(has_role($pa, 'grp', 'member'), 'f', 'and the state is back where it was');
 
 #
