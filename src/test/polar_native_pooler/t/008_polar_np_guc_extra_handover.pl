@@ -42,9 +42,10 @@ use lib $FindBin::RealBin;
 use PolarNativePooler qw(:DEFAULT :wire);
 
 # A crash takes psql's connection with it, and with restart_after_crash off
-# the instance does not come back, so every probe below is wrapped and a
-# short timeout keeps a broken build failing rather than hanging.
-my $probe_timeout = 30;
+# the instance does not come back, so every probe below is wrapped.  The
+# timeout covers the whole psql session, connecting included, which alone can
+# take most of 30 s on a loaded host, so it is the default one.
+my $probe_timeout = $PostgreSQL::Test::Utils::timeout_default;
 
 my $node = PostgreSQL::Test::Cluster->new('np_guc_extra');
 $node->polar_init_primary;
@@ -98,6 +99,8 @@ sub set_then_move
 #    below would pass on its own if it were not.
 #
 my $control = set_then_move("SELECT 'control'", 'SHOW search_path');
+ok(defined $control->{shown}, 'control: the session answered')
+  or diag("session did not answer: $control->{error}");
 isnt($control->{after}, $control->{before},
 	'control: consecutive statements of one session run on different backends');
 
