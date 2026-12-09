@@ -209,12 +209,17 @@ pg_stat_get_backend_idset(PG_FUNCTION_ARGS)
 	 * anyway, since the backend IDs we've already returned might no longer
 	 * refer to extant sessions.)
 	 */
+	/* a pooled backend shows as its session */
+	while (fctx[0] <= pgstat_fetch_stat_numbackends() &&
+		   polar_pgstat_is_hidden_backend(&pgstat_get_local_beentry_by_index(fctx[0])->backendStatus))
+		fctx[0] += 1;
+
 	if (fctx[0] <= pgstat_fetch_stat_numbackends())
 	{
 		/* do when there is more left to send */
 		LocalPgBackendStatus *local_beentry = pgstat_get_local_beentry_by_index(fctx[0]);
 
-		SRF_RETURN_NEXT(funcctx, Int32GetDatum(local_beentry->proc_number));
+		SRF_RETURN_NEXT(funcctx, Int32GetDatum(local_beentry->polar_beid));
 	}
 	else
 	{

@@ -1129,7 +1129,19 @@ pgstat_read_current_status(void)
 			 * depends on that.
 			 */
 			localentry->proc_number = procNumber;
-			ProcNumberGetTransactionIds(procNumber,
+
+			/* a pooled session shows the backend it runs on */
+			localentry->polar_beid = procNumber;
+			if (procNumber >= NumBackendStatSlots_base)
+			{
+				int			pid = polar_pgstat_get_backend_pid(&localentry->backendStatus);
+				PGPROC	   *proc = pid != 0 ? BackendPidGetProc(pid) : NULL;
+
+				if (proc != NULL)
+					localentry->polar_beid = GetNumberFromPGProc(proc);
+			}
+
+			ProcNumberGetTransactionIds(localentry->polar_beid,
 										&localentry->backend_xid,
 										&localentry->backend_xmin,
 										&localentry->backend_subxact_count,
@@ -1394,6 +1406,7 @@ LocalPgBackendStatus *
 pgstat_get_local_beentry_by_proc_number(ProcNumber procNumber)
 {
 	LocalPgBackendStatus key;
+	LocalPgBackendStatus *ret;
 
 	pgstat_read_current_status();
 
@@ -1402,8 +1415,45 @@ pgstat_get_local_beentry_by_proc_number(ProcNumber procNumber)
 	 * use bsearch() to search it efficiently.
 	 */
 	key.proc_number = procNumber;
-	return bsearch(&key, localBackendStatusTable, localNumBackends,
-				   sizeof(LocalPgBackendStatus), cmp_lbestatus);
+	ret = bsearch(&key, localBackendStatusTable, localNumBackends,
+				  sizeof(LocalPgBackendStatus), cmp_lbestatus);
+
+	/*
+	 * Under Native Pooler a pooled backend's own entry is hidden, and its
+	 * ProcNumber is the session's it runs, if any; see polar_beid.  The
+	 * session entries come last, after NumBackendStatSlots_base.
+	 */
+	if (ret != NULL && polar_pgstat_is_hidden_backend(&ret->backendStatus))
+	{
+		LocalPgBackendStatus *entry;
+
+		ret = NULL;
+		for (entry = localBackendStatusTable + localNumBackends - 1;
+			 entry >= localBackendStatusTable &&
+			 entry->proc_number >= NumBackendStatSlots_base;
+			 entry--)
+		{
+			if (entry->polar_beid == procNumber)
+			{
+				ret = entry;
+				break;
+			}
+		}
+	}
+
+	return ret;
+}
+
+/*
+ * Whether an entry is a Native Pooler pooled backend's own, which the SQL
+ * functions show through the session it runs instead.
+ */
+bool
+polar_pgstat_is_hidden_backend(PgBackendStatus *beentry)
+{
+	return POLAR_NATIVE_POOLER_RUNNING() &&
+		beentry->st_backendType == B_BACKEND &&
+		beentry->session_local_id < 0;
 }
 
 

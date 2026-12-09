@@ -279,6 +279,14 @@ typedef struct LocalPgBackendStatus
 	ProcNumber	proc_number;
 
 	/*
+	 * The backend ID the SQL functions show.  For a Native Pooler session
+	 * running on a backend, that backend's ProcNumber, the one its temporary
+	 * schema is named after; otherwise proc_number.  The xid fields below are
+	 * the process's it names.
+	 */
+	ProcNumber	polar_beid;
+
+	/*
 	 * The xid of the current transaction if available, InvalidTransactionId
 	 * if not.
 	 */
@@ -354,6 +362,7 @@ extern void polar_pgstat_report_session_backend(void);
 extern int	polar_pgstat_get_backend_pid(PgBackendStatus *beentry);
 extern struct Bitmapset *polar_pgstat_get_db_sessions(Oid databaseId);
 extern bool polar_pgstat_session_in_db(int id, Oid databaseId);
+extern bool polar_pgstat_is_hidden_backend(PgBackendStatus *beentry);
 
 extern void pgstat_clear_backend_activity_snapshot(void);
 
