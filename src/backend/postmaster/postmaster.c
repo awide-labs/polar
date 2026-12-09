@@ -1247,6 +1247,13 @@ PostmasterMain(int argc, char *argv[])
 						LOG_METAINFO_DATAFILE)));
 
 	/*
+	 * Native Pooler: before the first child, which closes them in
+	 * ClosePostmasterPorts().
+	 */
+	for (int i = 0; i < POLAR_DISPATCHER_MAX_COUNT; i++)
+		polar_dispatcher_socks[i] = PGINVALID_SOCKET;
+
+	/*
 	 * If enabled, start up syslogger collection subprocess
 	 */
 	/* POLAR */
@@ -1344,10 +1351,6 @@ PostmasterMain(int argc, char *argv[])
 	 */
 	ListenSockets = palloc(MAXLISTEN * sizeof(pgsocket));
 	on_proc_exit(CloseServerPorts, 0);
-
-	/* POLAR: Native Pooler */
-	for (int i = 0; i < POLAR_DISPATCHER_MAX_COUNT; i++)
-		polar_dispatcher_socks[i] = PGINVALID_SOCKET;
 
 	if (ListenAddresses)
 	{
