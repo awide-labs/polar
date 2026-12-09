@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **BREAKING** `polar_resource_manager` is no longer loaded by default, so
+  backends are no longer terminated when the instance nears its cgroup
+  memory limit. To keep that, add `polar_resource_manager` to
+  `shared_preload_libraries` (XCOM-275).
 - **BREAKING** `pg_cron` is no longer loaded by default. To use the job
   scheduler, add `pg_cron` to `shared_preload_libraries`; otherwise
   `CREATE EXTENSION pg_cron` fails and existing jobs do not run
