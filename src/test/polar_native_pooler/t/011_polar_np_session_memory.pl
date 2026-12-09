@@ -29,12 +29,17 @@ use PolarNativePooler;
 
 my $node = PostgreSQL::Test::Cluster->new('np_session_memory');
 $node->polar_init_primary;
-# log_statement off, so that the log holds only what the server adds.  The
-# pool is fixed, as the cases below are sized against it.
-$node->append_conf('postgresql.conf',
+# log_statement off, so that the log holds only what the server adds.
+# log_min_error_statement keeps the statement out of the dedication LOG: it
+# is the megabyte literal, and a backend writing that much to the log waits
+# for the logger, which on a host with a saturated disk waits for minutes.
+# The pool is fixed, as the cases below are sized against it.
+$node->append_conf(
+	'postgresql.conf',
 	np_conf(
 		backend_max_count => 3,
-		extra => "log_statement = none\npolar_np_shared_memory_size = '1MB'"));
+		extra => "log_statement = none\nlog_min_error_statement = fatal\n"
+		  . "polar_np_shared_memory_size = '1MB'"));
 $node->start;
 
 my $np = PolarNativePooler->new($node);
@@ -124,11 +129,18 @@ sub spill
 
 	is(wait_clients_gone(), '1', "$name: no other client");
 
+	# psql reads the statement from a file, written before the session's
+	# timer starts: query() notes what it sends and what it gets back in the
+	# regress log, here a megabyte, which on a host with a saturated disk can
+	# take longer than the whole timeout.
+	my $prepare = $node->basedir . "/$name.sql";
+	append_to_file($prepare,
+		"PREPARE $name AS SELECT '$parts', '$parts', '$parts';\n");
+
 	my $dedicated = $np->log_count($dedicated_re);
 	my $client = $np->psql_session;
 
-	my (undef, $failed) =
-	  $client->query("PREPARE $name AS SELECT '$parts', '$parts', '$parts'");
+	my (undef, $failed) = $client->query("\\i $prepare");
 	ok(!$failed, "$name: prepared");
 	$client->{stderr} = '';
 	is( $np->wait_log_count($dedicated_re, $dedicated + 1),
@@ -137,10 +149,11 @@ sub spill
 	$end->($client);
 	is(wait_clients_gone(), '1', "$name: client removed");
 
+	# The value is not returned, as query() would note it too.
 	$dedicated = $np->log_count($dedicated_re);
 	my $probe = $np->psql_session;
 	$probe->query_safe(
-		qq{SELECT set_config('search_path', '"' || repeat('y', $part) || '"', false)}
+		qq{SELECT set_config('search_path', '"' || repeat('y', $part) || '"', false) IS NOT NULL}
 	);
 	$np->log_barrier($probe);
 	is($np->log_count($dedicated_re),
