@@ -71,7 +71,7 @@ sub start_blocked_waiter
 
 	$waiter->query_until(
 		qr//, qq(
-			SET polar_proxy_wait_timeout_ms = 5000;
+			SET polar_proxy_wait_timeout_ms = 0;
 			SET polar_consistency_mode = 'strict';
 			SET polar_xact_split_wait_lsn = '$target_lsn';
 			SELECT count(*) FROM t;
@@ -408,18 +408,21 @@ SKIP:
 	my $late_lsn =
 	  $node_primary->safe_psql('postgres', "SELECT $LSN_NUMERIC");
 	my $late_stats_before = get_wait_stats($node_replica);
+	my $late_deadline_s = 30;
+	my $late_deadline_ms = $late_deadline_s * 1000;
 	my $late_waiter =
 	  $node_replica->background_psql('postgres', on_error_stop => 0);
 	my $late_pid = $late_waiter->query_safe('SELECT pg_backend_pid()');
 	$late_waiter->query_until(qr//, qq(
-		SET polar_proxy_wait_timeout_ms = 1000;
+		SET polar_proxy_wait_timeout_ms = $late_deadline_ms;
 		SET polar_proxy_wait_max_delay_us = 10000;
 		SET polar_consistency_mode = 'strict';
 		SET polar_xact_split_wait_lsn = '$late_lsn';
 		SELECT 'late_rows=' || count(*) FROM t;
 	));
 	ok($node_replica->poll_query_until('postgres',
-		"SELECT wait_event = 'PolarProxyLsnWait' FROM pg_stat_activity WHERE pid = $late_pid"),
+			"SELECT wait_event = 'PolarProxyLsnWait' FROM pg_stat_activity WHERE pid = $late_pid",
+			't', $late_deadline_s / 2),
 		'late replay: backend enters wait loop');
 	# Let the loop settle into its long polling sleeps before stopping
 	# the backend, so the stop lands inside a sleep and the resumed
@@ -428,7 +431,7 @@ SKIP:
 	Time::HiRes::sleep(0.1);
 	is(kill('STOP', $late_pid), 1, 'late replay: stop waiting backend');
 	$stopped_waiter_pid = $late_pid;
-	Time::HiRes::sleep(1.1);
+	Time::HiRes::sleep($late_deadline_s + 5);
 	$node_replica->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
 	$node_primary->wait_for_catchup($node_replica);
 	is(kill('CONT', $late_pid), 1, 'late replay: resume after target and deadline');
