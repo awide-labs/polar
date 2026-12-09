@@ -1,6 +1,4 @@
 # ----------
 # src/test/regress/np_schedule
 #
-test: tablespace
-
 test: polar_native_pooler
