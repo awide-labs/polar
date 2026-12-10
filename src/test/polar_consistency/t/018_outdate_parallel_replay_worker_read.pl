@@ -73,7 +73,7 @@ my $relfilenode = $node_primary->safe_psql($db,
 	"select relfilenode from pg_class where relname = 'test';");
 print "test relfilenode: $relfilenode\n";
 
-my $lsn = $node_primary->safe_psql($db, 'select pg_current_wal_insert_lsn();');
+my $lsn = $node_primary->safe_psql($db, 'select pg_current_wal_lsn();');
 $node_standby->poll_query_until($db,
 	"select pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn")
   or die 'standby did not catch up after initial load';
@@ -97,7 +97,7 @@ print "suspend polar_worker_read_absent_page: $result\n";
 # R0 and R1: replayed in full, so their logindex entries are dispatchable.
 $node_primary->safe_psql($db, "update test set val = 'v1' where id = 1;");
 $node_primary->safe_psql($db, "update test set val = 'v2' where id = 1;");
-my $lsn_r1 = $node_primary->safe_psql($db, 'select pg_current_wal_insert_lsn();');
+my $lsn_r1 = $node_primary->safe_psql($db, 'select pg_current_wal_lsn();');
 $node_standby->poll_query_until($db,
 	"select pg_last_wal_replay_lsn() >= '$lsn_r1'::pg_lsn")
   or die 'standby did not parse R0 and R1';
@@ -157,7 +157,7 @@ $result = $node_standby->safe_psql($db,
 	"select inject_fault('polar_stall_replay_frontier_publish', 'reset');");
 print "reset: $result\n";
 
-$lsn = $node_primary->safe_psql($db, 'select pg_current_wal_insert_lsn();');
+$lsn = $node_primary->safe_psql($db, 'select pg_current_wal_lsn();');
 $node_standby->poll_query_until($db,
 	"select pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn")
   or die 'standby did not catch up after resume';

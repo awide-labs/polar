@@ -67,7 +67,7 @@ print "other relfilenode: $other_relfilenode\n";
 
 $node_standby->start;
 
-my $lsn = $node_primary->safe_psql($db, 'select pg_current_wal_insert_lsn();');
+my $lsn = $node_primary->safe_psql($db, 'select pg_current_wal_lsn();');
 $node_standby->poll_query_until($db,
 	"select pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn")
   or die 'standby did not catch up after initial load';
@@ -93,7 +93,7 @@ print "worker parked before reading the other page in: $result\n";
 
 # R1: parsed by the startup, left to whoever reads the page first.
 $node_primary->safe_psql($db, "update test set val = 'v1';");
-$lsn = $node_primary->safe_psql($db, 'select pg_current_wal_insert_lsn();');
+$lsn = $node_primary->safe_psql($db, 'select pg_current_wal_lsn();');
 $node_standby->poll_query_until($db,
 	"select pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn")
   or die 'standby did not parse R1';
@@ -117,7 +117,7 @@ print "backend parked before the flush list insert: $result\n";
 # R2: the startup finds the buffer read in but not yet valid and marks it
 # OUTDATE, which lets the worker take it.
 $node_primary->safe_psql($db, "update test set val = 'v2';");
-$lsn = $node_primary->safe_psql($db, 'select pg_current_wal_insert_lsn();');
+$lsn = $node_primary->safe_psql($db, 'select pg_current_wal_lsn();');
 $node_standby->poll_query_until($db,
 	"select pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn")
   or die 'standby did not parse R2';
