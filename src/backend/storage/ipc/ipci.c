@@ -208,13 +208,13 @@ CalculateShmemSize(int *num_semaphores)
 	/* POLAR: add RSC shared memory size */
 	size = add_size(size, polar_rsc_shmem_size());
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	size = add_size(size, polar_shm_aset_ctl_size());
-	size = add_size(size, polar_ss_shared_memory_shmem_size());
-	size = add_size(size, polar_ss_db_role_setting_shmem_size());
-	size = add_size(size, polar_ss_dispatcher_shmem_size());
-	size = add_size(size, polar_ss_session_context_shmem_size());
-	size = add_size(size, polar_ss_path_generation_shmem_size());
+	size = add_size(size, polar_np_shared_memory_shmem_size());
+	size = add_size(size, polar_np_db_role_setting_shmem_size());
+	size = add_size(size, polar_np_dispatcher_shmem_size());
+	size = add_size(size, polar_np_session_context_shmem_size());
+	size = add_size(size, polar_np_path_generation_shmem_size());
 	/* POLAR end */
 
 	/* POLAR: add shared memory size for flashback log */
@@ -505,13 +505,13 @@ CreateSharedMemoryAndSemaphores(void)
 
 	polar_feature_shmem_init();
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	polar_shm_aset_ctl_init();
-	polar_ss_shared_memory_shmem_init();
-	polar_ss_db_role_setting_shmem_init();
-	polar_ss_dispatcher_shmem_init();
-	polar_ss_session_context_shmem_init();
-	polar_ss_path_generation_shmem_init();
+	polar_np_shared_memory_shmem_init();
+	polar_np_db_role_setting_shmem_init();
+	polar_np_dispatcher_shmem_init();
+	polar_np_session_context_shmem_init();
+	polar_np_path_generation_shmem_init();
 	/* POLAR end */
 
 #ifdef EXEC_BACKEND

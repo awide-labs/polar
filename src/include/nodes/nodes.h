@@ -292,7 +292,7 @@ typedef enum NodeTag
 	T_AllocSetContext,
 	T_SlabContext,
 	T_GenerationContext,
-	T_ShmAllocSetContext,		/* POLAR: Shared Server */
+	T_ShmAllocSetContext,		/* POLAR: Native Pooler */
 
 	/*
 	 * TAGS FOR VALUE NODES (value.h)

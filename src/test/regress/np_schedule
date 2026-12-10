@@ -3,4 +3,4 @@
 #
 test: tablespace
 
-test: polar_shared_server
+test: polar_native_pooler

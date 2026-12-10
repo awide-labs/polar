@@ -56,7 +56,11 @@ polar_pg_send_sock(pgsocket fd, pgsocket sendfd)
 
 	if (unlikely((rc = sendmsg(fd, &msg, 0)) < 0))
 	{
+		/* the caller may report %m too */
+		int			save_errno = errno;
+
 		elog(WARNING, "polar_pg_send_sock: sendmsg: chan:%d, sock:%d: %m", fd, sendfd);
+		errno = save_errno;
 		return rc;
 	}
 	return rc;
@@ -91,8 +95,12 @@ polar_pg_recv_sock(pgsocket fd)
 	msg.msg_iov = iov;
 	msg.msg_iovlen = 1;
 
+	/* n == 0 is EOF: the peer has exited, which is for the caller to judge */
 	if (unlikely((n = recvmsg(fd, &msg, 0)) <= 0))
-		elog(WARNING, "recv fd, failed chan:%d, %d: %m", fd, n);
+	{
+		if (n < 0)
+			elog(WARNING, "recv fd, failed chan:%d, %d: %m", fd, n);
+	}
 	else if (unlikely((cmptr = CMSG_FIRSTHDR(&msg)) == NULL))
 		elog(WARNING, "recv fd, null cmptr, fd not passed, chan:%d, %m", fd);
 	else if (unlikely(cmptr->cmsg_len != CMSG_LEN(sizeof(pgsocket))))

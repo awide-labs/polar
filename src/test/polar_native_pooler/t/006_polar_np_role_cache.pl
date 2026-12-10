@@ -1,4 +1,4 @@
-# Shared Server: the role membership cache in acl.c and the superuser cache in
+# Native Pooler: the role membership cache in acl.c and the superuser cache in
 # superuser.c belong to the session, not to the backend process.
 #
 # Both are consulted by every privilege check.  Once they live in the session,
@@ -24,18 +24,18 @@ use Test::More;
 use FindBin;
 use lib $FindBin::RealBin;
 
-use PolarSharedServer;
+use PolarNativePooler;
 
-my $node = PostgreSQL::Test::Cluster->new('ss_acl');
+my $node = PostgreSQL::Test::Cluster->new('np_acl');
 $node->polar_init_primary;
 
-my $ss = PolarSharedServer->new($node);
+my $np = PolarNativePooler->new($node);
 
 # max_count has to be more than 1 here for a reason of this file's own: the
 # pooled clients connect as "pooled" while every safe_psql connects as the OS
 # superuser, and the dispatcher keys its pools on database and role, so the
 # two need a backend each.
-$node->append_conf('postgresql.conf', ss_conf(backend_max_count => 16));
+$node->append_conf('postgresql.conf', np_conf(backend_max_count => 16));
 
 $node->start;
 
@@ -62,7 +62,7 @@ GRANT g1 TO r1;
 
 sub pooled_psql
 {
-	return $ss->psql_session(extra_params => [ '-U', 'pooled' ]);
+	return $np->psql_session(extra_params => [ '-U', 'pooled' ]);
 }
 
 # MEMBER reaches is_member_of_role() and so the ROLERECURSE_MEMBERS cache;
@@ -209,7 +209,7 @@ $pc->quit;
 #
 # Section 5 dedicated a backend and took it out of the pool, so ask which one
 # the pool settles on now rather than reusing the earlier answer.
-my $pooled_pid = $ss->pooled_backend_pid(extra_params => [ '-U', 'pooled' ]);
+my $pooled_pid = $np->pooled_backend_pid(extra_params => [ '-U', 'pooled' ]);
 
 my $sessions = 40;
 my $reused = 0;
@@ -221,7 +221,7 @@ foreach my $i (1 .. $sessions)
 	$node->psql(
 		'postgres',
 		"SELECT pg_has_role('grp', 'member'), pg_has_role('grp', 'usage'); "
-		  . 'SELECT pg_backend_pid()',
+		  . "SELECT $backend_pid_sql",
 		stdout => \$stdout,
 		stderr => \$stderr,
 		extra_params => [ '-U', 'pooled' ]);
@@ -237,7 +237,7 @@ is($node->safe_psql('postgres', 'SELECT 1'),
 #
 # 7. Nothing crashed or ran out of anything along the way.
 #
-$ss->assert_clean_log(
+$np->assert_clean_log(
 	[
 		qr/out of syscache_callback_list slots/,
 		'the syscache callback list did not overflow'

@@ -66,10 +66,10 @@ PerformCursorOpen(ParseState *pstate, DeclareCursorStmt *cstmt, ParamListInfo pa
 	 * would still be there when the backend is handed to the next client.
 	 * Take the backend out of the pool.
 	 */
-	if ((cstmt->options & CURSOR_OPT_HOLD) && POLAR_SS_NOT_DEDICATED())
+	if ((cstmt->options & CURSOR_OPT_HOLD) && POLAR_NP_NOT_DEDICATED())
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from PerformCursorOpen");
+		elog(LOG, "polar native pooler set dedicated from PerformCursorOpen");
 	}
 
 	/*

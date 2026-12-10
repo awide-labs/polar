@@ -14,7 +14,7 @@
 #include "utils/backend_progress.h"
 #include "utils/backend_status.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 /*-----------
@@ -41,7 +41,7 @@ pgstat_progress_start_command(ProgressCommandType cmdtype, Oid relid)
 		return;
 
 	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
-	beentry->last_backend_pid = MyProcPid;	/* POLAR: Shared Server */
+	beentry->last_backend_pid = MyProcPid;	/* POLAR: Native Pooler */
 	beentry->saved_guc_count = saved_guc_count;
 
 	beentry->st_progress_command = cmdtype;
@@ -74,7 +74,7 @@ pgstat_progress_update_param(int index, int64 val)
 		return;
 
 	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
-	beentry->last_backend_pid = MyProcPid;	/* POLAR: Shared Server */
+	beentry->last_backend_pid = MyProcPid;	/* POLAR: Native Pooler */
 	beentry->saved_guc_count = saved_guc_count;
 
 	beentry->st_progress_param[index] = val;
@@ -106,7 +106,7 @@ pgstat_progress_update_multi_param(int nparam, const int *index,
 		return;
 
 	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
-	beentry->last_backend_pid = MyProcPid;	/* POLAR: Shared Server */
+	beentry->last_backend_pid = MyProcPid;	/* POLAR: Native Pooler */
 	beentry->saved_guc_count = saved_guc_count;
 
 	for (i = 0; i < nparam; ++i)
@@ -145,7 +145,7 @@ pgstat_progress_end_command(void)
 		return;
 
 	PGSTAT_BEGIN_WRITE_ACTIVITY(beentry);
-	beentry->last_backend_pid = MyProcPid;	/* POLAR: Shared Server */
+	beentry->last_backend_pid = MyProcPid;	/* POLAR: Native Pooler */
 	beentry->saved_guc_count = saved_guc_count;
 	beentry->st_progress_command = PROGRESS_COMMAND_INVALID;
 	beentry->st_progress_command_target = InvalidOid;

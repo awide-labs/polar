@@ -784,10 +784,10 @@ Async_Listen(const char *channel)
 	 * the transaction, so it would be inherited by the next client of a
 	 * pooled backend.  Take the backend out of the pool.
 	 */
-	if (POLAR_SS_NOT_DEDICATED())
+	if (POLAR_NP_NOT_DEDICATED())
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from Async_Listen");
+		elog(LOG, "polar native pooler set dedicated from Async_Listen");
 	}
 }
 
@@ -1400,7 +1400,7 @@ asyncQueueNotificationToEntry(Notification *n, AsyncQueueEntry *qe)
 	qe->length = entryLength;
 	qe->dboid = MyDatabaseId;
 	qe->xid = GetCurrentTransactionId();
-	qe->srcPid = MyProcPid;
+	qe->srcPid = MySessionPid;
 	memcpy(qe->data, n->data, channellen + payloadlen + 2);
 }
 

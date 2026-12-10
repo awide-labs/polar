@@ -849,10 +849,10 @@ LockAcquireExtended(const LOCKTAG *locktag,
 	 * itself (VACUUM, CREATE INDEX CONCURRENTLY) never outlive their command.
 	 */
 	if (sessionLock && locktag->locktag_type == LOCKTAG_ADVISORY &&
-		POLAR_SS_NOT_DEDICATED())
+		POLAR_NP_NOT_DEDICATED())
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from LockAcquireExtended lockmode %s",
+		elog(LOG, "polar native pooler set dedicated from LockAcquireExtended lockmode %s",
 			 lockMethodTable->lockModeNames[lockmode]);
 	}
 

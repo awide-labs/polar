@@ -28,6 +28,9 @@ extern bool check_random_seed(double *newval, void **extra, GucSource source);
 extern void assign_random_seed(double newval, void *extra);
 extern const char *show_random_seed(void);
 extern bool check_client_encoding(char **newval, void **extra, GucSource source);
+extern bool polar_check_client_encoding_again(const char *newval, void **extra,
+											  Oid to_server_proc,
+											  Oid to_client_proc);
 extern void assign_client_encoding(const char *newval, void *extra);
 extern bool check_session_authorization(char **newval, void **extra, GucSource source);
 extern void assign_session_authorization(const char *newval, void *extra);

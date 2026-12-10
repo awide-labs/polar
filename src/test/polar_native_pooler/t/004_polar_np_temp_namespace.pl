@@ -1,4 +1,4 @@
-# Shared Server: the temporary schema and the search path belong to the
+# Native Pooler: the temporary schema and the search path belong to the
 # session, not to the backend.
 #
 # CREATE TEMP TABLE takes the backend out of the pool, so that path cannot
@@ -21,14 +21,14 @@ use Time::HiRes qw(usleep);
 use FindBin;
 use lib $FindBin::RealBin;
 
-use PolarSharedServer;
+use PolarNativePooler;
 
-my $node = PostgreSQL::Test::Cluster->new('ss_temp');
+my $node = PostgreSQL::Test::Cluster->new('np_temp');
 $node->polar_init_primary;
 
-my $ss = PolarSharedServer->new($node);
+my $np = PolarNativePooler->new($node);
 
-$node->append_conf('postgresql.conf', ss_conf(backend_max_count => 16));
+$node->append_conf('postgresql.conf', np_conf(backend_max_count => 16));
 
 $node->start;
 
@@ -75,11 +75,11 @@ sub make_temp_function
 
 # The first client on a fresh pool is not necessarily the one the pool settles
 # on, so open one and drop it before asking.
-my $warmup = $ss->psql_session();
+my $warmup = $np->psql_session();
 $warmup->query_safe('SELECT 1');
 $warmup->quit;
 
-my $pooled_pid = $ss->pooled_backend_pid();
+my $pooled_pid = $np->pooled_backend_pid();
 
 #
 # 1. Owning a temporary schema and being in the pool are mutually exclusive.
@@ -90,14 +90,14 @@ my $pooled_pid = $ss->pooled_backend_pid();
 #    client stayed pooled, was parked with objects in its schema, and lost them
 #    to the next client that created a temporary table on that backend.
 #
-my $a = $ss->psql_session();
+my $a = $np->psql_session();
 is(backend_pid($a), $pooled_pid, 'session A starts on the pooled backend');
 
 make_temp_function($a, 'secret', 'session-A-private-data');
 my $a_schema = temp_schema($a);
 isnt($a_schema, '0', 'session A now owns a temporary schema');
 
-my $b = $ss->psql_session();
+my $b = $np->psql_session();
 isnt(backend_pid($b), backend_pid($a),
 	'a client owning a temporary schema left the pool');
 
@@ -117,7 +117,7 @@ is(temp_schema($a), $a_schema, 'session A still owns the same schema');
 is(temp_schema($b), '0',
 	'a client with an empty temporary schema released it at commit');
 
-my $c = $ss->psql_session();
+my $c = $np->psql_session();
 is(backend_pid($c), backend_pid($b),
 	'and stayed in the pool: the next client landed on it');
 
@@ -150,12 +150,12 @@ $a->quit;
 #    these two are on different backends by construction; what is checked here
 #    is that the state each of them ends up with is its own.
 #
-my $ta = $ss->psql_session();
+my $ta = $np->psql_session();
 $ta->query_safe('CREATE TEMP TABLE atmp(v text)');
 $ta->query_safe("INSERT INTO atmp VALUES ('a-rows')");
 my $ta_schema = temp_schema($ta);
 
-my $tb = $ss->psql_session();
+my $tb = $np->psql_session();
 isnt(backend_pid($tb), backend_pid($ta),
 	'a client that made a temporary table kept its backend to itself');
 
@@ -199,9 +199,9 @@ isnt(
 $tb->quit;
 $ta->quit;
 
-is($ss->wait_for(temp_relation_count('atmp'), '0'),
+is($np->wait_for(temp_relation_count('atmp'), '0'),
 	'0', 'the first client\'s temp table is gone after it disconnected');
-is($ss->wait_for(temp_relation_count('probe2'), '0'),
+is($np->wait_for(temp_relation_count('probe2'), '0'),
 	'0', 'the second client\'s temp table is gone after it disconnected');
 
 #
@@ -211,38 +211,38 @@ is($ss->wait_for(temp_relation_count('probe2'), '0'),
 #    vanished without sending one.
 #
 # graceful quit
-$pooled_pid = $ss->pooled_backend_pid();
-my $g = $ss->psql_session();
+$pooled_pid = $np->pooled_backend_pid();
+my $g = $np->psql_session();
 is(backend_pid($g), $pooled_pid, 'the graceful-quit client is pooled');
 make_temp_function($g, 'f_quit', 'quit');
 $g->quit;
-is($ss->wait_for(temp_function_count('f_quit'), '0'),
+is($np->wait_for(temp_function_count('f_quit'), '0'),
 	'0', 'a graceful disconnect removes the temporary objects');
 
 # idle at disconnect: let the session be parked with no backend first
-my $i = $ss->psql_session();
+my $i = $np->psql_session();
 make_temp_function($i, 'f_idle', 'idle');
 usleep(500_000);
 $i->quit;
-is($ss->wait_for(temp_function_count('f_idle'), '0'),
+is($np->wait_for(temp_function_count('f_idle'), '0'),
 	'0', 'disconnecting from idle removes the temporary objects');
 
 # inside an open transaction
-my $x = $ss->psql_session();
+my $x = $np->psql_session();
 make_temp_function($x, 'f_xact', 'xact');
 $x->query_safe('BEGIN');
 $x->query_safe('SELECT 1');
 $x->quit;
-is($ss->wait_for(temp_function_count('f_xact'), '0'),
+is($np->wait_for(temp_function_count('f_xact'), '0'),
 	'0', 'disconnecting inside a transaction removes the temporary objects');
 
 # the client is killed outright, so no Terminate message is ever sent
-my $k = $ss->psql_session();
+my $k = $np->psql_session();
 make_temp_function($k, 'f_kill', 'kill');
 is($node->safe_psql('postgres', temp_function_count('f_kill')),
 	'1', 'the killed client did create its temporary function');
 $k->{run}->kill_kill;
-is($ss->wait_for(temp_function_count('f_kill'), '0'),
+is($np->wait_for(temp_function_count('f_kill'), '0'),
 	'0', 'a client killed outright still has its temporary objects removed');
 
 #
@@ -252,8 +252,8 @@ $node->safe_psql('postgres',
 	'CREATE SCHEMA sa; CREATE TABLE sa.t(i int); '
 	  . 'CREATE SCHEMA sb; CREATE TABLE sb.t(i int)');
 
-my $pa = $ss->psql_session();
-my $pb = $ss->psql_session();
+my $pa = $np->psql_session();
+my $pb = $np->psql_session();
 is(backend_pid($pa), backend_pid($pb),
 	'the two search path sessions share one backend');
 
@@ -312,7 +312,7 @@ $pa->quit;
 my $sessions = 30;
 my $reused = 0;
 
-$pooled_pid = $ss->pooled_backend_pid();
+$pooled_pid = $np->pooled_backend_pid();
 
 foreach my $i (1 .. $sessions)
 {
@@ -321,7 +321,7 @@ foreach my $i (1 .. $sessions)
 	$node->psql(
 		'postgres',
 		'BEGIN; CREATE TEMP TABLE oc(i int) ON COMMIT DROP; COMMIT; '
-		  . 'SELECT pg_backend_pid()',
+		  . "SELECT $backend_pid_sql",
 		stdout => \$stdout,
 		stderr => \$stderr);
 	chomp $stdout;
@@ -346,7 +346,7 @@ is($node->safe_psql('postgres', 'SELECT 1'),
 $node->append_conf(
 	'postgresql.conf', q{
 shared_preload_libraries = 'plpgsql'
-polar_ss_backend_max_count = 2
+polar_np_backend_max_count = 2
 });
 $node->restart;
 
@@ -354,7 +354,7 @@ $node->restart;
 my $functions = 100;
 my $bumps = 50;
 
-$ss->create_path_tables('a', 'b');
+$np->create_path_tables('a', 'b');
 
 # Called qualified: path "a" alone does not include public.
 $node->safe_psql(
@@ -367,8 +367,8 @@ $node->safe_psql(
 			  . "\n"
 		} (1 .. $functions)));
 
-my $planner = $ss->psql_session();
-my $s = $ss->psql_session();
+my $planner = $np->psql_session();
+my $s = $np->psql_session();
 
 # Plan under path b, one generation per function.  The open transaction
 # pins the planner to its backend and keeps S off it.
@@ -394,7 +394,7 @@ $s->query_safe('COMMIT');
 $planner->query_safe('COMMIT');
 
 # Hold the other backend so S's next transaction lands on the plans.
-my ($holder, @clients) = $ss->hold_backend($other_pid);
+my ($holder, @clients) = $np->hold_backend($other_pid);
 is(backend_pid($holder), $other_pid, 'the other backend is held');
 
 # Every function must replan for path a.
@@ -425,7 +425,7 @@ $planner->quit;
 #
 # 8. Nothing crashed or ran out of anything along the way.
 #
-$ss->assert_clean_log(
+$np->assert_clean_log(
 	[
 		qr/out of before_shmem_exit slots/,
 		'the process exit callback list did not overflow'

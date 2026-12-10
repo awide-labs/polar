@@ -184,11 +184,11 @@ precheck-main-install:
 
 precheck-main: precheck-main-check precheck-main-install
 
-precheck: plcheck dccheck-lite datamax-check-lite polar-px-check precheck-main
+precheck: plcheck dccheck-lite datamax-check-lite polar-px-check npcheck precheck-main
 
 precheck-main-ci: precheck-main-check
 
-precheck-ci: precheck-main-ci plcheck datamax-check-lite polar-px-check
+precheck-ci: precheck-main-ci plcheck datamax-check-lite polar-px-check npcheck
 
 covcheck: coverage-html
 	$(top_srcdir)/src/tools/delta_coverage.pl -f coverage/delta_coverage.txt -p $(LAST_COMMIT)
@@ -227,6 +227,12 @@ datamax-check-lite: | temp-install
 datamax-check: | temp-install
 	$(MAKE) -C src/test/polar_datamax check PROVE_FLAGS="$(PROVE_FLAGS)"
 
+# Native Pooler TAP suite and regression suites.
+npcheck: | temp-install
+	$(MAKE) -C src/test/polar_native_pooler check PROVE_FLAGS="$(PROVE_FLAGS)"
+	$(MAKE) -C src/test/regress check_np_fifo check_np_disposable \
+		check_np_dedicated check_np_oom
+
 
 #
 # POLAR end
@@ -234,4 +240,5 @@ datamax-check: | temp-install
 
 .PHONY: dist distdir distcheck docs install-docs world check-world install-world \
 	installcheck-world headerscheck cpluspluscheck \
-	covcheck precheck stylecheck dccheck datamax-check datamax-check-lite
+	covcheck precheck stylecheck dccheck datamax-check datamax-check-lite \
+	npcheck

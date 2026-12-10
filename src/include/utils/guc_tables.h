@@ -124,7 +124,7 @@ enum config_group
 	POLAR_PROXY,
 	POLAR_IO_MANAGEMENT,
 	POLAR_CSN,
-	POLAR_SHARED_SERVER,
+	POLAR_NATIVE_POOLER,
 	/* POLAR px */
 	PX_WORKER_IDENTITY,
 	PX_ARRAY_TUNING,
@@ -219,6 +219,7 @@ struct config_generic
 
 #define is_session_dedicated_guc(gen)	(((gen)->flags & GUC_SESSION_DEDICATED) != 0)
 #define is_session_in_trans_guc(gen)	(((gen)->flags & GUC_ASSIGN_IN_TRANS) != 0)
+#define is_session_check_on_restore_guc(gen)	(((gen)->flags & GUC_CHECK_ON_RESTORE) != 0)
 
 /* GUC records for specific variable types */
 

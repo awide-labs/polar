@@ -61,8 +61,8 @@ polar_handle_monitor_hook(PolarHookActionType action, void *args)
 			polar_check_signal_mctx();
 			break;
 
-		case POLAR_SS_CHECK_SIGNAL_MCTX:
-			/* POLAR: Shared Server - handle session signal context */
+		case POLAR_NP_CHECK_SIGNAL_MCTX:
+			/* POLAR: Native Pooler - handle session signal context */
 			polar_check_signal_mctx();
 			break;
 

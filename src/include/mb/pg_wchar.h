@@ -629,6 +629,14 @@ extern int	pg_database_encoding_max_length(void);
 extern mbcharacter_incrementer pg_database_encoding_character_incrementer(void);
 
 extern int	PrepareClientEncoding(int encoding);
+extern void polar_get_client_conversion_procs(Oid *to_server_proc,
+											  Oid *to_client_proc);
+extern int	polar_prepare_client_encoding_procs(int encoding,
+												Oid to_server_proc,
+												Oid to_client_proc);
+extern void polar_forget_session_client_encoding_procs(void);
+extern PGDLLIMPORT bool polar_applying_backend_settings;
+extern PGDLLIMPORT bool polar_reloading_backend_settings;
 extern int	SetClientEncoding(int encoding);
 extern void InitializeClientEncoding(void);
 extern int	pg_get_client_encoding(void);

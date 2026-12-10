@@ -6,8 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [15.18.3] - 2026-12-10
+
 ### Added
 
+- Add Native Pooler, a connection pool built into the server: many client
+  connections share a small pool of backends. Disabled by default (XCOM-268)
 - Add `polar_send_xlog_meta_size` to limit the size of a single WAL
   message to a shared-storage replica. It defaults to 128kB and takes
   effect on reload (XCOM-239)
@@ -335,5 +339,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is 3 or 5, cutting idle-system latency from ~100ms to single-digit
   milliseconds (XCOM-160)
 
-[unreleased]: https://github.com/awide-labs/polar/compare/v15.18.2..POLARDB_15_STABLE
+[unreleased]: https://github.com/awide-labs/polar/compare/v15.18.3..POLARDB_15_STABLE
+[15.18.3]: https://github.com/awide-labs/polar/compare/v15.18.2..v15.18.3
 [15.18.2]: https://github.com/awide-labs/polar/compare/6fcfdc2993a..v15.18.2

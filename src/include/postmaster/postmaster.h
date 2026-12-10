@@ -81,7 +81,7 @@ extern void ShmemBackendArrayAllocation(void);
 /* POLAR */
 extern void polar_assign_enable_send_stop(bool newval, void *extra);
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 extern void processCancelRequest(Port *port, void *pkt);
 extern bool RandomCancelKey(int32 *cancel_key);
 extern int	polar_parse_startup_packet(Port *port, MemoryContext memctx,

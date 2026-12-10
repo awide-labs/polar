@@ -713,7 +713,7 @@ StreamConnection(pgsocket server_fd, Port *port, bool polar_skip_accept)
 {
 	/* accept connection and fill in the client (remote) address */
 	/*
-	 * POLAR: Shared Server - polar_skip_accept skips accept for existing
+	 * POLAR: Native Pooler - polar_skip_accept skips accept for existing
 	 * socket
 	 */
 	port->raddr.salen = sizeof(port->raddr.addr);
@@ -737,7 +737,7 @@ StreamConnection(pgsocket server_fd, Port *port, bool polar_skip_accept)
 		return STATUS_ERROR;
 	}
 
-	/* POLAR: Get real client address of ALB / Shared Server */
+	/* POLAR: Get real client address of ALB / Native Pooler */
 	if (polar_skip_accept)
 	{
 		port->raddr.salen = sizeof(port->raddr.addr);

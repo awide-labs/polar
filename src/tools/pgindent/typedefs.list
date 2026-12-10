@@ -1895,9 +1895,9 @@ PMINIDUMP_USER_STREAM_INFORMATION
 PMSignalData
 PMSignalReason
 PMState
+POLAR_NP_COL_DEF
 POLAR_PROC_GLOBAL_IO_READ
 POLAR_PROC_IO
-POLAR_SS_COL_DEF
 POLYGON
 PQArgBlock
 PQEnvironmentOption
@@ -2166,6 +2166,7 @@ PolarNodeType
 PolarProcIOStat
 PolarProcStatm
 PolarReleaseAssertLevel
+PolarReportedGUC
 PolarRfqSplitState
 PolarSessionAcl
 PolarSessionContext

@@ -104,7 +104,7 @@ typedef struct MemoryContextMethods
 	/* POLAR end */
 } MemoryContextMethods;
 
-/* POLAR: Shared Server - fallback data for shared memory contexts */
+/* POLAR: Native Pooler - fallback data for shared memory contexts */
 typedef struct MemoryContextFallbackData
 {
 	const char *parent_name;	/* context name (just for debugging) */
@@ -130,7 +130,7 @@ typedef struct MemoryContextData
 	const char *name;			/* context name (just for debugging) */
 	const char *ident;			/* context ID if any (just for debugging) */
 	MemoryContextCallback *reset_cbs;	/* list of reset/delete callbacks */
-	MemoryContextFallbackData fallback; /* POLAR: Shared Server */
+	MemoryContextFallbackData fallback; /* POLAR: Native Pooler */
 } MemoryContextData;
 
 /* utils/palloc.h contains typedef struct MemoryContextData *MemoryContext */
@@ -148,6 +148,6 @@ typedef struct MemoryContextData
 	  IsA((context), SlabContext) || \
 	  IsA((context), GenerationContext) || \
 	  IsA((context), AlignedAllocRedirectContext) || \
-	  IsA((context), ShmAllocSetContext)))	/* POLAR: Shared Server */
+	  IsA((context), ShmAllocSetContext)))	/* POLAR: Native Pooler */
 
 #endif							/* MEMNODES_H */

@@ -805,13 +805,13 @@ LANGUAGE C PARALLEL SAFE;
 CREATE OR REPLACE VIEW polar_shm_aset_ctl AS
 	SELECT * FROM polar_shm_aset_ctl();
 
--- shared server
+-- native pooler
 CREATE FUNCTION polar_dispatcher_pid()
 RETURNS int4
 AS 'MODULE_PATHNAME', 'polar_dispatcher_pid'
 LANGUAGE C STABLE PARALLEL RESTRICTED;
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 CREATE FUNCTION polar_session_backend_pid()
 RETURNS int4
 AS 'MODULE_PATHNAME', 'polar_session_backend_pid'

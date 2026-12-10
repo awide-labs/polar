@@ -66,13 +66,13 @@
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "utils/polar_session_inval.h"
 #include "storage/polar_session_context.h"
 #include "storage/proc.h"
 
 /*
- * POLAR: Shared Server - Session namespace state structure
+ * POLAR: Native Pooler - Session namespace state structure
  */
 typedef struct PolarSessionNamespace
 {
@@ -203,7 +203,7 @@ polar_inval_namespace_path(void)
  * namespaceUser is the userid the path has been computed for.
  *
  * Note: all data pointed to by these List variables is in TopMemoryContext,
- * or, under Shared Server, in the session's own memory context -- see
+ * or, under Native Pooler, in the session's own memory context -- see
  * POLAR_NAMESPACE_TOP_CONTEXT() below.
  *
  * activePathGeneration is incremented whenever the effective values of
@@ -224,7 +224,7 @@ polar_inval_namespace_path(void)
  * in the session's own context instead.
  */
 #define POLAR_NAMESPACE_TOP_CONTEXT() \
-	(POLAR_SS_NOT_DEDICATED() ? polar_session()->memory_context : TopMemoryContext)
+	(POLAR_NP_NOT_DEDICATED() ? polar_session()->memory_context : TopMemoryContext)
 
 /* These variables define the actually active state: */
 
@@ -305,23 +305,23 @@ polar_next_path_generation(void)
 }
 
 Size
-polar_ss_path_generation_shmem_size(void)
+polar_np_path_generation_shmem_size(void)
 {
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return 0;
 	return sizeof(pg_atomic_uint64);
 }
 
 void
-polar_ss_path_generation_shmem_init(void)
+polar_np_path_generation_shmem_init(void)
 {
 	bool		found;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
 	polar_shared_path_generation = (pg_atomic_uint64 *)
-		ShmemInitStruct("pss path generation", sizeof(pg_atomic_uint64),
+		ShmemInitStruct("pnp path generation", sizeof(pg_atomic_uint64),
 						&found);
 	if (!found)
 		pg_atomic_init_u64(polar_shared_path_generation, 1);
@@ -3517,7 +3517,7 @@ GetTempNamespaceState(Oid *tempNamespaceId, Oid *tempToastNamespaceId)
  * we ensure they will have the same notion of the search path as their leader
  * does.
  *
- * Under Shared Server, a parallel worker never serves a client, so
+ * Under Native Pooler, a parallel worker never serves a client, so
  * polar_session() there is its own process' private session and these
  * assignments stay inside it.  The asserts still hold: that session is freshly
  * zeroed and IsParallelWorker() keeps InitTempTableNamespace() out.
@@ -4281,7 +4281,7 @@ AtEOXact_Namespace(bool isCommit, bool parallel)
 	 * process, so this is a good place to do it.)
 	 *
 	 * Upstream reaches this once per process, because a process is a session.
-	 * Under Shared Server it is once per session, and before_shmem_exit()
+	 * Under Native Pooler it is once per session, and before_shmem_exit()
 	 * holds only MAX_ON_EXITS entries, so registering unconditionally would
 	 * kill the backend on the twenty-first client that used a temporary
 	 * schema.  One registration is enough: a session that leaves before the
@@ -4482,9 +4482,9 @@ polar_temp_namespace_is_empty(Oid namespaceId)
  * ON COMMIT DROP relations are already gone and catalog access is still legal.
  */
 void
-polar_ss_settle_temp_namespace(void)
+polar_np_settle_temp_namespace(void)
 {
-	if (!POLAR_SS_NOT_DEDICATED() || !OidIsValid(myTempNamespace))
+	if (!POLAR_NP_NOT_DEDICATED() || !OidIsValid(myTempNamespace))
 		return;
 
 	/* make this transaction's own deletions visible to the scan */
@@ -4501,7 +4501,7 @@ polar_ss_settle_temp_namespace(void)
 	else
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from temp namespace");
+		elog(LOG, "polar native pooler set dedicated from temp namespace");
 	}
 }
 
@@ -4539,7 +4539,7 @@ RemoveTempRelations(Oid tempNamespaceId)
 /*
  * Callback to remove temp relations at backend exit.
  *
- * Under Shared Server it is registered once per process (see
+ * Under Native Pooler it is registered once per process (see
  * AtEOXact_Namespace), so it cleans out whichever session is loaded at exit.
  * The rest clean themselves out when their client goes away.
  */
@@ -4670,10 +4670,10 @@ InitializeSearchPath(void)
 		 * once it is given one. A pooled backend reaches this point once per
 		 * session.
 		 */
-		polar_ss_cache_register_syscache_callback(NAMESPACEOID,
+		polar_np_cache_register_syscache_callback(NAMESPACEOID,
 												  NamespaceCallback,
 												  (Datum) 0);
-		polar_ss_cache_register_syscache_callback(AUTHOID,
+		polar_np_cache_register_syscache_callback(AUTHOID,
 												  NamespaceCallback,
 												  (Datum) 0);
 

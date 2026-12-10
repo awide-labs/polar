@@ -245,6 +245,7 @@ InitProcGlobal(void)
 			LWLockInitialize(&(procs[i].fpInfoLock), LWTRANCHE_LOCK_FASTPATH);
 		}
 		procs[i].pgprocno = i;
+		SpinLockInit(&procs[i].polar_np_lock);
 
 		/*
 		 * Newly created PGPROCs for normal backends, autovacuum and bgworkers
@@ -465,10 +466,20 @@ InitProcess(void)
 	MyProc->tempNamespaceId = InvalidOid;
 	MyProc->isBackgroundWorker = !AmRegularBackendProcess();
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	MyProc->isPolarDispatcher = IsPolarDispatcher;
+
+	/*
+	 * After the pid: a dispatcher's store meant for this PGPROC's previous
+	 * owner is either reset here or sees the pid is not that owner's.
+	 */
+	SpinLockAcquire(&MyProc->polar_np_lock);
+	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
+	MyProc->polar_is_backend_closing = false;
+	SpinLockRelease(&MyProc->polar_np_lock);
+	MyProc->polar_session_pid = MyProcPid;
 
 	MyProc->delayChkptFlags = 0;
 	MyProc->statusFlags = 0;
@@ -676,10 +687,13 @@ InitAuxiliaryProcess(void)
 	MyProc->tempNamespaceId = InvalidOid;
 	MyProc->isBackgroundWorker = true;
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	MyProc->isPolarDispatcher = IsPolarDispatcher;
+	MyProc->polar_is_pooled_backend = false;
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
+	MyProc->polar_is_backend_closing = false;
+	MyProc->polar_session_pid = MyProcPid;
 
 	MyProc->delayChkptFlags = 0;
 	MyProc->statusFlags = 0;
@@ -1564,7 +1578,7 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable)
 					DescribeLockTag(&locktagbuf, &locktag_copy);
 					appendStringInfo(&logbuf,
 									 "Process %d waits for %s on %s.",
-									 MyProcPid,
+									 MySessionPid,
 									 GetLockmodeName(lockmethod_copy, lockmode),
 									 locktagbuf.data);
 
@@ -1640,6 +1654,9 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable)
 			 *
 			 * lock->procLocks contains all processes which hold or wait for
 			 * this lock.
+			 *
+			 * A backend is named by the session it is running, as in the
+			 * deadlock report.
 			 */
 
 			LWLockAcquire(partitionLock, LW_SHARED);
@@ -1659,24 +1676,24 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable)
 					if (first_waiter)
 					{
 						appendStringInfo(&lock_waiters_sbuf, "%d",
-										 proclock->tag.myProc->pid);
+										 proclock->tag.myProc->polar_session_pid);
 						first_waiter = false;
 					}
 					else
 						appendStringInfo(&lock_waiters_sbuf, ", %d",
-										 proclock->tag.myProc->pid);
+										 proclock->tag.myProc->polar_session_pid);
 				}
 				else
 				{
 					if (first_holder)
 					{
 						appendStringInfo(&lock_holders_sbuf, "%d",
-										 proclock->tag.myProc->pid);
+										 proclock->tag.myProc->polar_session_pid);
 						first_holder = false;
 					}
 					else
 						appendStringInfo(&lock_holders_sbuf, ", %d",
-										 proclock->tag.myProc->pid);
+										 proclock->tag.myProc->polar_session_pid);
 
 					lockHoldersNum++;
 				}
@@ -1690,7 +1707,7 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable)
 			if (deadlock_state == DS_SOFT_DEADLOCK)
 				ereport(LOG,
 						(errmsg("process %d avoided deadlock for %s on %s by rearranging queue order after %ld.%03d ms",
-								MyProcPid, modename, buf.data, msecs, usecs),
+								MySessionPid, modename, buf.data, msecs, usecs),
 						 (errdetail_log_plural("Process holding the lock: %s. Wait queue: %s.",
 											   "Processes holding the lock: %s. Wait queue: %s.",
 											   lockHoldersNum, lock_holders_sbuf.data, lock_waiters_sbuf.data))));
@@ -1705,7 +1722,7 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable)
 				 */
 				ereport(LOG,
 						(errmsg("process %d detected deadlock while waiting for %s on %s after %ld.%03d ms",
-								MyProcPid, modename, buf.data, msecs, usecs),
+								MySessionPid, modename, buf.data, msecs, usecs),
 						 (errdetail_log_plural("Process holding the lock: %s. Wait queue: %s.",
 											   "Processes holding the lock: %s. Wait queue: %s.",
 											   lockHoldersNum, lock_holders_sbuf.data, lock_waiters_sbuf.data))));
@@ -1714,14 +1731,14 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable)
 			if (myWaitStatus == PROC_WAIT_STATUS_WAITING)
 				ereport(LOG,
 						(errmsg("process %d still waiting for %s on %s after %ld.%03d ms",
-								MyProcPid, modename, buf.data, msecs, usecs),
+								MySessionPid, modename, buf.data, msecs, usecs),
 						 (errdetail_log_plural("Process holding the lock: %s. Wait queue: %s.",
 											   "Processes holding the lock: %s. Wait queue: %s.",
 											   lockHoldersNum, lock_holders_sbuf.data, lock_waiters_sbuf.data))));
 			else if (myWaitStatus == PROC_WAIT_STATUS_OK)
 				ereport(LOG,
 						(errmsg("process %d acquired %s on %s after %ld.%03d ms",
-								MyProcPid, modename, buf.data, msecs, usecs)));
+								MySessionPid, modename, buf.data, msecs, usecs)));
 			else
 			{
 				Assert(myWaitStatus == PROC_WAIT_STATUS_ERROR);
@@ -1738,7 +1755,7 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable)
 				if (deadlock_state != DS_HARD_DEADLOCK)
 					ereport(LOG,
 							(errmsg("process %d failed to acquire %s on %s after %ld.%03d ms",
-									MyProcPid, modename, buf.data, msecs, usecs),
+									MySessionPid, modename, buf.data, msecs, usecs),
 							 (errdetail_log_plural("Process holding the lock: %s. Wait queue: %s.",
 												   "Processes holding the lock: %s. Wait queue: %s.",
 												   lockHoldersNum, lock_holders_sbuf.data, lock_waiters_sbuf.data))));

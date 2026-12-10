@@ -1,7 +1,7 @@
-# Shared Server: a library preloaded at backend start takes the backend out of
+# Native Pooler: a library preloaded at backend start takes the backend out of
 # the pool, just as the same library would if it were loaded on demand.
 #
-# Shared Server dedicates a backend -- takes it out of the pool, so it serves
+# Native Pooler dedicates a backend -- takes it out of the pool, so it serves
 # one client and exits with it -- whenever it loads a library that has a
 # _PG_init(), because such a module keeps state in the process that the next
 # client would inherit.  What is checked here:
@@ -28,14 +28,14 @@ use Test::More;
 use FindBin;
 use lib $FindBin::RealBin;
 
-use PolarSharedServer;
+use PolarNativePooler;
 
-my $node = PostgreSQL::Test::Cluster->new('ss_preload');
+my $node = PostgreSQL::Test::Cluster->new('np_preload');
 $node->polar_init_primary;
 
-my $ss = PolarSharedServer->new($node);
+my $np = PolarNativePooler->new($node);
 
-$node->append_conf('postgresql.conf', ss_conf(backend_max_count => 8));
+$node->append_conf('postgresql.conf', np_conf(backend_max_count => 8));
 
 # local_preload_libraries only looks in $libdir/plugins/, which no build
 # creates.  A symlink is enough, and keeps the inode the same as $libdir's
@@ -50,18 +50,18 @@ my $plugin_ok = eval {
 $node->start;
 
 my $loaded_re =
-  qr/polar shared server set dedicated from internal_load_library '[^']*plpgsql\.so'/;
+  qr/polar native pooler set dedicated from internal_load_library '[^']*plpgsql\.so'/;
 
 #
 # 0. Control: with nothing preloaded, consecutive clients do share one
 #    backend.  Every case below says "a different backend", which would be
 #    trivially true if the pool never reused one.
 #
-my $control = $ss->psql_session();
+my $control = $np->psql_session();
 my $pooled_pid = backend_pid($control);
 $control->quit;
 
-my $control2 = $ss->psql_session();
+my $control2 = $np->psql_session();
 is(backend_pid($control2), $pooled_pid,
 	'control: a client that preloads nothing reuses the pooled backend');
 $control2->quit;
@@ -77,18 +77,18 @@ sub preload_dedicates
 {
 	my ($name, $dbname) = @_;
 
-	my $before = $ss->log_count($loaded_re);
+	my $before = $np->log_count($loaded_re);
 
-	my $first = $ss->psql_session(dbname => $dbname);
+	my $first = $np->psql_session(dbname => $dbname);
 	my $first_pid = backend_pid($first);
-	is($ss->wait_log_count($loaded_re, $before + 1),
+	is($np->wait_log_count($loaded_re, $before + 1),
 		$before + 1, "$name: the first client's backend escalated");
 
-	my $second = $ss->psql_session(dbname => $dbname);
+	my $second = $np->psql_session(dbname => $dbname);
 	my $second_pid = backend_pid($second);
 	isnt($second_pid, $first_pid,
 		"$name: the second client landed on a different backend");
-	is($ss->wait_log_count($loaded_re, $before + 2),
+	is($np->wait_log_count($loaded_re, $before + 2),
 		$before + 2, "$name: and its backend escalated too");
 
 	$first->quit;
@@ -101,11 +101,11 @@ sub preload_dedicates
 #    process_session_preload_libraries() from InitPostgres(), with the
 #    backend's own private session still current.
 #
-$node->safe_psql('postgres', 'CREATE DATABASE ss_session_preload');
+$node->safe_psql('postgres', 'CREATE DATABASE np_session_preload');
 $node->safe_psql('postgres',
-	q{ALTER DATABASE ss_session_preload SET session_preload_libraries = 'plpgsql'}
+	q{ALTER DATABASE np_session_preload SET session_preload_libraries = 'plpgsql'}
 );
-preload_dedicates('session_preload_libraries', 'ss_session_preload');
+preload_dedicates('session_preload_libraries', 'np_session_preload');
 
 #
 # 2. local_preload_libraries.  Loaded from the same function, one call later,
@@ -116,11 +116,11 @@ SKIP:
 {
 	skip "could not create $pkglibdir/plugins", 3 unless $plugin_ok;
 
-	$node->safe_psql('postgres', 'CREATE DATABASE ss_local_preload');
+	$node->safe_psql('postgres', 'CREATE DATABASE np_local_preload');
 	$node->safe_psql('postgres',
-		q{ALTER DATABASE ss_local_preload SET local_preload_libraries = 'plpgsql'}
+		q{ALTER DATABASE np_local_preload SET local_preload_libraries = 'plpgsql'}
 	);
-	preload_dedicates('local_preload_libraries', 'ss_local_preload');
+	preload_dedicates('local_preload_libraries', 'np_local_preload');
 }
 
 #
@@ -132,48 +132,48 @@ SKIP:
 $node->append_conf('postgresql.conf', q{shared_preload_libraries = 'plpgsql'});
 $node->restart;
 
-my $any_re = qr/polar shared server set dedicated from internal_load_library/;
-my $before_shared = $ss->log_count($any_re);
+my $any_re = qr/polar native pooler set dedicated from internal_load_library/;
+my $before_shared = $np->log_count($any_re);
 
-my $shared = $ss->psql_session();
+my $shared = $np->psql_session();
 my $shared_pid = backend_pid($shared);
 
 # Proves the library really is there: without it this would fail, and on a
 # backend that had loaded it itself this would have dedicated (the first
 # plpgsql function in a backend is what loads plpgsql.so).
 $shared->query_safe('DO $$ BEGIN NULL; END $$');
-$ss->log_barrier($shared);
+$np->log_barrier($shared);
 $shared->quit;
 
-my $shared2 = $ss->psql_session();
+my $shared2 = $np->psql_session();
 is(backend_pid($shared2), $shared_pid,
 	'shared_preload_libraries: consecutive clients still share one backend');
 $shared2->quit;
 
-is($ss->log_count($any_re), $before_shared,
+is($np->log_count($any_re), $before_shared,
 	'shared_preload_libraries: no escalation logged');
 
 # The same file named in session_preload_libraries is now a no-op load, so it
 # must not dedicate either.
-my $again = $ss->psql_session(dbname => 'ss_session_preload');
+my $again = $np->psql_session(dbname => 'np_session_preload');
 my $again_pid = backend_pid($again);
-$ss->log_barrier($again);
+$np->log_barrier($again);
 $again->quit;
 
-my $again2 = $ss->psql_session(dbname => 'ss_session_preload');
+my $again2 = $np->psql_session(dbname => 'np_session_preload');
 is(backend_pid($again2), $again_pid,
 	'a session-preloaded library already loaded by the postmaster does not dedicate'
 );
 $again2->quit;
 
-is($ss->log_count($any_re), $before_shared,
+is($np->log_count($any_re), $before_shared,
 	'and logs no escalation either');
 
 #
 # 4. Nothing crashed along the way.
 #
 is($node->safe_psql('postgres', 'SELECT 1'), '1', 'node is still up');
-$ss->assert_clean_log();
+$np->assert_clean_log();
 
 $node->stop;
 

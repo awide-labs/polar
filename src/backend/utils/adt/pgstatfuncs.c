@@ -33,7 +33,7 @@
 #include "utils/inet.h"
 #include "utils/timestamp.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 #define UINT32_ACCESS_ONCE(var)		 ((uint32)(*((volatile uint32 *)&(var))))
@@ -506,8 +506,8 @@ pg_stat_get_progress_info(PG_FUNCTION_ARGS)
 
 		beentry = &local_beentry->backendStatus;
 
-		/* POLAR: Shared Server - only show session pid */
-		if (POLAR_SHARED_SERVER_RUNNING() &&
+		/* POLAR: Native Pooler - only show session pid */
+		if (POLAR_NATIVE_POOLER_RUNNING() &&
 			beentry->st_backendType == B_BACKEND &&
 			beentry->session_local_id < 0)
 			continue;
@@ -608,8 +608,8 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 
 		beentry = &local_beentry->backendStatus;
 
-		/* POLAR: Shared Server - only show session pid */
-		if (POLAR_SHARED_SERVER_RUNNING() &&
+		/* POLAR: Native Pooler - only show session pid */
+		if (POLAR_NATIVE_POOLER_RUNNING() &&
 			beentry->st_backendType == B_BACKEND &&
 			beentry->session_local_id < 0)
 			continue;
@@ -625,8 +625,10 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 			nulls[0] = true;
 
 		if (get_pid)
-			/* POLAR: return OS pid */
-			values[1] = Int32GetDatum(beentry->st_procpid);
+			/* Return OS pid; a shared session's last backend */
+			values[1] = Int32GetDatum(polar_is_session_id(beentry->st_procpid) ?
+									  beentry->last_backend_pid :
+									  beentry->st_procpid);
 		else
 			/* POLAR: return proper session id if available */
 			values[1] = Int32GetDatum(polar_get_session_id_by_beentry(beentry));
@@ -689,7 +691,7 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 			/* leader_pid */
 			nulls[28] = true;
 
-			proc = BackendPidGetProc(beentry->st_procpid);
+			proc = BackendPidGetProc(polar_pgstat_get_backend_pid(beentry));
 
 			if (proc == NULL && (beentry->st_backendType != B_BACKEND))
 			{
@@ -722,9 +724,9 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
 				 * leaves the field as NULL for the leader of a parallel
 				 * group.
 				 */
-				if (leader && leader->pid != beentry->st_procpid)
+				if (leader && leader != proc)
 				{
-					values[28] = Int32GetDatum(leader->pid);
+					values[28] = Int32GetDatum(polar_get_session_id(leader->pid));
 					nulls[28] = false;
 				}
 			}
@@ -1030,7 +1032,7 @@ pg_stat_get_backend_wait_event_type(PG_FUNCTION_ARGS)
 		wait_event_type = "<insufficient privilege>";
 	else
 	{
-		proc = BackendPidGetProc(beentry->st_procpid);
+		proc = BackendPidGetProc(polar_pgstat_get_backend_pid(beentry));
 		if (!proc)
 			proc = AuxiliaryPidGetProc(beentry->st_procpid);
 		if (proc)
@@ -1057,7 +1059,7 @@ pg_stat_get_backend_wait_event(PG_FUNCTION_ARGS)
 		wait_event = "<insufficient privilege>";
 	else
 	{
-		proc = BackendPidGetProc(beentry->st_procpid);
+		proc = BackendPidGetProc(polar_pgstat_get_backend_pid(beentry));
 		if (!proc)
 			proc = AuxiliaryPidGetProc(beentry->st_procpid);
 		if (proc)
@@ -1255,8 +1257,8 @@ pg_stat_get_db_numbackends(PG_FUNCTION_ARGS)
 	{
 		PgBackendStatus *beentry = pgstat_fetch_stat_beentry(beid);
 
-		/* POLAR: Shared Server - only show session pid */
-		if (POLAR_SHARED_SERVER_RUNNING() &&
+		/* POLAR: Native Pooler - only show session pid */
+		if (POLAR_NATIVE_POOLER_RUNNING() &&
 			beentry->st_backendType == B_BACKEND &&
 			beentry->session_local_id < 0)
 			continue;

@@ -23,14 +23,34 @@
 #include "pgstat.h"
 #include "miscadmin.h"
 #include "postmaster/polar_dispatcher.h"
+#include "postmaster/postmaster.h"
 #include "nodes/bitmapset.h"
 #include "access/xact.h"
+#include "storage/proc.h"
+#include "storage/procarray.h"
+#include "utils/faultinjector.h"
 
 #define SESSION_MAGIC    0xDEFA1234U
 
 /* Pointer to the active session */
 PolarSessionContext *polar_current_session = NULL;
 PolarSessionContext *polar_private_session = NULL;
+
+/* Set while a backend leaving a shared session restores its own settings */
+bool		polar_restoring_backend_gucs = false;
+
+/*
+ * The session lock polar_switch_to_session() holds.  A FATAL under it skips
+ * PG_CATCH, so shmem_exit() releases it through polar_release_switch_lock().
+ */
+static slock_t *held_switch_lock = NULL;
+
+/*
+ * Set while the settings of the session switched to are put in place.  An
+ * ERROR in between leaves some of the backend's own, which leaving the
+ * session must not save as the session's.
+ */
+static bool session_restore_pending = false;
 
 static Bitmapset *session_id_bitmapset = NULL;
 PolarSessionContext *polar_session_contexts = NULL;
@@ -67,6 +87,7 @@ polar_session_info_create(MemoryContext mctx)
 	/* prepared statement */
 	dlist_init(&info->m_saved_plan_list);
 	dlist_init(&info->m_saved_guc_list);
+	dlist_init(&info->m_reported_guc_list);
 
 	return info;
 }
@@ -85,24 +106,32 @@ polar_session_create(bool is_shared)
 															 ALLOCSET_DEFAULT_SIZES);
 		Assert(mctx != NULL);
 		session = &polar_session_contexts[id];
-		Assert(pg_atomic_read_u32(&session->status) == PSSE_RELEASED);
-		memset(session, 0, sizeof(PolarSessionContext));
+		Assert(pg_atomic_read_u32(&session->status) == PNPE_RELEASED);
+		memset(session, 0, offsetof(PolarSessionContext, status));
 
 		session->id = id;
 		session->session_id = POLAR_MAX_PROCESS_COUNT + id;
 
 		session->info = polar_session_info_create(mctx);
 		session->info->id = id;
+		if (!RandomCancelKey(&session->info->cancel_key))
+		{
+			ereport(LOG,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("could not generate random cancel key")));
+			session->info->cancel_key = MyCancelKey;
+		}
 	}
 	else
 	{
-		if (POLAR_SHARED_SERVER_RUNNING())
+		if (POLAR_NATIVE_POOLER_RUNNING())
 			mctx = AllocSetContextCreate(TopMemoryContext, "polar private session",
 										 ALLOCSET_DEFAULT_SIZES);
 		else
 			mctx = TopMemoryContext;
 		session = (PolarSessionContext *) malloc(sizeof(PolarSessionContext));
 		memset(session, 0, sizeof(PolarSessionContext));
+		SpinLockInit(&session->holding_lock);
 		session->id = -1;
 		session->session_id = MyProcPid;
 
@@ -111,14 +140,26 @@ polar_session_create(bool is_shared)
 
 	}
 
-	pg_atomic_write_u32(&session->status, PSSE_IDLE);
 	pg_atomic_write_u32(&session->is_shared_backend_exit, 0);
 	pg_atomic_write_u64(&session->finished_command_count, 0);
 
 	session->is_shared = is_shared;
 	session->memory_context = mctx;
 	session->current_pid = MyProcPid;
-	SpinLockInit(&session->holding_lock);
+
+	/*
+	 * A signaller passes over a released slot and matches a session by its
+	 * key: a shared session becomes idle only once it has one.
+	 */
+	if (is_shared)
+	{
+		SIMPLE_FAULT_INJECTOR("polar_np_session_create_locking");
+		SpinLockAcquire(&session->holding_lock);
+		pg_atomic_write_u32(&session->status, PNPE_IDLE);
+		SpinLockRelease(&session->holding_lock);
+	}
+	else
+		pg_atomic_write_u32(&session->status, PNPE_IDLE);
 	return session;
 }
 
@@ -128,13 +169,23 @@ polar_session_delete(PolarSessionContext *session)
 	if (session->is_shared)
 	{
 		polar_session_id_free(session->id);
+
+		/*
+		 * A signaller holding the lock is done with info and signal before
+		 * they go, and one taking it once pg_stat_activity has dropped the
+		 * session finds the slot released.
+		 */
+		SpinLockAcquire(&session->holding_lock);
 		polar_pgstat_beshutdown(session->id);
-		MemoryContextDelete(session->memory_context);
-		pg_atomic_write_u32(&session->status, PSSE_RELEASED);
+		pg_atomic_write_u32(&session->status, PNPE_RELEASED);
 		session->session_id = 0;
 		session->info = NULL;
-		session->memory_context = NULL;
 		session->signal = -1;
+		SpinLockRelease(&session->holding_lock);
+		ELOG_PNP(DEBUG1, "polar_pgstat_beshutdown %d", session->id);
+
+		MemoryContextDelete(session->memory_context);
+		session->memory_context = NULL;
 	}
 }
 
@@ -144,22 +195,35 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 	int			id = GET_ID_FROM_SESSION_ID(pid);
 	int			status;
 	PolarSessionContext *session = &polar_session_contexts[id];
+	PolarSessionInfo *info;
 
 	if (!POLAR_IS_SESSION_ID(pid))
 		return false;
 
-	if (pg_atomic_read_u32(&session->status) > PSSE_ACTIVE)
-		return true;
+	SIMPLE_FAULT_INJECTOR("polar_np_send_signal_locking");
 
-	if (!session->info)
-		return true;
-
-	if (cancelAuthCode != NULL && *cancelAuthCode != session->info->cancel_key)
-		return false;
-
+	/*
+	 * The key is compared under the lock the delete takes, so the session it
+	 * matched is the one signalled, and its info is not yet freed.
+	 */
 	SpinLockAcquire(&session->holding_lock);
+	status = pg_atomic_read_u32(&session->status);
+	info = session->info;
+	if (status > PNPE_ACTIVE || !info)
+	{
+		SpinLockRelease(&session->holding_lock);
+		/* a closing session ends anyway; a released or new slot has none */
+		return status == PNPE_CLOSED;
+	}
+
+	if (cancelAuthCode != NULL && *cancelAuthCode != info->cancel_key)
+	{
+		SpinLockRelease(&session->holding_lock);
+		return false;
+	}
+
 	/* fast handle */
-	if ((status = pg_atomic_read_u32(&session->status)) == PSSE_ACTIVE)
+	if (status == PNPE_ACTIVE)
 	{
 		bool		ret = true;
 
@@ -168,20 +232,14 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 			ret = SendProcSignal(session->current_pid, sig - __SIGRTMAX, InvalidBackendId);
 		}
 		else
-		{
-#ifdef HAVE_SETSID
-			ret = (kill(-session->current_pid, sig) == 0);
-#else
-			ret = (kill(session->current_pid, sig) == 0);
-#endif
-		}
+			ret = (polar_np_kill(session->current_pid, sig) == 0);
 		SpinLockRelease(&session->holding_lock);
-		ELOG_PSS(LOG, "polar_send_signal active %d %d, %d", pid, session->current_pid, sig);
+		ELOG_PNP(LOG, "polar_send_signal active %d %d, %d", pid, session->current_pid, sig);
 		return ret;
 	}
 
 	/* forward to dispatcher, only active session handle SIGINT */
-	if (status == PSSE_IDLE && sig != SIGINT)
+	if (status == PNPE_IDLE && sig != SIGINT)
 	{
 		int			dispatcher_id = id / MaxPolarSessionsPerDispatcher;
 		int			local_id = id % MaxPolarSessionsPerDispatcher;
@@ -202,7 +260,7 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 			   dispatcher_proc->n_signalling_clients);
 
 		SpinLockRelease(&dispatcher_proc->signalling_session_lock);
-		ELOG_PSS(LOG, "polar_send_signal inactive %d %d, %d, %d",
+		ELOG_PNP(LOG, "polar_send_signal inactive %d %d, %d, %d",
 				 pid, id, dispatcher_proc->n_signalling_clients, sig);
 		return true;
 	}
@@ -210,21 +268,113 @@ polar_send_signal(int pid, int *cancelAuthCode, int sig)
 	return true;
 }
 
+/*
+ * The cancel key tells polar_send_signal() whether the slot still holds the
+ * session whose role was checked.
+ */
 bool
-polar_get_session_roleid(int pid, Oid *roleid)
+polar_get_session_roleid(int pid, Oid *roleid, int *cancel_key)
 {
 	int			id = GET_ID_FROM_SESSION_ID(pid);
 	PolarSessionContext *session = &polar_session_contexts[id];
+	PolarSessionInfo *info;
+	bool		found;
 
 	if (!POLAR_IS_SESSION_ID(pid))
 		return false;
 
-	if (!session->info || pg_atomic_read_u32(&session->status) > PSSE_ACTIVE)
+	SIMPLE_FAULT_INJECTOR("polar_np_get_roleid_locking");
+
+	/* the delete frees info only after it has held the lock */
+	SpinLockAcquire(&session->holding_lock);
+	info = session->info;
+	found = info && pg_atomic_read_u32(&session->status) <= PNPE_ACTIVE;
+	if (found)
+	{
+		*roleid = info->roleid;
+		*cancel_key = info->cancel_key;
+	}
+	SpinLockRelease(&session->holding_lock);
+
+	return found;
+}
+
+/*
+ * A shared session's id is the pid it shows wherever a client or a view
+ * sees it, whichever backend runs it.
+ */
+bool
+polar_is_session_id(int id)
+{
+	return id >= POLAR_MAX_PROCESS_COUNT &&
+		id < POLAR_MAX_PROCESS_COUNT + MaxPolarSessions;
+}
+
+/* The pid of the backend running a session, or 0 while it runs on none. */
+int
+polar_get_session_backend_pid(int session_id)
+{
+	PolarSessionContext *session;
+
+	Assert(polar_is_session_id(session_id));
+	session = &polar_session_contexts[GET_ID_FROM_SESSION_ID(session_id)];
+
+	if (session->session_id != session_id ||
+		pg_atomic_read_u32(&session->status) != PNPE_ACTIVE)
+		return 0;
+	/* pairs with the barrier in polar_switch_to_session() */
+	pg_read_barrier();
+	return session->current_pid;
+}
+
+bool
+polar_session_exists(int session_id)
+{
+	PolarSessionContext *session;
+
+	Assert(polar_is_session_id(session_id));
+	session = &polar_session_contexts[GET_ID_FROM_SESSION_ID(session_id)];
+
+	return session->session_id == session_id &&
+		pg_atomic_read_u32(&session->status) < PNPE_RELEASED;
+}
+
+/*
+ * Whether the slot still holds the session with this cancel key: once that
+ * session is released, a later one can take its slot and so its id.
+ */
+bool
+polar_session_exists_with_key(int session_id, int cancel_key)
+{
+	PolarSessionContext *session;
+	bool		found;
+
+	if (!polar_session_exists(session_id))
 		return false;
 
-	*roleid = session->info->roleid;
+	session = &polar_session_contexts[GET_ID_FROM_SESSION_ID(session_id)];
 
-	return true;
+	/* the delete frees info only after it has held the lock */
+	SpinLockAcquire(&session->holding_lock);
+	found = session->info && session->info->cancel_key == cancel_key;
+	SpinLockRelease(&session->holding_lock);
+
+	return found;
+}
+
+/* The pid a process shows: the session it is running, or its own. */
+int
+polar_process_session_pid(int pid)
+{
+	PGPROC	   *proc;
+
+	if (pid == MyProcPid)
+		return MySessionPid;
+	if (MaxPolarSessions == 0)
+		return pid;
+
+	proc = BackendPidGetProc(pid);
+	return proc ? proc->polar_session_pid : pid;
 }
 
 void
@@ -235,7 +385,7 @@ polar_private_session_initialize(void)
 	{
 		polar_private_session = polar_session_create(false);
 		polar_current_session = polar_private_session;
-		pg_atomic_write_u32(&polar_current_session->status, PSSE_ACTIVE);
+		pg_atomic_write_u32(&polar_current_session->status, PNPE_ACTIVE);
 	}
 }
 
@@ -352,9 +502,9 @@ polar_shmem_alloc_set_context_create_extended(MemoryContext parent,
 {
 	MemoryContext ret;
 
-	if (IsPolarDispatcher || POLAR_SS_NOT_DEDICATED())
+	if (IsPolarDispatcher || POLAR_NP_NOT_DEDICATED())
 	{
-		ELOG_PSS(LOG, "parent(%d-%s-%s), parent_fallback(%s-%s), name(%s)",
+		ELOG_PNP(LOG, "parent(%d-%s-%s), parent_fallback(%s-%s), name(%s)",
 				 parent ? parent->type : 0,
 				 parent ? parent->name : "null",
 				 parent && parent->ident ? parent->ident : "null",
@@ -367,14 +517,14 @@ polar_shmem_alloc_set_context_create_extended(MemoryContext parent,
 									   minContextSize,
 									   initBlockSize,
 									   maxBlockSize,
-									   &shm_aset_ctl[SHM_ASET_TYPE_SHARED_SERVER]);
+									   &shm_aset_ctl[SHM_ASET_TYPE_NATIVE_POOLER]);
 
 		if (ret == NULL)
 		{
 			if (parent_fallback != NULL)
 			{
 				MyProc->polar_is_backend_dedicated = true;
-				elog(LOG, "polar shared server set dedicated from shared memory oom(%d-%s-%s), use (%s-%s) instead",
+				elog(LOG, "polar native pooler set dedicated from shared memory oom(%d-%s-%s), use (%s-%s) instead",
 					 parent ? parent->type : 0, parent ? parent->name : "null",
 					 parent && parent->ident ? parent->ident : "null",
 					 parent_fallback->name ? parent_fallback->name : "null",
@@ -417,7 +567,7 @@ polar_session_alloc_set_context_create(MemoryContext parent,
 									   Size initBlockSize,
 									   Size maxBlockSize)
 {
-	if (POLAR_SS_NOT_DEDICATED())
+	if (POLAR_NP_NOT_DEDICATED())
 		return polar_shmem_alloc_set_context_create_extended(parent,
 															 parent_fallback,
 															 name,
@@ -436,92 +586,41 @@ polar_session_alloc_set_context_create(MemoryContext parent,
 bool
 polar_set_dedicate_from_oom(MemoryContext context)
 {
-	if (POLAR_SS_NOT_DEDICATED() &&
+	if (POLAR_NP_NOT_DEDICATED() &&
 		context->type == T_ShmAllocSetContext)
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from shared memory oom(%d-%s-%s)",
+		elog(LOG, "polar native pooler set dedicated from shared memory oom(%d-%s-%s)",
 			 context->type, context->name, context->ident ? context->ident : "null");
 		return true;
 	}
 	return false;
 }
 
+/*
+ * The private context that stands in for a shared one once the backend is
+ * dedicated.  It goes under TopMemoryContext rather than under a context of
+ * the fallback parent's name, which can be a statement's context, reset while
+ * the shared one lives on.  It is reset and deleted with the shared one.
+ */
 bool
 polar_get_local_memory_context(MemoryContext context)
 {
-	MemoryContext local_context = TopMemoryContext;
-
 	if (context->fallback.mcxt != NULL)
 		return true;
 
-	if (context->fallback.parent_name == NULL)
+	if (IsPolarDispatcher || context->fallback.parent_name == NULL)
 		return false;
 
-	while (NULL != local_context && MemoryContextIsValid(local_context))
-	{
-		if (local_context->type == T_AllocSetContext &&
-			local_context->name != NULL &&
-			strcmp(local_context->name, context->name) == 0 &&
-			((context->ident == NULL && local_context->ident == NULL) ||
-			 (context->ident != NULL &&
-			  local_context->ident != NULL &&
-			  strcmp(local_context->ident, context->ident) == 0))
-			)
-		{
-			context->fallback.mcxt = local_context;
-			elog(LOG, "polar shared server use falllback memory %p, (%d-%s-%s)(%d-%s-%s), %s",
-				 context->fallback.mcxt,
-				 local_context->type, local_context->name, local_context->ident ? local_context->ident : "null",
-				 context->type, context->name, context->ident ? context->ident : "null",
-				 polar_get_backtrace()
-				);
-			return true;
-		}
-		local_context = polar_get_next_memory_context(local_context);
-	}
-
-	if (!IsPolarDispatcher &&
-		context->fallback.initBlockSize > 0)
-	{
-		local_context = TopMemoryContext;
-		while (NULL != local_context && MemoryContextIsValid(local_context))
-		{
-			if (local_context->type == T_AllocSetContext &&
-				local_context->name != NULL &&
-				strcmp(local_context->name, context->fallback.parent_name) == 0 &&
-				((context->fallback.parent_ident == NULL && local_context->ident == NULL) ||
-				 (context->fallback.parent_ident != NULL &&
-				  local_context->ident != NULL &&
-				  strcmp(local_context->ident, context->fallback.parent_ident) == 0))
-				)
-			{
-				context->fallback.mcxt = AllocSetContextCreateExtended(local_context,
-																	   context->name,
-																	   context->fallback.minContextSize,
-																	   context->fallback.initBlockSize,
-																	   context->fallback.maxBlockSize);
-				elog(LOG, "polar shared server use falllback memory from new %p,(%d-%s-%s)(%s-%s)(%d-%s-%s), %s",
-					 context->fallback.mcxt,
-					 context->type, context->name, context->ident ? context->ident : "null",
-					 context->fallback.parent_name, context->fallback.parent_ident ? context->fallback.parent_ident : "null",
-					 local_context->type, local_context->name, local_context->ident ? local_context->ident : "null",
-					 polar_get_backtrace()
-					);
-				return true;
-			}
-			local_context = polar_get_next_memory_context(local_context);
-		}
-	}
-
-	elog(LOG, "not find context with given falllback memory(%d-%s-%s)(%s-%s), %s",
-		 context->type, context->name, context->ident ? context->ident : "null",
-		 context->fallback.parent_name, context->fallback.parent_ident ? context->fallback.parent_ident : "null",
-		 polar_get_backtrace()
-		);
-
-	context->fallback.parent_name = NULL;
-	return false;
+	context->fallback.mcxt = AllocSetContextCreateExtended(TopMemoryContext,
+														   context->name,
+														   context->fallback.minContextSize,
+														   context->fallback.initBlockSize,
+														   context->fallback.maxBlockSize);
+	elog(DEBUG1, "polar native pooler use fallback memory %p for (%d-%s-%s)",
+		 context->fallback.mcxt,
+		 context->type, context->name, context->ident ? context->ident : "null");
+	return true;
 }
 
 void
@@ -600,7 +699,7 @@ polar_check_memory_context(PolarSessionContext *session)
 		if (context->type != T_ShmAllocSetContext)
 		{
 			MyProc->polar_is_backend_dedicated = true;
-			elog(LOG, "polar shared server set dedicated from local memory(%s-%s)(%s-%s) under shared memory used after transaction finish",
+			elog(LOG, "polar native pooler set dedicated from local memory(%s-%s)(%s-%s) under shared memory used after transaction finish",
 				 context->name, context->ident ? context->ident : "null",
 				 last_context->name, last_context->ident ? last_context->ident : "null"
 				);
@@ -616,7 +715,7 @@ polar_check_memory_context(PolarSessionContext *session)
 		if (context->type == T_ShmAllocSetContext)
 		{
 			MyProc->polar_is_backend_dedicated = true;
-			elog(LOG, "polar shared server set dedicated from shared memory(%s-%s)(%s-%s) under local memory used after transaction finish",
+			elog(LOG, "polar native pooler set dedicated from shared memory(%s-%s)(%s-%s) under local memory used after transaction finish",
 				 context->name, context->ident ? context->ident : "null",
 				 last_context->name, last_context->ident ? last_context->ident : "null"
 				);
@@ -631,7 +730,7 @@ polar_check_memory_context(PolarSessionContext *session)
 bool
 polar_need_switch_session(void)
 {
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return false;
 
 	if (IS_POLAR_SESSION_SHARED())
@@ -639,7 +738,13 @@ polar_need_switch_session(void)
 		if (!IS_POLAR_BACKEND_SHARED())
 			return false;
 
-		if (IsInTransactionBlock(true))
+		/*
+		 * The test behind the idle status of ReadyForQuery, on which the
+		 * dispatcher frees the backend.  Not IsInTransactionBlock(): an
+		 * extended-protocol Execute keeps that true until the next
+		 * transaction starts.
+		 */
+		if (IsTransactionBlock())
 			return false;
 
 		polar_check_memory_context(polar_session());
@@ -650,15 +755,22 @@ polar_need_switch_session(void)
 	return true;
 }
 
-
-void
+/*
+ * Returns false if the settings of the session switched to could not all be
+ * made again in this backend, which the session cannot go on without.
+ */
+bool
 polar_switch_to_session(PolarSessionContext *session)
 {
+	bool		session_restored = true;
+
 	if (polar_current_session != session)
 	{
 		PolarSessionContext *old_session = polar_current_session;
+		slock_t    *lock = old_session->is_shared ?
+			&old_session->holding_lock : &session->holding_lock;
 
-		ELOG_PSS(DEBUG1, "polar_switch_to_session %p->%p, %d->%d, ntrans:%lu->%lu",
+		ELOG_PNP(DEBUG1, "polar_switch_to_session %p->%p, %d->%d, ntrans:%lu->%lu",
 				 old_session, session,
 				 old_session->session_id, session->session_id,
 				 old_session->n_transactions, session->n_transactions);
@@ -666,65 +778,138 @@ polar_switch_to_session(PolarSessionContext *session)
 
 		PG_TRY();
 		{
-			if (old_session->is_shared)
-				SpinLockAcquire(&old_session->holding_lock);
-			else
-				SpinLockAcquire(&session->holding_lock);
+			/*
+			 * No interrupt may be pending once the lock is held, so that a
+			 * cancel sent to the session being left is raised before it is
+			 * left.  It is raised without the lock: a FATAL is reported to a
+			 * client that may not be reading, while signallers spin.
+			 */
+			for (;;)
+			{
+				SpinLockAcquire(lock);
+				held_switch_lock = lock;
 
-			CHECK_FOR_INTERRUPTS();
+				/*
+				 * Inside the lock on purpose: t/018 holds a backend here to
+				 * test exiting with it held.  A hold past the stuck-spinlock
+				 * timeout, about two minutes, PANICs whoever spins on it.
+				 */
+				SIMPLE_FAULT_INJECTOR("polar_np_switch_locked");
+
+				if (!INTERRUPTS_PENDING_CONDITION() ||
+					!INTERRUPTS_CAN_BE_PROCESSED())
+					break;
+
+				polar_release_switch_lock();
+				CHECK_FOR_INTERRUPTS();
+			}
 
 			if (old_session->is_shared)
 			{
-				if (!old_session->will_close &&
-					!polar_session_guc_restore(old_session, false))
-				{
-					SpinLockRelease(&old_session->holding_lock);
-					return;
-				}
+				bool		restored PG_USED_FOR_ASSERTS_ONLY;
+
+				/*
+				 * The backend's own values go back in any case; the session's
+				 * are saved unless it closes or its restore was cut short.
+				 * Saving fails only if a copy into the session's memory
+				 * returns NULL, which MemoryContextAlloc() never does.
+				 */
+				polar_restoring_backend_gucs = true;
+				restored = polar_session_guc_restore(old_session, false,
+													 !old_session->will_close &&
+													 !session_restore_pending);
+				polar_restoring_backend_gucs = false;
+				session_restore_pending = false;
+				Assert(restored);
+
 				session->current_pid = -1;
 				MySessionPid = MyProcPid;
+				MyProc->polar_session_pid = MySessionPid;
 			}
 
 			polar_current_session = session;
-			pg_atomic_write_u32(&old_session->status, PSSE_IDLE);
-			pg_atomic_write_u32(&session->status, PSSE_ACTIVE);
+			pg_atomic_write_u32(&old_session->status, PNPE_IDLE);
 
+			/*
+			 * polar_get_session_backend_pid() takes no lock, so an active
+			 * session must already name this backend.
+			 */
 			if (session->is_shared)
 			{
 				session->current_pid = MyProcPid;
-				MySessionPid = session->session_id;
-
-				polar_session_info_init(session, old_session);
-				polar_session_guc_restore(session, true);
-
-				if (polar_ss_session_schedule_policy == SESSION_SCHEDULE_DEDICATED &&
-					POLAR_SS_NOT_DEDICATED())
-				{
-					MyProc->polar_is_backend_dedicated = true;
-					elog(LOG, "polar shared server set dedicated from polar_ss_session_schedule_policy");
-				}
-
-				/*
-				 * A library preloaded at backend startup could not be acted
-				 * on when it was loaded, because the backend had no client
-				 * yet.  This is the first moment it has one.
-				 */
-				polar_ss_dedicate_for_preloaded_library();
+				pg_write_barrier();
 			}
-			if (old_session->is_shared)
-				SpinLockRelease(&old_session->holding_lock);
-			else
-				SpinLockRelease(&session->holding_lock);
+			pg_atomic_write_u32(&session->status, PNPE_ACTIVE);
+
+			if (session->is_shared)
+			{
+				MySessionPid = session->session_id;
+				MyProc->polar_session_pid = MySessionPid;
+			}
+			polar_release_switch_lock();
 		}
 		PG_CATCH();
 		{
-			if (old_session->is_shared)
-				SpinLockRelease(&old_session->holding_lock);
-			else
-				SpinLockRelease(&session->holding_lock);
+			polar_restoring_backend_gucs = false;
+			polar_release_switch_lock();
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
 
+		/*
+		 * Without the lock: this can read catalogs, and so wait for a table
+		 * lock for as long as it is held, while signallers would spin.  The
+		 * backend is still reading the command, so a cancel sent meanwhile is
+		 * dropped, as one sent before the switch, and SIGTERM ends it as it
+		 * would after.
+		 */
+		if (session->is_shared)
+		{
+			SIMPLE_FAULT_INJECTOR("polar_np_session_activated");
+
+			/*
+			 * Stays up after a restore cut short, until the leave that
+			 * follows: the backend's settings are then a mix the session must
+			 * not be saved with, whichever way the leave is reached.
+			 */
+			session_restore_pending = true;
+			polar_session_info_init(session, old_session);
+			session_restored = polar_session_guc_restore(session, true, false);
+			if (session_restored)
+				session_restore_pending = false;
+
+			if (session_restored &&
+				polar_np_session_schedule_policy == SESSION_SCHEDULE_DEDICATED &&
+				POLAR_NP_NOT_DEDICATED())
+			{
+				MyProc->polar_is_backend_dedicated = true;
+				elog(LOG, "polar native pooler set dedicated from polar_np_session_schedule_policy");
+			}
+
+			/*
+			 * A library preloaded at backend startup could not be acted on
+			 * when it was loaded, because the backend had no client yet. This
+			 * is the first moment it has one.
+			 */
+			if (session_restored)
+				polar_np_dedicate_for_preloaded_library();
+		}
+	}
+
+	return session_restored;
+}
+
+/*
+ * Releases the session lock polar_switch_to_session() holds, if any.
+ */
+void
+polar_release_switch_lock(void)
+{
+	slock_t    *lock = held_switch_lock;
+
+	if (lock != NULL)
+	{
+		held_switch_lock = NULL;
+		SpinLockRelease(lock);
 	}
 }

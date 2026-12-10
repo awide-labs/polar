@@ -1,0 +1,6 @@
+# ----------
+# src/test/regress/np_setup_schedule
+#
+# What np_schedule needs when parallel_schedule does not run before it.
+#
+test: test_setup

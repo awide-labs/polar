@@ -134,6 +134,10 @@ typedef struct CachedPlanSource
 	int64		num_generic_plans;	/* # of generic plans */
 	/* Does this plan belong to the session? */
 	bool		polar_on_session_context;
+	/* Native Pooler: dropping the plan resets context instead of deleting it */
+	bool		polar_reuse_context;
+	/* Native Pooler: holds raw_parse_tree if it is not context, else NULL */
+	MemoryContext polar_raw_context;
 } CachedPlanSource;
 
 /*
@@ -193,7 +197,8 @@ extern void ResetPlanCache(void);
 extern CachedPlanSource *CreateCachedPlan(struct RawStmt *raw_parse_tree,
 										  const char *query_string,
 										  CommandTag commandTag,
-										  bool polar_on_session_context);
+										  bool polar_on_session_context,
+										  MemoryContext polar_raw_context);
 extern CachedPlanSource *CreateOneShotCachedPlan(struct RawStmt *raw_parse_tree,
 												 const char *query_string,
 												 CommandTag commandTag);
@@ -213,7 +218,8 @@ extern void DropCachedPlan(CachedPlanSource *plansource);
 extern void CachedPlanSetParentContext(CachedPlanSource *plansource,
 									   MemoryContext newcontext);
 
-extern CachedPlanSource *CopyCachedPlan(CachedPlanSource *plansource);
+extern CachedPlanSource *CopyCachedPlan(CachedPlanSource *plansource,
+										MemoryContext polar_context);
 
 extern bool CachedPlanIsValid(CachedPlanSource *plansource);
 

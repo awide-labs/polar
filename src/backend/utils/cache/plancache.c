@@ -97,7 +97,7 @@
  * dlist instead of separate List cells so that we can guarantee to save a
  * CachedPlanSource without error.
  *
- * Under Shared Server there are two of them.  A plan created with
+ * Under Native Pooler there are two of them.  A plan created with
  * polar_on_session_context lives in the session's memory and follows its
  * client from one pooled backend to the next, so its list head has to travel
  * with it; every other plan lives under CacheMemoryContext and belongs to the
@@ -165,14 +165,14 @@ InitPlanCache(void)
 	 * same callbacks on the per-session queue, which the session drains
 	 * itself the next time it is given a backend.
 	 */
-	polar_ss_cache_register_relcache_callback(PlanCacheRelCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(PROCOID, PlanCacheObjectCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(TYPEOID, PlanCacheObjectCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(NAMESPACEOID, PlanCacheSysCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(OPEROID, PlanCacheSysCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(AMOPOPID, PlanCacheSysCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(FOREIGNSERVEROID, PlanCacheSysCallback, (Datum) 0);
-	polar_ss_cache_register_syscache_callback(FOREIGNDATAWRAPPEROID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_relcache_callback(PlanCacheRelCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(PROCOID, PlanCacheObjectCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(TYPEOID, PlanCacheObjectCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(NAMESPACEOID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(OPEROID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(AMOPOPID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(FOREIGNSERVEROID, PlanCacheSysCallback, (Datum) 0);
+	polar_np_cache_register_syscache_callback(FOREIGNDATAWRAPPEROID, PlanCacheSysCallback, (Datum) 0);
 }
 
 /*
@@ -198,13 +198,16 @@ InitPlanCache(void)
  * raw_parse_tree: output of raw_parser(), or NULL if empty query
  * query_string: original query text
  * commandTag: command tag for query, or UNKNOWN if empty query
- * polar_on_session_context: POLAR Shared Server - use session context
+ * polar_on_session_context: POLAR Native Pooler - use session context
+ * polar_raw_context: Native Pooler - context to copy the raw parse tree into
+ *		rather than the plan's own, or NULL.  It must outlive the plan.
  */
 CachedPlanSource *
 CreateCachedPlan(RawStmt *raw_parse_tree,
 				 const char *query_string,
 				 CommandTag commandTag,
-				 bool polar_on_session_context)
+				 bool polar_on_session_context,
+				 MemoryContext polar_raw_context)
 {
 	CachedPlanSource *plansource;
 	MemoryContext source_context;
@@ -251,7 +254,15 @@ CreateCachedPlan(RawStmt *raw_parse_tree,
 
 	plansource = (CachedPlanSource *) palloc0(sizeof(CachedPlanSource));
 	plansource->magic = CACHEDPLANSOURCE_MAGIC;
-	plansource->raw_parse_tree = copyObject(raw_parse_tree);
+	if (polar_raw_context)
+	{
+		MemoryContextSwitchTo(polar_raw_context);
+		plansource->raw_parse_tree = copyObject(raw_parse_tree);
+		MemoryContextSwitchTo(source_context);
+	}
+	else
+		plansource->raw_parse_tree = copyObject(raw_parse_tree);
+	plansource->polar_raw_context = polar_raw_context;
 	plansource->query_string = pstrdup(query_string);
 	MemoryContextSetIdentifier(source_context, plansource->query_string);
 	plansource->commandTag = commandTag;
@@ -282,6 +293,7 @@ CreateCachedPlan(RawStmt *raw_parse_tree,
 	plansource->num_generic_plans = 0;
 	plansource->num_custom_plans = 0;
 	plansource->polar_on_session_context = polar_on_session_context;
+	plansource->polar_reuse_context = false;
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -352,6 +364,8 @@ CreateOneShotCachedPlan(RawStmt *raw_parse_tree,
 	plansource->num_custom_plans = 0;
 	/* A one-shot plan never outlives the command that made it */
 	plansource->polar_on_session_context = false;
+	plansource->polar_reuse_context = false;
+	plansource->polar_raw_context = NULL;
 
 	return plansource;
 }
@@ -558,13 +572,15 @@ SaveCachedPlan(CachedPlanSource *plansource)
 	 * CacheMemoryContext plays for the process, and the plan is already under
 	 * it, so there is nothing to move; the call only records
 	 * CacheMemoryContext as the context to fall back to if the session memory
-	 * runs out.
+	 * runs out.  What decides is the context's type, not whether the backend
+	 * has been dedicated since: a shared context moved out of the session is
+	 * never freed with it, and its memory is lost to the pool.
 	 */
 	if (plansource->polar_on_session_context)
 	{
 		MemoryContextSetParentWithFallback(plansource->context,
 										   CacheMemoryContext,
-										   POLAR_SS_NOT_DEDICATED());
+										   plansource->context->type == T_ShmAllocSetContext);
 
 		/*
 		 * Add the entry to the session's list of cached plans.
@@ -613,8 +629,11 @@ DropCachedPlan(CachedPlanSource *plansource)
 	/*
 	 * Remove the CachedPlanSource and all subsidiary data (including the
 	 * query_context if any).  But if it's a one-shot we can't free anything.
+	 * A reused context is emptied rather than deleted.
 	 */
-	if (!plansource->is_oneshot)
+	if (plansource->polar_reuse_context)
+		MemoryContextReset(plansource->context);
+	else if (!plansource->is_oneshot)
 		MemoryContextDelete(plansource->context);
 }
 
@@ -745,7 +764,14 @@ RevalidateCachedQuery(CachedPlanSource *plansource,
 		MemoryContext qcxt = plansource->query_context;
 
 		plansource->query_context = NULL;
-		MemoryContextDelete(qcxt);
+
+		/*
+		 * A reused context holds the source too: the trees copied into it
+		 * stay until its reset.  The new ones go into a child that the next
+		 * revalidation deletes, so at most one stale copy is kept.
+		 */
+		if (qcxt != plansource->context)
+			MemoryContextDelete(qcxt);
 	}
 
 	/* Drop the generic plan reference if any */
@@ -1303,7 +1329,7 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 				MemoryContextSetParentWithFallback(plan->context,
 												   CacheMemoryContext,
 												   plansource->polar_on_session_context &&
-												   POLAR_SS_NOT_DEDICATED());
+												   plan->context->type == T_ShmAllocSetContext);
 				plan->is_saved = true;
 			}
 			else
@@ -1370,7 +1396,7 @@ GetCachedPlan(CachedPlanSource *plansource, ParamListInfo boundParams,
 		MemoryContextSetParentWithFallback(plan->context,
 										   CacheMemoryContext,
 										   plansource->polar_on_session_context &&
-										   POLAR_SS_NOT_DEDICATED());
+										   plan->context->type == T_ShmAllocSetContext);
 		plan->is_saved = true;
 	}
 
@@ -1632,9 +1658,15 @@ CachedPlanSetParentContext(CachedPlanSource *plansource,
  * input CachedPlanSource.  The result is therefore "unsaved" (regardless
  * of the state of the source), and we don't copy any generic plan either.
  * The result will be currently valid, or not, the same as the source.
+ *
+ * Native Pooler: a non-NULL polar_context is a session context that takes the
+ * whole copy, query tree included.  The copy belongs to the session, and
+ * dropping it resets the context instead of deleting it.  A raw parse tree
+ * the source already keeps there is shared rather than copied: nothing
+ * changes a raw parse tree once it is stored.
  */
 CachedPlanSource *
-CopyCachedPlan(CachedPlanSource *plansource)
+CopyCachedPlan(CachedPlanSource *plansource, MemoryContext polar_context)
 {
 	CachedPlanSource *newsource;
 	MemoryContext source_context;
@@ -1651,17 +1683,25 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	if (plansource->is_oneshot)
 		elog(ERROR, "cannot copy a one-shot cached plan");
 
-	source_context = AllocSetContextCreate(CurrentMemoryContext,
-										   "CachedPlanSource",
-										   ALLOCSET_START_SMALL_SIZES);
+	if (polar_context)
+		source_context = polar_context;
+	else
+		source_context = AllocSetContextCreate(CurrentMemoryContext,
+											   "CachedPlanSource",
+											   ALLOCSET_START_SMALL_SIZES);
 
 	oldcxt = MemoryContextSwitchTo(source_context);
 
 	newsource = (CachedPlanSource *) palloc0(sizeof(CachedPlanSource));
 	newsource->magic = CACHEDPLANSOURCE_MAGIC;
-	newsource->raw_parse_tree = copyObject(plansource->raw_parse_tree);
+	if (polar_context && plansource->polar_raw_context == polar_context)
+		newsource->raw_parse_tree = plansource->raw_parse_tree;
+	else
+		newsource->raw_parse_tree = copyObject(plansource->raw_parse_tree);
 	newsource->query_string = pstrdup(plansource->query_string);
-	MemoryContextSetIdentifier(source_context, newsource->query_string);
+	/* a reused context outlives the string */
+	if (!polar_context)
+		MemoryContextSetIdentifier(source_context, newsource->query_string);
 	newsource->commandTag = plansource->commandTag;
 	if (plansource->num_params > 0)
 	{
@@ -1683,9 +1723,12 @@ CopyCachedPlan(CachedPlanSource *plansource)
 		newsource->resultDesc = NULL;
 	newsource->context = source_context;
 
-	querytree_context = AllocSetContextCreate(source_context,
-											  "CachedPlanQuery",
-											  ALLOCSET_START_SMALL_SIZES);
+	if (polar_context)
+		querytree_context = polar_context;
+	else
+		querytree_context = AllocSetContextCreate(source_context,
+												  "CachedPlanQuery",
+												  ALLOCSET_START_SMALL_SIZES);
 	MemoryContextSwitchTo(querytree_context);
 	newsource->query_list = copyObject(plansource->query_list);
 	newsource->relationOids = copyObject(plansource->relationOids);
@@ -1710,6 +1753,8 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	newsource->total_custom_cost = plansource->total_custom_cost;
 	newsource->num_generic_plans = plansource->num_generic_plans;
 	newsource->num_custom_plans = plansource->num_custom_plans;
+	newsource->polar_on_session_context = polar_context != NULL;
+	newsource->polar_reuse_context = polar_context != NULL;
 
 	MemoryContextSwitchTo(oldcxt);
 

@@ -761,7 +761,7 @@ CreateWaitEventSet(MemoryContext context, int nevents)
 	set->events = (WaitEvent *) data;
 	data += MAXALIGN(sizeof(WaitEvent) * nevents);
 
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	set->polar_permutation = (int *) data;
 	data += MAXALIGN(sizeof(int) * nevents);
 
@@ -991,7 +991,7 @@ AddWaitEventToSet(WaitEventSet *set, uint32 events, pgsocket fd, Latch *latch,
 #ifdef WIN32
 	event->reset = false;
 #endif
-	/* POLAR: Shared Server */
+	/* POLAR: Native Pooler */
 	event->polar_index = event->pos;
 	set->polar_permutation[event->pos] = event->pos;
 

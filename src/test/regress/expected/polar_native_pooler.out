@@ -61,9 +61,9 @@ show synchronous_commit;
  off
 (1 row)
 
-create table t1_ss(c1 int);
+create table t1_np(c1 int);
 begin;
-insert into t1_ss values (1);
+insert into t1_np values (1);
 commit;
 show enable_indexscan;
  enable_indexscan 
@@ -101,7 +101,7 @@ select polar_is_dedicated_backend();
  f
 (1 row)
 
-drop table t1_ss;
+drop table t1_np;
 -- test custom guc
 \c -
 select polar_is_dedicated_backend();
@@ -129,9 +129,9 @@ select polar_is_dedicated_backend();
  t
 (1 row)
 
--- test polar_ss_dedicated_guc_names
+-- test polar_np_dedicated_guc_names
 \c -
-alter system set polar_ss_dedicated_guc_names ='enable_indexscan,max_parallel_maintenance_workers,application_name';
+alter system set polar_np_dedicated_guc_names ='enable_indexscan,max_parallel_maintenance_workers,application_name';
 select pg_reload_conf();
  pg_reload_conf 
 ----------------
@@ -180,18 +180,18 @@ show application_name;
  test1
 (1 row)
 
-alter system set polar_ss_dedicated_guc_names ='';
+alter system set polar_np_dedicated_guc_names ='';
 select pg_reload_conf();
  pg_reload_conf 
 ----------------
  t
 (1 row)
 
--- test polar_ss_dedicated_extension_names
+-- test polar_np_dedicated_extension_names
 drop extension polar_monitor;
 drop extension polar_monitor_preload;
 \c -
-alter system set polar_ss_dedicated_extension_names ='polar_monitor_preload';
+alter system set polar_np_dedicated_extension_names ='polar_monitor_preload';
 select pg_reload_conf();
  pg_reload_conf 
 ----------------
@@ -229,15 +229,16 @@ select polar_is_dedicated_backend();
 (1 row)
 
 \c -
-alter system set polar_ss_dedicated_extension_names ='';
+alter system set polar_np_dedicated_extension_names ='';
 select pg_reload_conf();
  pg_reload_conf 
 ----------------
  t
 (1 row)
 
--- test polar_ss_dedicated_dbuser_names
-\c regression postgres
+-- test polar_np_dedicated_dbuser_names
+\set superuser :USER
+\c regression :superuser
 DROP DATABASE IF EXISTS d1;
 NOTICE:  database "d1" does not exist, skipping
 CREATE DATABASE d1;
@@ -253,30 +254,30 @@ select polar_is_dedicated_backend();
  f
 (1 row)
 
-\c regression postgres
-alter system set polar_ss_dedicated_dbuser_names ='d1/*';
+\c regression :superuser
+alter system set polar_np_dedicated_dbuser_names ='d1/*';
 select pg_reload_conf();
  pg_reload_conf 
 ----------------
  t
 (1 row)
 
-\c d1 postgres
+\c d1 :superuser
 select polar_is_dedicated_backend();
  polar_is_dedicated_backend 
 ----------------------------
  t
 (1 row)
 
-\c regression postgres
+\c regression :superuser
 select polar_is_dedicated_backend();
  polar_is_dedicated_backend 
 ----------------------------
  f
 (1 row)
 
-\c regression postgres
-alter system set polar_ss_dedicated_dbuser_names ='*/u1';
+\c regression :superuser
+alter system set polar_np_dedicated_dbuser_names ='*/u1';
 select pg_reload_conf();
  pg_reload_conf 
 ----------------
@@ -290,15 +291,15 @@ select polar_is_dedicated_backend();
  t
 (1 row)
 
-\c regression postgres
+\c regression :superuser
 select polar_is_dedicated_backend();
  polar_is_dedicated_backend 
 ----------------------------
  f
 (1 row)
 
-\c regression postgres
-alter system set polar_ss_dedicated_dbuser_names ='d1/u1';
+\c regression :superuser
+alter system set polar_np_dedicated_dbuser_names ='d1/u1';
 select pg_reload_conf();
  pg_reload_conf 
 ----------------
@@ -312,7 +313,7 @@ select polar_is_dedicated_backend();
  t
 (1 row)
 
-\c d1 postgres
+\c d1 :superuser
 select polar_is_dedicated_backend();
  polar_is_dedicated_backend 
 ----------------------------
@@ -326,8 +327,8 @@ select polar_is_dedicated_backend();
  f
 (1 row)
 
-\c regression postgres
-alter system set polar_ss_dedicated_dbuser_names ='';
+\c regression :superuser
+alter system set polar_np_dedicated_dbuser_names ='';
 select pg_reload_conf();
  pg_reload_conf 
 ----------------
@@ -337,6 +338,6 @@ select pg_reload_conf();
 DROP DATABASE IF EXISTS d1;
 DROP ROLE IF EXISTS u1;
 -- end
-\c regression postgres
+\c regression :superuser
 drop extension polar_monitor;
 drop extension polar_monitor_preload;

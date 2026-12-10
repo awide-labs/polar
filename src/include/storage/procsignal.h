@@ -71,7 +71,7 @@ extern void ProcessProcSignalBarrier(void);
 
 extern void procsignal_sigusr1_handler(SIGNAL_ARGS);
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 extern void polar_procsignal_sigusr2_handler(SIGNAL_ARGS);
 
 /* POLAR: CheckProcSignal for POLAR */

@@ -1,4 +1,4 @@
-# Shared Server: prepared statements and the plans behind them belong to the
+# Native Pooler: prepared statements and the plans behind them belong to the
 # session, not to the backend.
 #
 # A pooled backend serves one client after another and does not exit in
@@ -17,15 +17,15 @@ use Test::More;
 use FindBin;
 use lib $FindBin::RealBin;
 
-use PolarSharedServer;
+use PolarNativePooler;
 
-my $node = PostgreSQL::Test::Cluster->new('ss_prep');
+my $node = PostgreSQL::Test::Cluster->new('np_prep');
 $node->polar_init_primary;
 
-my $ss = PolarSharedServer->new($node);
+my $np = PolarNativePooler->new($node);
 
 # One dispatcher and one backend, so that every client lands on the same one.
-$node->append_conf('postgresql.conf', ss_conf(backend_max_count => 1));
+$node->append_conf('postgresql.conf', np_conf(backend_max_count => 1));
 
 $node->start;
 
@@ -41,14 +41,14 @@ sub prepared_count
 # 1. A client must not inherit the prepared statements of the client that used
 #    the backend before it.
 #
-my $first = $ss->psql_session();
+my $first = $np->psql_session();
 my $pooled_pid = backend_pid($first);
 
 $first->query_safe('PREPARE leaked_stmt AS SELECT 1');
 is(prepared_count($first), '1', 'the first client sees its own statement');
 $first->quit;
 
-my $second = $ss->psql_session();
+my $second = $np->psql_session();
 is(backend_pid($second), $pooled_pid,
 	'second client landed on the same pooled backend');
 
@@ -90,8 +90,8 @@ CREATE TABLE s2.t(v int);
 INSERT INTO s2.t VALUES (2);
 });
 
-my $a = $ss->psql_session();
-my $b = $ss->psql_session();
+my $a = $np->psql_session();
+my $b = $np->psql_session();
 
 is(backend_pid($a), $pooled_pid, 'session A is on the pooled backend');
 is(backend_pid($b), $pooled_pid, 'session B is on the pooled backend');
@@ -149,7 +149,7 @@ INSERT INTO base VALUES (1);
 CREATE VIEW v AS SELECT i FROM base;
 });
 
-my $holder = $ss->psql_session();
+my $holder = $np->psql_session();
 is(backend_pid($holder), $pooled_pid,
 	'the holding session is on the pooled backend');
 
@@ -190,7 +190,7 @@ foreach my $i (1 .. $sessions)
 
 	$node->psql(
 		'postgres',
-		"SELECT pg_backend_pid(), count(*) FROM pg_prepared_statements",
+		"SELECT $backend_pid_sql, count(*) FROM pg_prepared_statements",
 		stdout => \$stdout,
 		stderr => \$stderr);
 	chomp $stdout;
@@ -216,23 +216,23 @@ is($clean, $sessions,
 #
 #    Generations can't be read from SQL, so prepare 100 statements under
 #    consecutive generations, move the session, and bump its generation
-#    into that range.  32MB of Shared Server memory: the default 1MB may not
+#    into that range.  32MB of Native Pooler memory: the default 1MB may not
 #    hold 100 plans, and running out dedicates the backend.
 #
 $node->append_conf(
 	'postgresql.conf', q{
-polar_ss_backend_max_count = 6
-polar_ss_shared_memory_size = 32MB
+polar_np_backend_max_count = 6
+polar_np_shared_memory_size = 32MB
 });
 $node->restart;
 
-$ss->create_path_tables('a', 'b');
+$np->create_path_tables('a', 'b');
 
 # Both backends count from about 1, so $bumps lands mid-range.
 my $statements = 100;
 my $bumps = 50;
 
-my $s = $ss->psql_session();
+my $s = $np->psql_session();
 
 # Prepare under path a, one generation per statement.  The transaction pins
 # the session to the first backend.
@@ -247,7 +247,7 @@ is($s->query_safe("EXECUTE p$statements"),
 $s->query_safe('COMMIT');
 
 # Hold the first backend so the next transaction runs elsewhere.
-my ($blocker, @clients) = $ss->hold_backend($first_pid);
+my ($blocker, @clients) = $np->hold_backend($first_pid);
 is(backend_pid($blocker), $first_pid, 'the first backend is held');
 
 # Set path b on the second backend and bump the generation into the range.
@@ -283,7 +283,7 @@ $s->quit;
 #
 is($node->safe_psql('postgres', 'SELECT 1'), '1', 'node is still up');
 
-$ss->assert_clean_log();
+$np->assert_clean_log();
 
 $node->stop;
 

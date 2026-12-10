@@ -232,7 +232,7 @@ typedef struct AllocChunkData
 	Size		size;
 	/* when debugging memory usage, also store actual requested size */
 	/* this is zero in a free chunk */
-	Size		requested_size; /* POLAR: Shared Server */
+	Size		requested_size; /* POLAR: Native Pooler */
 
 #define ALLOCCHUNK_RAWSIZE  (SIZEOF_SIZE_T * 2 + SIZEOF_VOID_P)
 
@@ -1702,7 +1702,8 @@ shmaset_dsa_alloc(ShmAsetCtl *ctl, size_t size, const char *name)
 
 	if (!DsaPointerIsValid(dsa_p))
 	{
-		ereport(LOG,
+		/* the caller reports the failure, after its last attempt */
+		ereport(DEBUG1,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("out of memory"),
 				 errdetail("Failed while creating ShmAllocSet \"%s\", %lu.", name, size)));

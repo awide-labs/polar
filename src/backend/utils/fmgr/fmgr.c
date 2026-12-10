@@ -32,7 +32,7 @@
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 /*
@@ -410,7 +410,7 @@ fmgr_info_C_lang(Oid functionId, FmgrInfo *finfo, HeapTuple procedureTuple)
 		record_C_func(procedureTuple, user_fn, inforec);
 
 		/* Rechecked before each command */
-		polar_ss_note_resolved_library(probinstring);
+		polar_np_note_resolved_library(probinstring);
 
 		pfree(prosrcstring);
 		pfree(probinstring);

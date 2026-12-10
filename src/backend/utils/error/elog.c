@@ -90,7 +90,7 @@
 #include "postmaster/syslogger.h"
 #include "utils/polar_backtrace.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 #include "utils/polar_coredump.h"
 
@@ -1123,7 +1123,7 @@ end:
 }
 
 /*
- * POLAR: Shared Server - get a simple backtrace as a string
+ * POLAR: Native Pooler - get a simple backtrace as a string
  */
 char *
 polar_get_backtrace(void)
@@ -1712,9 +1712,9 @@ EmitErrorReport(void)
 		send_message_to_server_log(edata);
 
 	/* Send to client, if enabled */
-	/* POLAR: Shared Server - only send if session is initialized */
+	/* POLAR: Native Pooler - only send if session is initialized */
 	if (edata->output_to_client &&
-		(!POLAR_SHARED_SERVER_RUNNING() ||
+		(!POLAR_NATIVE_POOLER_RUNNING() ||
 		 !IS_POLAR_SESSION_SHARED() ||
 		 (polar_session_info() != NULL && polar_session_info()->is_inited)))
 		send_message_to_frontend(edata);
@@ -4141,10 +4141,10 @@ polar_program_error_handler(SIGNAL_ARGS)
 		POLAR_DUMP_BACKTRACE();
 	}
 
-	/* Shared Server, for debug */
-	if (POLAR_SHARED_SERVER_RUNNING() &&
+	/* Native Pooler, for debug */
+	if (POLAR_NATIVE_POOLER_RUNNING() &&
 		tmp_session.memory_context &&
-		polar_enable_shared_server_hang)
+		polar_enable_native_pooler_hang)
 		while (1)
 		{
 		};

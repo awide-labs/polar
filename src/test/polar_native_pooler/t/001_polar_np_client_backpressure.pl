@@ -1,4 +1,4 @@
-# Shared Server: flow control and half-close.
+# Native Pooler: flow control and half-close.
 #
 # A client that writes faster than its backend reads fills the socket pair
 # to the backend and then the client channel's buffer; from then on it must
@@ -20,6 +20,13 @@
 #  6. a write to the backend still pending at EOF;
 #  7. the same on a pooled backend;
 #  8. mid COPY FROM STDIN, with neither CopyDone nor CopyFail.
+#
+# pg_terminate_backend() of an idle session must close it, also while the
+# session is bound to a backend not running it:
+#
+#  9. a slow reader's, whose backend has left it: once it has been answered;
+#  10. one whose backend has not switched to it yet: with the statement
+#      unanswered, as the backend is terminated before it reads it.
 
 use strict;
 use warnings;
@@ -34,15 +41,15 @@ use Time::HiRes qw(time);
 use FindBin;
 use lib $FindBin::RealBin;
 
-use PolarSharedServer;
+use PolarNativePooler;
 
-my $node = PostgreSQL::Test::Cluster->new('ss_backpressure');
+my $node = PostgreSQL::Test::Cluster->new('np_backpressure');
 $node->polar_init_primary;
 
-my $ss = PolarSharedServer->new($node);
+my $np = PolarNativePooler->new($node);
 
 # A stalled session keeps its backend; later cases need their own.
-$node->append_conf('postgresql.conf', ss_conf(backend_max_count => 8));
+$node->append_conf('postgresql.conf', np_conf(backend_max_count => 8));
 
 $node->start;
 
@@ -165,13 +172,13 @@ sub pump
 # once the server is ready for a query.
 sub raw_connect
 {
-	my ($name) = @_;
+	my ($name, $dbname) = @_;
 	my $sock = IO::Socket::UNIX->new(
 		Type => SOCK_STREAM,
 		Peer => $node->host . '/.s.PGSQL.' . $node->port)
 	  or die "could not connect to the node: $!";
-	my $startup =
-	  pack('N', 3 << 16) . "user\0$user\0database\0postgres\0\0";
+	$dbname //= 'postgres';
+	my $startup = pack('N', 3 << 16) . "user\0$user\0database\0$dbname\0\0";
 	my $res = pump($sock, pack('N', length($startup) + 4) . $startup,
 		want => [ 'Z', 1 ]);
 
@@ -193,7 +200,7 @@ sub raw_query_safe
 
 # A raw connection whose session owns temporary function $name, which goes
 # away when the session is closed.  The temporary schema also dedicates the
-# backend (polar_ss_settle_temp_namespace()).
+# backend (polar_np_settle_temp_namespace()).
 sub raw_session_with_temp
 {
 	my ($name) = @_;
@@ -214,6 +221,52 @@ sub temp_function_count
 	    q{SELECT count(*) FROM pg_proc p JOIN pg_namespace n }
 	  . q{ON n.oid = p.pronamespace }
 	  . qq{WHERE n.nspname LIKE 'pg\\_temp%' AND p.proname = '$name'};
+}
+
+# A raw connection with application_name $name, and its session's pid.
+sub raw_named_session
+{
+	my ($name, $dbname) = @_;
+	my $sock = raw_connect($name, $dbname);
+
+	raw_query_safe($sock, $name, "SET application_name = '$name'");
+	return (
+		$sock,
+		$node->safe_psql(
+			'postgres',
+			"SELECT pid FROM pg_stat_activity WHERE application_name = '$name'"
+		));
+}
+
+# Terminates the session with pid $sid and returns once the dispatcher has
+# acted on it: after passing on the reply, so before the next one.
+sub terminate_session
+{
+	my ($name, $sid) = @_;
+	my $killer = $np->psql_session;
+
+	is($killer->query_safe("SELECT pg_terminate_backend($sid)"),
+		't', "$name: signalled");
+	$killer->query_safe('SELECT 1');
+	$killer->quit;
+	return;
+}
+
+# Reads to EOF: the session is answered, then closed and released.
+sub check_terminated
+{
+	my ($sock, $name, $sid) = @_;
+	my $res = pump($sock, '');
+
+	is($res->{count}{D} // 0, 1, "$name: the row arrived");
+	is($res->{count}{Z} // 0, 1, "$name: ReadyForQuery followed it");
+	ok($res->{closed}, "$name: then the server closed the connection");
+	is( $np->wait_for(
+			"SELECT count(*) FROM pg_stat_activity WHERE pid = $sid", '0'),
+		'0',
+		"$name: the session was released");
+	close($sock);
+	return;
 }
 
 #
@@ -294,7 +347,7 @@ $sock = raw_session_with_temp('hc_idle');
 $res = pump($sock, '', half_close => 1);
 
 ok($res->{closed}, 'hc_idle: the server closed the connection');
-is($ss->wait_for(temp_function_count('hc_idle'), '0'),
+is($np->wait_for(temp_function_count('hc_idle'), '0'),
 	'0', 'hc_idle: the session was closed');
 
 close($sock);
@@ -313,7 +366,7 @@ is($res->{count}{Z} // 0, 1, 'hc_inflight: ReadyForQuery followed it');
 ok($res->{closed}, 'hc_inflight: then the server closed the connection');
 is($node->safe_psql('postgres', 'SELECT count(*) FROM hc_rows'),
 	'1', 'hc_inflight: the INSERT committed');
-is($ss->wait_for(temp_function_count('hc_inflight'), '0'),
+is($np->wait_for(temp_function_count('hc_inflight'), '0'),
 	'0', 'hc_inflight: the session was closed');
 
 close($sock);
@@ -338,7 +391,7 @@ is($res->{written}, length($batch),
 is($res->{count}{Z} // 0, $pending + 1,
 	'hc_pending: every query was answered');
 ok($res->{closed}, 'hc_pending: then the server closed the connection');
-is($ss->wait_for(temp_function_count('hc_pending'), '0'),
+is($np->wait_for(temp_function_count('hc_pending'), '0'),
 	'0', 'hc_pending: the session was closed');
 
 close($sock);
@@ -375,15 +428,69 @@ $res = pump($sock, fe_message('d', "1\n") . fe_message('d', "2\n"),
 ok($res->{closed}, 'hc_copy: the server closed the connection');
 is($node->safe_psql('postgres', 'SELECT count(*) FROM hc_copy'),
 	'0', 'hc_copy: the unfinished COPY loaded nothing');
-is($ss->wait_for(temp_function_count('hc_copy'), '0'),
+is($np->wait_for(temp_function_count('hc_copy'), '0'),
 	'0', 'hc_copy: the session was closed');
 
 close($sock);
 
 #
-# 9. No crashes.
+# 9. A row larger than the socket holds: the dispatcher takes the whole
+#    message, so the backend finishes and leaves the session, which stays
+#    bound until the client has read the row.
+#    pg_log_backend_memory_contexts() is false once no backend runs it.
 #
-$ss->assert_clean_log;
+my $sid;
+($sock, $sid) = raw_named_session('slow_terminated');
+
+syswrite($sock, fe_query(q{SELECT repeat('r', 4 << 20)}))
+  or die "could not send the query: $!";
+is( $np->wait_for(
+		qq{SET client_min_messages = error;
+		   SELECT CASE WHEN state = 'idle' AND query LIKE 'SELECT repeat%'
+		     THEN NOT pg_log_backend_memory_contexts(pid) END
+		     FROM pg_stat_activity WHERE pid = $sid},
+		't'),
+	't',
+	'slow_terminated: the backend left the session');
+
+terminate_session('slow_terminated', $sid);
+check_terminated($sock, 'slow_terminated', $sid);
+
+#
+# 10. A database of its own has a pool of its own, whose one backend is
+#     stopped.  The dispatcher reads the statement before the killer's, and
+#     binds the session to that backend, which is then terminated with the
+#     statement unread.
+#
+$node->safe_psql('postgres', 'CREATE DATABASE unswitched');
+($sock, $sid) = raw_named_session('unswitched', 'unswitched');
+my $backend = $node->safe_psql(
+	'postgres',
+	q{SELECT pid FROM pg_stat_get_activity(-2)
+	  WHERE application_name = 'unswitched'});
+die "no backend for unswitched" unless $backend =~ /^[1-9]\d*$/;
+
+kill 'STOP', $backend;
+syswrite($sock, fe_query('SELECT 42')) or die "could not send the query: $!";
+terminate_session('unswitched', $sid);
+kill 'CONT', $backend;
+my $res = pump($sock, '');
+is($res->{count}{D} // 0, 0, 'unswitched: the statement was not answered');
+like(
+	$res->{errors},
+	qr/terminating connection/,
+	'unswitched: the FATAL arrived');
+ok($res->{closed}, 'unswitched: then the server closed the connection');
+is( $np->wait_for(
+		"SELECT count(*) FROM pg_stat_activity WHERE pid = $sid", '0'),
+	'0',
+	'unswitched: the session was released');
+close($sock);
+
+#
+# 11. No crashes.
+#
+$np->assert_clean_log;
 
 $node->stop;
 

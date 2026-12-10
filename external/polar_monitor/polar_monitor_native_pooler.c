@@ -1,9 +1,9 @@
 /*-------------------------------------------------------------------------
  *
- * polar_monitor_shared_server.c
+ * polar_monitor_native_pooler.c
  *	  display some information of polardb buffer.
  *
- *	  external/polar_monitor/polar_monitor_shared_server.c
+ *	  external/polar_monitor/polar_monitor_native_pooler.c
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -75,7 +75,7 @@ polar_stat_dispatcher(PG_FUNCTION_ARGS)
 	srf_ctx = SRF_PERCALL_SETUP();
 	ps_ctx = srf_ctx->user_fctx;
 	id = ps_ctx->dispatcher_id;
-	if (id == polar_ss_dispatcher_count || !POLAR_SHARED_SERVER_RUNNING())
+	if (id == polar_np_dispatcher_count || !POLAR_NATIVE_POOLER_RUNNING())
 		SRF_RETURN_DONE(srf_ctx);
 
 	values[i++] = Int32GetDatum(polar_dispatcher_proc[id].id);
@@ -205,7 +205,9 @@ polar_stat_session(PG_FUNCTION_ARGS)
 
 		/* POLAR: return virtual pid if available */
 		if (get_real_pid)
-			values[1] = Int32GetDatum(beentry->st_procpid);
+			values[1] = Int32GetDatum(polar_is_session_id(beentry->st_procpid) ?
+									  beentry->last_backend_pid :
+									  beentry->st_procpid);
 		else
 			values[1] = Int32GetDatum(polar_get_session_id_by_beentry(beentry));
 
@@ -304,7 +306,7 @@ polar_stat_session(PG_FUNCTION_ARGS)
 			values[5] = CStringGetTextDatum(clipped_activity);
 			pfree(clipped_activity);
 
-			proc = BackendPidGetProc(beentry->st_procpid);
+			proc = BackendPidGetProc(polar_pgstat_get_backend_pid(beentry));
 			if (proc != NULL)
 			{
 				uint32		raw_wait_event;
@@ -468,18 +470,19 @@ polar_stat_session(PG_FUNCTION_ARGS)
 Datum
 polar_dispatcher_pid(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_INT32(POLAR_SHARED_SERVER_RUNNING() ?
+	PG_RETURN_INT32(POLAR_NATIVE_POOLER_RUNNING() ?
 					polar_dispatcher_proc[polar_my_dispatcher_id].pid : -1);
 }
 
 Datum
 polar_session_backend_pid(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_INT32(polar_get_session_id(MyProcPid));
+	/* the backend, not the session pg_backend_pid() shows */
+	PG_RETURN_INT32(MyProcPid);
 }
 
 Datum
 polar_is_dedicated_backend(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_BOOL(!POLAR_SS_NOT_DEDICATED());
+	PG_RETURN_BOOL(!POLAR_NP_NOT_DEDICATED());
 }

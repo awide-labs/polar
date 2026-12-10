@@ -47,7 +47,7 @@
 #include "utils/pg_locale.h"
 #include "utils/ps_status.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 const char *progname;
@@ -103,10 +103,11 @@ main(int argc, char *argv[])
 	 * anywhere but stderr until GUC settings get loaded.
 	 */
 	MyProcPid = getpid();
+	MySessionPid = MyProcPid;
 	MemoryContextInit();
 
 	/*
-	 * POLAR: Shared Server Create private session. Any Postgres server
+	 * POLAR: Native Pooler Create private session. Any Postgres server
 	 * process has a private session.
 	 */
 	polar_private_session_initialize();

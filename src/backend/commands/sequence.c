@@ -48,7 +48,7 @@
 #include "utils/syscache.h"
 #include "utils/varlena.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 /*
@@ -1096,8 +1096,8 @@ lock_and_open_sequence(SeqTable seq)
 {
 	LocalTransactionId thislxid = MyProc->lxid;
 
-	/* POLAR: Shared Server - use session's local transaction ID */
-	if (POLAR_SHARED_SERVER_RUNNING())
+	/* POLAR: Native Pooler - use session's local transaction ID */
+	if (POLAR_NATIVE_POOLER_RUNNING())
 		thislxid = POLAR_SESSION(nextLocalTransactionId);
 
 	/* Get the lock if not already held in this xact */
@@ -1133,7 +1133,7 @@ create_seq_hashtable(void)
 
 	/* Allocate in the session memory context */
 	seqhashtab = hash_create("Sequence values", 16, &ctl,
-							 HASH_ELEM | HASH_BLOBS | PSS_HASH_FLAG);
+							 HASH_ELEM | HASH_BLOBS | PNP_HASH_FLAG);
 }
 
 /*

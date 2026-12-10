@@ -45,7 +45,7 @@
 #include "utils/memutils.h"
 #include "utils/varlena.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 
 #ifdef USE_LDAP
@@ -2262,10 +2262,10 @@ load_hba(void)
 	/* Now parse all the lines */
 
 	/*
-	 * Shared Server. Keep parsed_hba_context, parsed_hba_lines existing and
+	 * Native Pooler. Keep parsed_hba_context, parsed_hba_lines existing and
 	 * updated on shared backend.
 	 */
-	hbacxt_parent = POLAR_SHARED_SERVER_RUNNING() ? TopMemoryContext : PostmasterContext;
+	hbacxt_parent = POLAR_NATIVE_POOLER_RUNNING() ? TopMemoryContext : PostmasterContext;
 	hbacxt = AllocSetContextCreate(hbacxt_parent,
 								   "hba parser context",
 								   ALLOCSET_SMALL_SIZES);
@@ -2650,10 +2650,10 @@ load_ident(void)
 	/* Now parse all the lines */
 
 	/*
-	 * Shared Server. Keep parsed_ident_context, parsed_ident_lines existing
+	 * Native Pooler. Keep parsed_ident_context, parsed_ident_lines existing
 	 * and updated on shared backend.
 	 */
-	ident_context_parent = POLAR_SHARED_SERVER_RUNNING() ? TopMemoryContext : PostmasterContext;
+	ident_context_parent = POLAR_NATIVE_POOLER_RUNNING() ? TopMemoryContext : PostmasterContext;
 	ident_context = AllocSetContextCreate(ident_context_parent,
 										  "ident parser context",
 										  ALLOCSET_SMALL_SIZES);

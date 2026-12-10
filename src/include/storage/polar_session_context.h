@@ -15,6 +15,9 @@
 #define POLAR_SESSION_CONTEXT_H
 
 #include "postgres.h"
+
+#include <signal.h>
+
 #include "lib/ilist.h"
 #include "storage/lwlock.h"
 #include "storage/s_lock.h"
@@ -42,6 +45,11 @@ typedef struct PolarSessionInfo
 	/* parepared statement, from prepare.c, postgres.c */
 	struct HTAB *m_prepared_queries;
 
+	/* unnamed prepared statement, from postgres.c */
+	struct CachedPlanSource *m_unnamed_stmt_psrc;
+	/* the context that holds it between backends, from postgres.c */
+	MemoryContext m_unnamed_stmt_context;
+
 	/* portal, from portalmem.c */
 	/* struct PolarSessionPortalMem *portalmem; */
 
@@ -67,6 +75,8 @@ typedef struct PolarSessionInfo
 	int			saved_guc_count;
 	bool		m_ConfigReloadPending;
 	bool		m_reporting_enabled;
+	dlist_head	m_reported_guc_list;	/* GUC_REPORT values sent to the
+										 * client */
 
 	/* other local variables */
 	LocalTransactionId m_nextLocalTransactionId;
@@ -74,10 +84,10 @@ typedef struct PolarSessionInfo
 
 enum PolarSessionStatusEnum
 {
-	PSSE_IDLE = 0,
-	PSSE_ACTIVE,
-	PSSE_CLOSED,
-	PSSE_RELEASED,
+	PNPE_IDLE = 0,
+	PNPE_ACTIVE,
+	PNPE_CLOSED,
+	PNPE_RELEASED,
 };
 
 typedef struct PolarSessionContext
@@ -92,7 +102,6 @@ typedef struct PolarSessionContext
 	int			signal;
 	int			will_close;
 
-	pg_atomic_uint32 status;
 	pg_atomic_uint32 is_shared_backend_exit;
 	pg_atomic_uint64 finished_command_count;
 
@@ -102,18 +111,27 @@ typedef struct PolarSessionContext
 	 */
 	MemoryContext memory_context;
 
-	slock_t		holding_lock;
 	PolarSessionInfo *info;
+
+	/*
+	 * Last: polar_session_create() resets the fields above, and a shared slot
+	 * keeps these from one session to the next.  A signaller may hold the
+	 * lock while the slot is reused, and finds it released until the new
+	 * session is complete.
+	 */
+	pg_atomic_uint32 status;
+	slock_t		holding_lock;
 } PolarSessionContext;
 
 extern PolarSessionContext *polar_session_contexts;
 extern PolarSessionContext *polar_current_session;
 extern PolarSessionContext *polar_private_session;
-extern bool polar_enable_shared_server;
-extern bool polar_enable_shared_server_log;
-extern bool polar_enable_shared_server_testmode;
-extern bool polar_enable_shared_server_hang;
-extern int	polar_ss_shared_memory_size;
+extern bool polar_restoring_backend_gucs;
+extern bool polar_enable_native_pooler;
+extern bool polar_enable_native_pooler_log;
+extern bool polar_enable_native_pooler_testmode;
+extern bool polar_enable_native_pooler_hang;
+extern int	polar_np_shared_memory_size;
 extern bool polar_enable_shm_aset;
 
 
@@ -138,23 +156,30 @@ polar_session_info(void)
 #define IS_POLAR_BACKEND_SHARED() \
 	(MyProc && !MyProc->polar_is_backend_dedicated)
 
-#define POLAR_SS_NOT_DEDICATED() \
+#define POLAR_NP_NOT_DEDICATED() \
 	(IS_POLAR_SESSION_SHARED() && IS_POLAR_BACKEND_SHARED())
 
-#define POLAR_SHARED_SERVER_RUNNING() \
-	(polar_enable_shm_aset > 0 && polar_ss_shared_memory_size > 0)
+/* -1 counts: polar_np_shared_memory_shmem_size() resolves it later */
+#define POLAR_NATIVE_POOLER_RUNNING() \
+	(polar_enable_shm_aset > 0 && polar_np_shared_memory_size != 0)
 
-#define POLAR_SHARED_SERVER_ENABLE() \
-	(POLAR_SHARED_SERVER_RUNNING() && polar_enable_shared_server)
+#define POLAR_NATIVE_POOLER_ENABLE() \
+	(POLAR_NATIVE_POOLER_RUNNING() && polar_enable_native_pooler)
 
 extern PolarSessionContext *polar_session_create(bool is_shared);
 extern void polar_session_delete(PolarSessionContext *session);
 extern void polar_private_session_initialize(void);
 extern void polar_session_info_init(struct PolarSessionContext *session, PolarSessionContext *old_session);
 extern bool polar_need_switch_session(void);
-extern void polar_switch_to_session(PolarSessionContext *session);
-extern bool polar_get_session_roleid(int pid, Oid *roleid);
+extern bool polar_switch_to_session(PolarSessionContext *session);
+extern void polar_release_switch_lock(void);
+extern bool polar_get_session_roleid(int pid, Oid *roleid, int *cancel_key);
 extern bool polar_send_signal(int pid, int *cancelAuthCode, int sig);
+extern bool polar_is_session_id(int id);
+extern int	polar_get_session_backend_pid(int session_id);
+extern bool polar_session_exists(int session_id);
+extern bool polar_session_exists_with_key(int session_id, int cancel_key);
+extern int	polar_process_session_pid(int pid);
 extern uint32 polar_murmurhash2(const void *key, int32_t len, uint32 seed);
 extern MemoryContext polar_shmem_alloc_set_context_create_extended(MemoryContext parent,
 																   MemoryContext parent_fallback,
@@ -176,11 +201,13 @@ extern struct PolarSessionNamespace *polar_session_namespace_create(MemoryContex
 extern struct PolarSessionSuperUser *polar_session_superuser_create(MemoryContext mctx);
 extern struct PolarSessionAcl *polar_session_acl_create(MemoryContext mctx);
 
-extern bool polar_session_guc_restore(PolarSessionContext *session, bool to_session);
+extern bool polar_session_guc_restore(PolarSessionContext *session, bool to_session,
+									  bool save);
+extern void polar_session_guc_report_unrestored(void) pg_attribute_noreturn();
 extern void polar_session_guc_release(PolarSessionContext *session);
 extern void polar_check_extention_dedicated(const char *extention_name);
-extern void polar_ss_note_resolved_library(const char *probin);
-extern void polar_ss_recheck_resolved_libraries(void);
+extern void polar_np_note_resolved_library(const char *probin);
+extern void polar_np_recheck_resolved_libraries(void);
 extern bool polar_check_dbuser_dedicated(const char *dbname, const char *username);
 extern void polar_session_accept_invalidation_messages(PolarSessionContext *session);
 
@@ -191,6 +218,20 @@ extern void polar_session_id_free(int id);
 extern bool polar_set_dedicate_from_oom(MemoryContext context);
 extern bool polar_get_local_memory_context(MemoryContext context);
 extern void polar_delete_local_memory_context(MemoryContext context);
+
+/*
+ * Signals a backend by process group where setsid() is available, as
+ * pg_signal_backend() does.  Returns kill()'s result.
+ */
+static inline int
+polar_np_kill(int pid, int sig)
+{
+#ifdef HAVE_SETSID
+	return kill(-pid, sig);
+#else
+	return kill(pid, sig);
+#endif
+}
 
 struct config_generic;
 

@@ -1,21 +1,43 @@
-# PolarSharedServer.pm
-#	  Helpers shared by the Shared Server TAP tests.
-package PolarSharedServer;
+# PolarNativePooler.pm
+#	  Helpers shared by the Native Pooler TAP tests.
+package PolarNativePooler;
 
 use strict;
 use warnings;
 
 use Exporter 'import';
+use IO::Select;
+use IO::Socket::UNIX;
 use PostgreSQL::Test::Utils;
+use Socket qw(SOCK_STREAM);
 use Test::More;
 use Time::HiRes qw(usleep);
 
 our @EXPORT = qw(
+  $backend_pid_sql
   backend_pid
   query_fails
   run_per_path_generation
-  ss_conf
+  np_conf
 );
+
+our @EXPORT_OK = qw(
+  wire_bind
+  wire_cancel
+  wire_close
+  wire_connect
+  wire_describe
+  wire_exchange
+  wire_execute
+  wire_login
+  wire_msg
+  wire_open
+  wire_parse
+  wire_query
+  wire_reply
+  wire_sync
+);
+our %EXPORT_TAGS = (wire => \@EXPORT_OK);
 
 sub new
 {
@@ -40,21 +62,21 @@ sub new
 # that had quietly restarted underneath it.
 #
 # "extra" is appended as one further line, for the few tests that need one.
-sub ss_conf
+sub np_conf
 {
 	my (%opt) = @_;
 
-	my $conf = <<"SS_CONF";
+	my $conf = <<"NP_CONF";
 
 polar_enable_shm_aset = true
-polar_enable_shared_server = true
-polar_ss_dispatcher_count = 1
-polar_ss_backend_max_count = $opt{backend_max_count}
-polar_ss_backend_pool_min_size = 1
-polar_ss_backend_idle_timeout = 0
-polar_ss_backend_keepalive_timeout = 0
+polar_enable_native_pooler = true
+polar_np_dispatcher_count = 1
+polar_np_backend_max_count = $opt{backend_max_count}
+polar_np_backend_pool_min_size = 1
+polar_np_backend_idle_timeout = 0
+polar_np_backend_keepalive_timeout = 0
 restart_after_crash = off
-SS_CONF
+NP_CONF
 
 	$conf .= "$opt{extra}\n" if exists $opt{extra};
 
@@ -77,16 +99,22 @@ sub psql_session
 	return $self->{node}->background_psql($dbname, on_error_stop => 0, %opt);
 }
 
-# Returns the pid of the backend currently serving this session.
+# SQL for the pid of the backend process running the statement.
 #
-# The built-in pg_backend_pid() is polar_get_session_id(MyProcPid), the same
-# value polar_monitor's polar_session_backend_pid() returns, and reading it
-# loads no library -- loading one with a _PG_init() would dedicate the pooled
-# backend and destroy the co-location every file in this suite depends on.
+# pg_backend_pid() is the session's id, which stays the same when the session
+# moves.  pg_stat_get_activity(-2) shows each row's backend pid instead, and
+# the row wanted is the one running this very statement, so the statement must
+# fit in track_activity_query_size.  It is core SQL and loads no library --
+# loading one with a _PG_init() would dedicate the pooled backend and destroy
+# the co-location every file in this suite depends on.
+our $backend_pid_sql = q{(SELECT pid FROM pg_stat_get_activity(-2)
+  WHERE state = 'active' AND query = current_query())};
+
+# Returns the pid of the backend currently serving this session.
 sub backend_pid
 {
 	my ($session) = @_;
-	my $pid = $session->query_safe('SELECT pg_backend_pid()');
+	my $pid = $session->query_safe("SELECT $backend_pid_sql");
 
 	chomp $pid;
 	return $pid;
@@ -159,8 +187,9 @@ sub assert_clean_log
 }
 
 # How long the wait_* helpers poll before giving up and letting the caller's
-# assertion fail: a hundred tries a tenth of a second apart, ten seconds.
-my $poll_tries = 100;
+# assertion fail: timeout_default seconds, as poll_query_until() does, in
+# tries a tenth of a second apart.  A busy machine can need minutes.
+my $poll_tries = 10 * $PostgreSQL::Test::Utils::timeout_default;
 my $poll_delay = 100_000;
 
 # Serial number for the markers log_barrier() writes.  One test file is one
@@ -192,7 +221,7 @@ sub wait_log_count
 sub log_barrier
 {
 	my ($self, $session) = @_;
-	my $marker = 'ss_log_barrier_' . ++$barrier_seq;
+	my $marker = 'np_log_barrier_' . ++$barrier_seq;
 
 	$session->{stderr} = '';
 	$session->query("SELECT $marker");
@@ -235,6 +264,36 @@ sub wait_for
 		usleep($poll_delay);
 	}
 	return $got;
+}
+
+# wait_for() on an open session, for when a new connection would disturb what
+# is waited for: it lands on a dispatcher and counts as one of its clients.
+sub wait_for_in_session
+{
+	my ($self, $session, $sql, $want) = @_;
+	my $got = '';
+
+	foreach my $i (1 .. $poll_tries)
+	{
+		$got = $session->query_safe($sql);
+		chomp $got;
+		return $got if $got eq $want;
+		usleep($poll_delay);
+	}
+	return $got;
+}
+
+# Whether process $pid is gone, which it is once the postmaster reaped it.
+sub wait_gone
+{
+	my ($self, $pid) = @_;
+
+	foreach my $i (1 .. $poll_tries)
+	{
+		return 1 unless kill(0, $pid);
+		usleep($poll_delay);
+	}
+	return 0;
 }
 
 # Which backend a client that does nothing special is served by right now.
@@ -329,6 +388,177 @@ sub hold_backend
 	my $holder = pop @clients;
 	$_->query_safe('ROLLBACK') foreach @clients;
 	return ($holder, @clients);
+}
+
+# A client that speaks the protocol itself, for what psql cannot send: Bind,
+# Execute, and a statement used in a later round trip than its Parse.  The
+# wire_* names are exported on request, with the :wire tag.
+
+sub _read_bytes
+{
+	my ($sock, $n) = @_;
+	my $sel = IO::Select->new($sock);
+	my $buf = '';
+
+	while (length($buf) < $n)
+	{
+		$sel->can_read($PostgreSQL::Test::Utils::timeout_default)
+		  or die 'timed out waiting for the server';
+		sysread($sock, $buf, $n - length($buf), length($buf))
+		  or die "connection lost: $!";
+	}
+	return $buf;
+}
+
+# Reads up to ReadyForQuery, or to an error that closes the connection
+# instead.  Returns the error and the last notice message, the rows with their
+# columns joined by '|' and a NULL as an empty one, the command tag, the
+# parameter types of a ParameterDescription, the name:type columns of a
+# RowDescription and the pid and key of a BackendKeyData.
+sub wire_reply
+{
+	my ($sock) = @_;
+	my %res = (rows => []);
+
+	while (1)
+	{
+		my ($type, $len) = unpack('a N', _read_bytes($sock, 5));
+		my $body = _read_bytes($sock, $len - 4);
+
+		if ($type eq 'E' || $type eq 'N')
+		{
+			my %field = $body =~ /(.)([^\0]*)\0/g;
+
+			$res{ $type eq 'E' ? 'error' : 'notice' } = $field{M};
+			return \%res if $type eq 'E' && $field{V} =~ /^(?:FATAL|PANIC)$/;
+		}
+		elsif ($type eq 'D')
+		{
+			my @cols;
+			my $pos = 2;
+
+			foreach (1 .. unpack('n', $body))
+			{
+				my $collen = unpack('l>', substr($body, $pos, 4));
+
+				$collen = 0 if $collen < 0;
+				push @cols, substr($body, $pos + 4, $collen);
+				$pos += 4 + $collen;
+			}
+			push @{ $res{rows} }, join('|', @cols);
+		}
+		elsif ($type eq 'C')
+		{
+			($res{tag}) = unpack('Z*', $body);
+		}
+		elsif ($type eq 't')
+		{
+			my (undef, @types) = unpack('n N*', $body);
+
+			$res{params} = join(',', @types);
+		}
+		elsif ($type eq 'T')
+		{
+			my (undef, %types) = unpack('n (Z* x6 N x8)*', $body);
+
+			$res{columns} =
+			  join(',', map { "$_:$types{$_}" } sort keys %types);
+		}
+		elsif ($type eq 'K')
+		{
+			@res{qw(pid key)} = unpack('N N', $body);
+		}
+		return \%res if $type eq 'Z';
+	}
+}
+
+sub wire_exchange
+{
+	my ($sock, $msg) = @_;
+
+	defined syswrite($sock, $msg) or die "could not send: $!";
+	return wire_reply($sock);
+}
+
+sub wire_msg
+{
+	my ($type, $body) = @_;
+
+	return $type . pack('N', length($body) + 4) . $body;
+}
+
+# These address the unnamed statement and the unnamed portal.
+sub wire_parse    { return wire_msg('P', "\0$_[0]\0" . pack('n', 0)); }
+sub wire_describe { return wire_msg('D', "S\0"); }
+sub wire_close    { return wire_msg('C', "S\0"); }
+sub wire_execute  { return wire_msg('E', "\0" . pack('N', 0)); }
+sub wire_sync     { return wire_msg('S', ''); }
+sub wire_query    { return wire_msg('Q', "$_[0]\0"); }
+
+sub wire_bind
+{
+	my (@params) = @_;
+
+	return wire_msg('B',
+		    "\0\0"
+		  . pack('n n', 0, scalar @params)
+		  . join('', map { pack('N/a', $_) } @params)
+		  . pack('n', 0));
+}
+
+# wire_open() and wire_login() in one.
+sub wire_connect
+{
+	my ($node, $user, %startup) = @_;
+
+	return wire_login(wire_open($node), $user, %startup);
+}
+
+# Connects without logging in.  The postmaster passes the socket on to a
+# dispatcher, which creates the client's session, before any startup packet.
+sub wire_open
+{
+	my ($node) = @_;
+	my $sock = IO::Socket::UNIX->new(
+		Type => SOCK_STREAM,
+		Peer => $node->host . '/.s.PGSQL.' . $node->port
+	) or die "could not connect to the node: $!";
+
+	return $sock;
+}
+
+# Logs in to the postgres database, or to the one given as "database".  The
+# startup packet is what the pool is chosen by, so clients with the same
+# options share one.  In list context, also returns the login's wire_reply().
+sub wire_login
+{
+	my ($sock, $user, %startup) = @_;
+
+	$startup{database} //= 'postgres';
+	my $packet =
+	    pack('N', 3 << 16)
+	  . "user\0$user\0"
+	  . join('', map { "$_\0$startup{$_}\0" } sort keys %startup) . "\0";
+	my $res = wire_exchange($sock, pack('N', length($packet) + 4) . $packet);
+
+	die "could not log in: $res->{error}" if defined $res->{error};
+	return wantarray ? ($sock, $res) : $sock;
+}
+
+# Sends a cancel request for session $pid, and returns whether the server
+# closed the connection within $secs seconds, which it does once it has acted
+# on the request.
+sub wire_cancel
+{
+	my ($node, $pid, $key, $secs) = @_;
+	my $sock = wire_open($node);
+
+	defined syswrite($sock, pack('N4', 16, 80877102, $pid, $key))
+	  or die "could not send: $!";
+	my $closed = IO::Select->new($sock)->can_read($secs)
+	  && !sysread($sock, my $buf, 1);
+	close($sock);
+	return $closed ? 1 : 0;
 }
 
 1;

@@ -29,6 +29,8 @@
 #include "storage/sinvaladt.h"
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
+#include "utils/faultinjector.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
@@ -47,7 +49,7 @@
 	do                                               \
 	{                                                \
 		PT_WAIT_THREAD(pt, (pt_result = (thread)));  \
-		ELOG_PSS(DEBUG5, "PT_WAIT %s, %d", #thread, __LINE__);\
+		ELOG_PNP(DEBUG5, "PT_WAIT %s, %d", #thread, __LINE__);\
 		if (unlikely(pt_result == PT_EXITED_ERROR))  \
     		goto error;                              \
     } while(false)
@@ -66,7 +68,7 @@
 			}                                                                 \
 			pt_result = PT_WAITING;                                           \
 		}                                                                     \
-		ELOG_PSS(DEBUG5, "PT_HANDLE %m %d", __LINE__);				\
+		ELOG_PNP(DEBUG5, "PT_HANDLE %m %d", __LINE__);				\
 		pt_result = PT_EXITED_ERROR;                                          \
 	} while(false)
 
@@ -125,7 +127,7 @@ static void local_execute_invalidation_message(SharedInvalidationMessage *msg);
 PolarDispatcher *polar_my_dispatcher = NULL;
 int polar_my_dispatcher_id;
 PolarDispatcherProc	*polar_dispatcher_proc = NULL;
-PolarDbRoleSettingArray	*polar_ss_db_role_setting_array = NULL;
+PolarDbRoleSettingArray	*polar_np_db_role_setting_array = NULL;
 static TimestampTz      approximate_current_timestamp;
 
 PolarDispatcherSISeg *dispatcher_siseg_buffers = NULL;
@@ -133,6 +135,10 @@ PolarDispatcherSISeg *polar_my_dispatcher_siseg_buffer = NULL;
 
 static char terminate_message[5] = {'X', 0, 0, 0, 4};
 #define terminate_message_len (5)
+
+/* die()'s ErrorResponse fields; the string's own NUL ends the list */
+static const char termination_fields[] = "SFATAL\0VFATAL\0C57P01\0"
+	"Mterminating connection due to administrator command\0";
 
 static dsa_area *area = NULL;
 
@@ -144,15 +150,107 @@ typedef enum PolarChannelType {
 	PCT_Backend
 } PolarChannelType;
 
+/*
+ * A backend frees its PGPROC before its socket closes, and the next process
+ * to start can take the PGPROC over before we see the backend gone.  So its
+ * fields are read and written only under its polar_np_lock, and only while it
+ * has the backend's pid: InitProcess() sets the pid first and resets them
+ * under the lock.  Another pid means the backend has exited.
+ */
+static bool
+backend_proc_lock(BackendChannel *backend)
+{
+	PGPROC	   *proc = backend->backend_proc;
+
+	if (proc == NULL)
+		return false;
+
+	SpinLockAcquire(&proc->polar_np_lock);
+	if (proc->pid == backend->backend_pid)
+		return true;
+	SpinLockRelease(&proc->polar_np_lock);
+
+	backend->backend_proc = NULL;
+	backend->is_gone = true;
+	return false;
+}
+
 static void
+backend_proc_unlock(BackendChannel *backend)
+{
+	SpinLockRelease(&backend->backend_proc->polar_np_lock);
+}
+
+/* False if the backend is closing or gone, which takes no new session. */
+static bool
+backend_proc_set_session(BackendChannel *backend, PolarSessionContext *session)
+{
+	bool		set = true;
+
+	if (backend_proc_lock(backend))
+	{
+		if (session != NULL && backend->backend_proc->polar_is_backend_closing)
+			set = false;
+		else
+			backend->backend_proc->polar_shared_session = session;
+		backend_proc_unlock(backend);
+	}
+	else if (backend->is_gone)
+		set = false;
+	return set;
+}
+
+/*
+ * A backend that is gone took what it kept for its session with it, so it
+ * counts as dedicated: its client stays on it and is closed at its exit.
+ */
+static bool
+backend_proc_is_dedicated(BackendChannel *backend)
+{
+	bool		dedicated = false;
+
+	if (backend_proc_lock(backend))
+	{
+		dedicated = backend->backend_proc->polar_is_backend_dedicated;
+		backend_proc_unlock(backend);
+	}
+	else if (backend->is_gone)
+		dedicated = true;
+	return dedicated;
+}
+
+static bool
+backend_proc_is_closing(BackendChannel *backend)
+{
+	bool		closing = false;
+
+	if (backend_proc_lock(backend))
+	{
+		closing = backend->backend_proc->polar_is_backend_closing;
+		backend_proc_unlock(backend);
+	}
+	return closing;
+}
+
+/*
+ * False if the backend is gone, or closing: DROP DATABASE ... WITH (FORCE) is
+ * terminating it.  The caller drops it and finds the client another one.
+ */
+static bool
 bind_client_backend(ClientChannel* client, BackendChannel* backend)
 {
+	bool		set;
+
+	SIMPLE_FAULT_INJECTOR("polar_np_bind_locking");
+	set = backend_proc_set_session(backend, client->session);
+	SIMPLE_FAULT_INJECTOR("polar_np_bind_unlocked");
+	if (!set)
+		return false;
 	client_channel_read_resume(client);
 	backend->client = client;
-	if (backend->backend_proc)
-		backend->backend_proc->polar_shared_session = client->session;
 	client->backend = backend;
 	client->last_backend = backend;
+	return true;
 }
 
 /**
@@ -169,9 +267,10 @@ backend_reschedule(BackendChannel* backend)
 	/* reading is paused only while a client has output pending */
 	backend_channel_read_resume(backend);
 
+	SIMPLE_FAULT_INJECTOR("polar_np_reschedule_locking");
+
 	/* If backend is not storing some session context */
-	if (!backend->is_private &&
-		!(backend->backend_proc && backend->backend_proc->polar_is_backend_dedicated))
+	if (!backend->is_private && !backend_proc_is_dedicated(backend))
 	{
 		int last_session_id pg_attribute_unused() = -1;
 		if (backend->client)
@@ -181,7 +280,7 @@ backend_reschedule(BackendChannel* backend)
 			pg_atomic_write_u64(&backend->client->session->finished_command_count, 0);
 			backend->client->session->n_transactions += 1;
 			backend->client->session->last_wait_start_timestamp = 0;
-			backend->backend_proc->polar_shared_session = NULL;
+			backend_proc_set_session(backend, NULL);
 			backend->client->backend = NULL;
 			backend->client->is_idle = true;
 			backend->client = NULL;
@@ -189,21 +288,28 @@ backend_reschedule(BackendChannel* backend)
 			pool->dispatcher->proc->n_idle_clients += 1;
 		}
 
-		if (polar_ss_backend_keepalive_timeout)
+		if (polar_np_backend_keepalive_timeout)
 		{
-			if (backend->start_timestamp + polar_ss_backend_keepalive_timeout * USECS_PER_SEC < approximate_current_timestamp)
+			if (backend->start_timestamp + polar_np_backend_keepalive_timeout * USECS_PER_SEC < approximate_current_timestamp)
 			{
-				ELOG_PSS(DEBUG1, "Destory too old shared backend %d with start time %ld", 
+				ELOG_PNP(DEBUG1, "Destory too old shared backend %d with start time %ld", 
 					backend->backend_pid, backend->start_timestamp / USECS_PER_SEC);
 				backend_channel_hangout(backend);
 				backend = NULL;
 			}
 		}
 
-		if (polar_ss_session_schedule_policy == SESSION_SCHEDULE_DISPOSABLE && backend->n_transactions > 1)
+		if (backend && polar_np_session_schedule_policy == SESSION_SCHEDULE_DISPOSABLE && backend->n_transactions > 1)
 		{
-			ELOG_PSS(DEBUG1, "Destory disposable shared backend %d(%lu) after session %d used",
+			ELOG_PNP(DEBUG1, "Destory disposable shared backend %d(%lu) after session %d used",
 					backend->backend_pid, backend->n_transactions, last_session_id);
+			backend_channel_hangout(backend);
+			backend = NULL;
+		}
+
+		if (backend && backend_proc_is_closing(backend))
+		{
+			ELOG_PNP(DEBUG1, "Destroy closing shared backend %d", backend->backend_pid);
 			backend_channel_hangout(backend);
 			backend = NULL;
 		}
@@ -214,7 +320,7 @@ backend_reschedule(BackendChannel* backend)
 			if (backend)
 			{
 				ClientChannel* client = NULL;
-				if (polar_ss_session_schedule_policy == SESSION_SCHEDULE_RANDOM)
+				if (polar_np_session_schedule_policy == SESSION_SCHEDULE_RANDOM)
 				{
 					bool found = false;
 					list_for_each_entry(client, &pool->pending_clients_list, pending_list_node)
@@ -228,13 +334,13 @@ backend_reschedule(BackendChannel* backend)
 
 					if (!found)
 					{
-						ELOG_PSS(DEBUG1, "Backend %d is not suggest to any pending client session", 
+						ELOG_PNP(DEBUG1, "Backend %d is not suggest to any pending client session", 
 							backend->backend_pid);
 						client = NULL;
 					}
 					else
 					{
-						ELOG_PSS(DEBUG1, "Backend %d is suggest to client session %d", 
+						ELOG_PNP(DEBUG1, "Backend %d is suggest to client session %d", 
 							backend->backend_pid, client->session->session_id);
 					}
 				}
@@ -243,22 +349,26 @@ backend_reschedule(BackendChannel* backend)
 					client = list_first_entry(&pool->pending_clients_list, ClientChannel, pending_list_node);
 				}
 
-				if (client != NULL)
+				if (client != NULL && !bind_client_backend(client, backend))
+				{
+					/* closing or gone: the client waits for another backend */
+					backend_channel_hangout(backend);
+				}
+				else if (client != NULL)
 				{
 					Assert(client->type == PCT_Client);
 					list_del_init(&client->pending_list_node);
-					ELOG_PSS(DEBUG1, "Backend %d is reassigned to client %d(wait %ldus)", 
+					ELOG_PNP(DEBUG1, "Backend %d is reassigned to client %d(wait %ldus)", 
 							backend->backend_pid, client->session->session_id, 
 							approximate_current_timestamp - client->session->last_wait_start_timestamp);
 					pool->n_pending_clients -= 1;
 					pool->dispatcher->proc->n_pending_clients -= 1;
-					bind_client_backend(client, backend);
 					fiber_client_main(client, BACKEND_ATTACHED);
 					return ;
 				}
 				else
 				{
-					ELOG_PSS(DEBUG1, "Backend %d is idle", backend->backend_pid);
+					ELOG_PNP(DEBUG1, "Backend %d is idle", backend->backend_pid);
 					list_add_tail(&backend->idle_list_node, &pool->idle_backends_list);
 					pool->n_idle_backends += 1;
 					pool->dispatcher->proc->n_idle_backends += 1;
@@ -273,7 +383,7 @@ backend_reschedule(BackendChannel* backend)
 		{
 			if (backend)
 			{
-				ELOG_PSS(DEBUG1, "Backend %d is idle", backend->backend_pid);
+				ELOG_PNP(DEBUG1, "Backend %d is idle", backend->backend_pid);
 				list_add_tail(&backend->idle_list_node, &pool->idle_backends_list);
 				pool->n_idle_backends += 1;
 				pool->dispatcher->proc->n_idle_backends += 1;
@@ -285,7 +395,7 @@ backend_reschedule(BackendChannel* backend)
 	{
 		if (!backend->is_private) /* if it was not marked as tainted before... */
 		{
-			ELOG_PSS(DEBUG1, "Backend %d set tainted", backend->backend_pid);
+			ELOG_PNP(DEBUG1, "Backend %d set tainted", backend->backend_pid);
 			backend->is_private = true;
 			backend->dispatcher->proc->n_dedicated_backends += 1;
 			pool->n_dedicated_backends += 1;
@@ -293,7 +403,7 @@ backend_reschedule(BackendChannel* backend)
 
 		if (backend->client)
 		{
-			ELOG_PSS(DEBUG1, "Backend %d, Session %d is already tainted %lu",
+			ELOG_PNP(DEBUG1, "Backend %d, Session %d is already tainted %lu",
 				backend->backend_pid, backend->client->session->session_id, backend->client->session->n_transactions);
 			backend->client->received_command_count -= pg_atomic_read_u64(&backend->client->session->finished_command_count);
 			pg_atomic_write_u64(&backend->client->session->finished_command_count, 0);
@@ -323,7 +433,7 @@ PT_THREAD(client_read_and_parse_startup(ClientChannel* client))
 	if (value_len < (int32) sizeof(ProtocolVersion) ||
 		value_len > MAX_STARTUP_PACKET_LENGTH)
 	{
-		ELOG_PSS(DEBUG1, "client_read_and_parse_startup %d", value_len);
+		ELOG_PNP(DEBUG1, "client_read_and_parse_startup %d", value_len);
 		report_error_to_client(client->session->info->client_port, "invalid length of startup packet");
 		return PT_EXITED_ERROR;
 	}
@@ -431,7 +541,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 
 	if (client->session->info->client_port->proto == NEGOTIATE_SSL_CODE)
 	{
-		/* shared server doesn't support SSL yet.*/
+		/* native pooler doesn't support SSL yet.*/
 		/* drop ssl startup packet, and send 'N' to client to reject ssl */
 		client->buf[0] = 'N';
 		client->rx_pos = client->tx_size = 1;
@@ -444,7 +554,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 
 	if (PG_PROTOCOL_MAJOR(client->session->info->client_port->proto) < 3)
 	{
-		report_error_to_client(client->session->info->client_port, "shared server only supprt postgresql protocol >= 3");
+		report_error_to_client(client->session->info->client_port, "native pooler only supprt postgresql protocol >= 3");
 		goto error;
 	}
 
@@ -559,6 +669,10 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	client->backend->backend_is_ready = true;
 	backend_reschedule(client->backend);
 
+	/* a SIGTERM during the handshake only resumed one of its waits */
+	if (unlikely(client->is_signal_terminating))
+		goto error;
+
 	/*----------------------------------------------------------------
 	 * 2. main loop, async read/write of client and backend
 	 *----------------------------------------------------------------
@@ -569,7 +683,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	schedule_source = CLIENT_READABLE;
 	while(true)
 	{
-		ELOG_PSS(DEBUG5, "%p receive %d, %lu", client, schedule_source, client->received_command_count);
+		ELOG_PNP(DEBUG5, "%p receive %d, %lu", client, schedule_source, client->received_command_count);
 
 		/*----------------------------------------------------------------
 		 * 2.1 CLIENT_READABLE
@@ -598,7 +712,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 				{
 					int32 msg_len;
 
-					ELOG_PSS(DEBUG5, "%p receive message %c", client, client->buf[msg_start]);
+					ELOG_PNP(DEBUG5, "%p receive message %c", client, client->buf[msg_start]);
 					memcpy(&msg_len, client->buf + msg_start + 1, sizeof(msg_len));
 					msg_len = pg_ntoh32(msg_len) + 1;
 
@@ -619,7 +733,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 							client->rx_pos = msg_start;
 							client->tx_size = msg_start;
 							client->received_command_count += command_count;
-							ELOG_PSS(DEBUG5, "%p receive message X %d", client, client->session->id);
+							ELOG_PNP(DEBUG5, "%p receive message X %d", client, client->session->id);
 							goto error;
 						}
 						msg_start += msg_len;
@@ -627,11 +741,11 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 					}
 					else
 					{
-						ELOG_PSS(DEBUG5, "%p Incomplete message %d %d %d %d", client, client->rx_pos, msg_start, msg_len, client->buf_size);
+						ELOG_PNP(DEBUG5, "%p Incomplete message %d %d %d %d", client, client->rx_pos, msg_start, msg_len, client->buf_size);
 						break; /* Incomplete message. */
 					}
 				} /* while (client->rx_pos - msg_start >= 5) */
-				ELOG_PSS(DEBUG5, "client Message size %d, %.*s", msg_start, msg_start - 5, client->buf + 5);
+				ELOG_PNP(DEBUG5, "client Message size %d, %.*s", msg_start, msg_start - 5, client->buf + 5);
 				client->tx_size = msg_start;
 				client->received_command_count += command_count;
 			} /* parse client request */
@@ -670,7 +784,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 				{
 					int32 msg_len;
 
-					ELOG_PSS(DEBUG5, "%d receive message %c", backend->backend_pid, backend->buf[msg_start]);
+					ELOG_PNP(DEBUG5, "%d receive message %c", backend->backend_pid, backend->buf[msg_start]);
 					memcpy(&msg_len, backend->buf + msg_start + 1, sizeof(msg_len));
 					msg_len = pg_ntoh32(msg_len) + 1;
 
@@ -714,7 +828,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 					else
 						break; /* Incomplete message. */
 				}
-				ELOG_PSS(DEBUG5, "backend Message size %d, %.*s", msg_start, msg_start - 5, backend->buf + 5);
+				ELOG_PNP(DEBUG5, "backend Message size %d, %.*s", msg_start, msg_start - 5, backend->buf + 5);
 				backend->tx_size = msg_start;
 			} /* parse backend message */
 
@@ -771,7 +885,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	 *----------------------------------------------------------------
 	 */
 
-	ELOG_PSS(DEBUG5, "%p arrive backend_startup_failed  %d", client, client && client->session ? client->session->id : -1);
+	ELOG_PNP(DEBUG5, "%p arrive backend_startup_failed  %d", client, client && client->session ? client->session->id : -1);
 
  backend_startup_failed:
 	{
@@ -790,7 +904,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	}
 
  error:
-	ELOG_PSS(DEBUG5, "%p arrive error  %d,%d", 
+	ELOG_PNP(DEBUG5, "%p arrive error  %d,%d", 
 		client, client->session ? client->session->id : -1, 
 		client->session ? client->session->session_id : -1);
 
@@ -803,10 +917,18 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 
 	if (client->is_backend_error)
 	{
-		ELOG_PSS(DEBUG5, "%p is_backend_error  %d,%d", 
+		ELOG_PNP(DEBUG5, "%p is_backend_error  %d,%d", 
 			client, client->session ? client->session->id : -1, 
 				client->session ? client->session->session_id : -1);
-		PT_WAIT_UNTIL(&client->pt, pg_atomic_read_u32(&client->session->is_shared_backend_exit) == 1);
+
+		/*
+		 * Only a backend running the session marks its exit; one bound to it
+		 * before switching in or after switching out never does.  Its socket
+		 * closes only at exit, so it is gone either way.
+		 */
+		if (pg_atomic_read_u32(&client->session->status) == PNPE_ACTIVE &&
+			client->session->current_pid == client->backend->backend_pid)
+			PT_WAIT_UNTIL(&client->pt, pg_atomic_read_u32(&client->session->is_shared_backend_exit) == 1);
 		backend_channel_hangout(client->backend);
 		Assert(NULL == client->backend);
 		/* drop all remaining client input */
@@ -818,11 +940,12 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	 * session still owns temporary tables, fetch a backend to remove them on.
 	 * The question is about the client's session, not the dispatcher's own:
 	 * this process never runs one.  Sessions that are already closed had their
-	 * temporary tables removed by the Terminate handling.
+	 * temporary tables removed by the Terminate handling, or by their
+	 * dedicated backend as it exited.
 	 */
 	if (NULL == client->backend &&
 		client->session != NULL &&
-		pg_atomic_read_u32(&client->session->status) < PSSE_CLOSED &&
+		pg_atomic_read_u32(&client->session->status) < PNPE_CLOSED &&
 		polar_session_has_temp_namespace(client->session))
 	{
 		/* get a backend to send 'X' command, to delete temp table. */
@@ -843,7 +966,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 		/* get here, backend must be ok */
 		if (!client->is_terminating)
 		{
-			ELOG_PSS(DEBUG5, "%p arrive !is_terminating  %d", 
+			ELOG_PNP(DEBUG5, "%p arrive !is_terminating  %d", 
 				client, client->session ? client->session->id : -1);
 			/* make a 'X' command manually */
 			if (client->tx_size + terminate_message_len > client->buf_size)
@@ -866,7 +989,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 		 */
 		do
 		{
-			/*  ELOG_PSS(DEBUG5, "%p arrive is_terminating  %d",  */
+			/*  ELOG_PNP(DEBUG5, "%p arrive is_terminating  %d",  */
 			/*  	client, client->session ? client->session->id : -1); */
 
 			/* write session 'X' command */
@@ -900,7 +1023,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 			if (client->is_backend_closed)
 			{
 				/* the backend closes the session before it sends 'X' */
-				Assert(pg_atomic_read_u32(&client->session->status) == PSSE_CLOSED);
+				Assert(pg_atomic_read_u32(&client->session->status) == PNPE_CLOSED);
 
 				/* cleanup the socket */
 				do {
@@ -924,12 +1047,40 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 		backend_reschedule(client->backend);
 		if (client->backend != NULL) /* backend is tainted */
 		{
-			ELOG_PSS(DEBUG5, "client->backend != NULL %p, %d", client->backend, client->backend->backend_pid);
+			ELOG_PNP(DEBUG5, "client->backend != NULL %p, %d", client->backend, client->backend->backend_pid);
 			backend_channel_hangout(client->backend);
 		}
 	}
 
 	Assert(NULL == client->backend);
+
+	/*
+	 * Tell a terminated client why, as die() does: after everything the
+	 * session owed it, through the writer that waits out a full socket.
+	 */
+	if (client->is_signal_terminating && !client->is_write_finished)
+	{
+		uint32		len = pg_hton32(4 + sizeof(termination_fields));
+
+		Assert(client->buf_size >= 5 + sizeof(termination_fields));
+		client->buf[0] = 'E';
+		memcpy(client->buf + 1, &len, sizeof(len));
+		memcpy(client->buf + 5, termination_fields, sizeof(termination_fields));
+		client->rx_pos = client->tx_size = 5 + sizeof(termination_fields);
+		client->tx_pos = 0;
+
+		/* a backend freed while the write waits must not take the client */
+		if (!list_empty(&client->pending_list_node))
+		{
+			list_del_init(&client->pending_list_node);
+			client->pool->n_pending_clients -= 1;
+			client->pool->dispatcher->proc->n_pending_clients -= 1;
+		}
+
+		/* a client that is gone does without */
+		PT_WAIT_THREAD(&client->pt, client_channel_write_self(client));
+	}
+
 	client_channel_hangout(client);
 
 	PT_END(&client->pt);
@@ -1004,7 +1155,7 @@ PT_THREAD(fiber_backend_main(BackendChannel* backend, ScheduleSource schedule_so
 						{
 							int32 command_begin= backend->tx_size;
 							backend->tx_size += msg_len;
-							ELOG_PSS(DEBUG5, "backend->buf[command_begin] == %c-%d, %d-%d-%d", backend->buf[command_begin], backend->buf[command_begin], backend->rx_pos, backend->tx_size, msg_len);
+							ELOG_PNP(DEBUG5, "backend->buf[command_begin] == %c-%d, %d-%d-%d", backend->buf[command_begin], backend->buf[command_begin], backend->rx_pos, backend->tx_size, msg_len);
 							if (backend->buf[command_begin] == 'E')
 							{
 								if (command_begin != 0)
@@ -1060,6 +1211,22 @@ PT_THREAD(fiber_backend_main(BackendChannel* backend, ScheduleSource schedule_so
 		memcpy(&msg_len, msg + 5, sizeof(msg_len));
 		backend->backend_pid = pg_ntoh32(msg_len);
 		backend->backend_proc = BackendPidGetProc(backend->backend_pid);
+		/* not in the ProcArray: exiting already */
+		backend->is_gone = (backend->backend_proc == NULL);
+
+		SIMPLE_FAULT_INJECTOR("polar_np_mark_pooled_locking");
+
+		/*
+		 * ProcArrayLock orders neither this store nor those to
+		 * polar_shared_session against CountOtherDBBackends().  A stale value
+		 * only makes it count more, except that a session not started yet can
+		 * go unseen and end with its backend, as after the last scan.
+		 */
+		if (backend_proc_lock(backend))
+		{
+			backend->backend_proc->polar_is_pooled_backend = true;
+			backend_proc_unlock(backend);
+		}
 		backend->handshake_response_pid_pos = (backend->handshake_response + (msg + 5 - source));
 		backend->handshake_response_key_pos = (backend->handshake_response + (msg + 9 - source));
 	}
@@ -1089,7 +1256,7 @@ PT_THREAD(fiber_backend_main(BackendChannel* backend, ScheduleSource schedule_so
 	}
 
  error:
-	ELOG_PSS(DEBUG5, "fiber_backend_main ");
+	ELOG_PNP(DEBUG5, "fiber_backend_main ");
 	backend_channel_hangout(backend);
 	PT_END(&backend->pt);
 }
@@ -1108,10 +1275,10 @@ process_startup_packet(ClientChannel* client, int startup_packet_size,
 
 
 	if (client->session->memory_context->type != T_ShmAllocSetContext ||
-		!POLAR_SHARED_SERVER_ENABLE())
+		!POLAR_NATIVE_POOLER_ENABLE())
 	{
 		*rollback_dedicated = true;
-		elog(LOG, "polar shared server use origion backend for client %d", client->session->session_id);
+		elog(LOG, "polar native pooler use origion backend for client %d", client->session->session_id);
 		return false;
 	}
 
@@ -1131,7 +1298,7 @@ process_startup_packet(ClientChannel* client, int startup_packet_size,
 			client->session->info->client_port->user_name))
 	{
 		*rollback_dedicated = true;
-		elog(LOG, "polar shared server use origion backend for client %d", client->session->session_id);
+		elog(LOG, "polar native pooler use origion backend for client %d", client->session->session_id);
 		return false;
 	}
 
@@ -1146,7 +1313,7 @@ process_startup_packet(ClientChannel* client, int startup_packet_size,
 
 	key.polar_startup_gucs_hash = client->session->info->client_port->polar_startup_gucs_hash;
 
-	ELOG_PSS(DEBUG1, "Client %d connects to %s/%s/%u", 
+	ELOG_PNP(DEBUG1, "Client %d connects to %s/%s/%u", 
 		client->session->session_id, key.database, key.username,
 		key.polar_startup_gucs_hash);
 
@@ -1214,10 +1381,11 @@ client_attach_register(ClientChannel* client)
 	client->is_idle = false;
 	client->pool->n_idle_clients -= 1;
 	client->pool->dispatcher->proc->n_idle_clients -= 1;
+retry:
 	if (!list_empty(&client->pool->idle_backends_list))
 	{
-		if (polar_ss_session_schedule_policy == SESSION_SCHEDULE_FIFO ||
-			polar_ss_session_schedule_policy == SESSION_SCHEDULE_DISPOSABLE)
+		if (polar_np_session_schedule_policy == SESSION_SCHEDULE_FIFO ||
+			polar_np_session_schedule_policy == SESSION_SCHEDULE_DISPOSABLE)
 		{
 			backend = list_first_entry(&client->pool->idle_backends_list, BackendChannel, idle_list_node);
 		}
@@ -1237,13 +1405,13 @@ client_attach_register(ClientChannel* client)
 
 			if (!found)
 			{
-				ELOG_PSS(DEBUG1, "Client %d is not suggest to use any idle backends", 
+				ELOG_PNP(DEBUG1, "Client %d is not suggest to use any idle backends", 
 							client->session->session_id);
 				backend = NULL;
 			}
 			else
 			{
-				ELOG_PSS(DEBUG1, "Backend %d is suggest to client %d", backend->backend_pid, client->session->session_id);
+				ELOG_PNP(DEBUG1, "Backend %d is suggest to client %d", backend->backend_pid, client->session->session_id);
 			}
 		}
 	}
@@ -1252,7 +1420,13 @@ client_attach_register(ClientChannel* client)
 	{
 		/* has some idle backend */
 		Assert(!backend->is_private);
-		bind_client_backend(client, backend);
+		if (!bind_client_backend(client, backend))
+		{
+			/* closing or gone: drop it and look again */
+			backend_channel_hangout(backend);
+			backend = NULL;
+			goto retry;
+		}
 		list_del_init(&backend->idle_list_node);
 
 		client->pool->n_idle_backends -= 1;
@@ -1260,7 +1434,7 @@ client_attach_register(ClientChannel* client)
 		backend->is_idle = false;
 		backend->backend_last_activity = approximate_current_timestamp;
 		client->session->last_wait_start_timestamp = 0;
-		ELOG_PSS(DEBUG1,  "Attach client %d to backend %p (pid %d) %ld", 
+		ELOG_PNP(DEBUG1,  "Attach client %d to backend %p (pid %d) %ld", 
 				client->session->session_id, backend, backend->backend_pid, 
 				approximate_current_timestamp);
 		return;
@@ -1268,7 +1442,7 @@ client_attach_register(ClientChannel* client)
 	else /* all backends are busy */
 	{
 		/* Postpone handshake until some backend is available */
-		ELOG_PSS(DEBUG1, "Client %p %d is waiting for available backends", client, client->session->session_id);
+		ELOG_PNP(DEBUG1, "Client %p %d is waiting for available backends", client, client->session->session_id);
 		/*
 		 * A client queued for a free backend is not going to look at its
 		 * socket until it gets one, but the socket can be permanently ready
@@ -1325,7 +1499,7 @@ client_channel_hangout(ClientChannel* client)
 	list_move(&client->list_node, &polar_my_dispatcher->hangout_clients_list);
 	client->is_disconnected = true;
 
-	ELOG_PSS(DEBUG5, "client_channel_hangout %p, %d", client, client->session->id);
+	ELOG_PNP(DEBUG5, "client_channel_hangout %p, %d", client, client->session->id);
 }
 
 /*
@@ -1343,8 +1517,7 @@ backend_channel_hangout(BackendChannel* backend)
 	{
 		backend->client->backend = NULL;
 		backend->client = NULL;
-		if (backend->backend_proc)
-			backend->backend_proc->polar_shared_session = NULL;
+		backend_proc_set_session(backend, NULL);
 	}
 
 	if (!list_empty(&backend->idle_list_node))
@@ -1358,7 +1531,7 @@ backend_channel_hangout(BackendChannel* backend)
 	list_move(&backend->list_node, &backend->dispatcher->hangout_backends_list);
 	backend->backend_is_ready = false;
 	backend->is_disconnected = true;
-	ELOG_PSS(DEBUG5, "backend_channel_hangout %p, %d", backend, backend->backend_pid);
+	ELOG_PNP(DEBUG5, "backend_channel_hangout %p, %d", backend, backend->backend_pid);
 }
 
 /*
@@ -1406,7 +1579,7 @@ client_channel_read_done(ClientChannel* client)
 	if (!(client->events & WL_SOCKET_READABLE))
 		return;
 
-	ELOG_PSS(DEBUG5, "client_channel_read_done %p, %d", client, client->session->id);
+	ELOG_PNP(DEBUG5, "client_channel_read_done %p, %d", client, client->session->id);
 	client->events &= ~WL_SOCKET_READABLE;
 	client_channel_apply_events(client);
 }
@@ -1420,7 +1593,7 @@ client_channel_read_pause(ClientChannel* client)
 	if (client->is_read_finished || !(client->events & WL_SOCKET_READABLE))
 		return;
 
-	ELOG_PSS(DEBUG5, "client_channel_read_pause %p, %d", client, client->session->id);
+	ELOG_PNP(DEBUG5, "client_channel_read_pause %p, %d", client, client->session->id);
 	client->events &= ~WL_SOCKET_READABLE;
 	client_channel_apply_events(client);
 }
@@ -1431,7 +1604,7 @@ client_channel_read_resume(ClientChannel* client)
 	if (client->is_read_finished || (client->events & WL_SOCKET_READABLE))
 		return;
 
-	ELOG_PSS(DEBUG5, "client_channel_read_resume %p, %d", client, client->session->id);
+	ELOG_PNP(DEBUG5, "client_channel_read_resume %p, %d", client, client->session->id);
 	client->events |= WL_SOCKET_READABLE;
 	client_channel_apply_events(client);
 }
@@ -1447,7 +1620,7 @@ client_channel_disarm(ClientChannel* client)
 	if (client->events == 0)
 		return;
 
-	ELOG_PSS(DEBUG5, "client_channel_disarm %p, %d", client, client->session->id);
+	ELOG_PNP(DEBUG5, "client_channel_disarm %p, %d", client, client->session->id);
 	client->events = 0;
 	client_channel_apply_events(client);
 }
@@ -1464,7 +1637,7 @@ client_channel_write_done(ClientChannel* client)
 	if (!(client->events & WL_SOCKET_WRITEABLE))
 		return;
 
-	ELOG_PSS(DEBUG5, "client_channel_write_done %p, %d", client, client->session->id);
+	ELOG_PNP(DEBUG5, "client_channel_write_done %p, %d", client, client->session->id);
 	client->events &= ~WL_SOCKET_WRITEABLE;
 	client_channel_apply_events(client);
 }
@@ -1573,7 +1746,7 @@ backend_channel_read_pause(BackendChannel* backend)
 	if (backend->is_disconnected || !(backend->events & WL_SOCKET_READABLE))
 		return;
 
-	ELOG_PSS(DEBUG5, "backend_channel_read_pause %p, %d", backend, backend->backend_pid);
+	ELOG_PNP(DEBUG5, "backend_channel_read_pause %p, %d", backend, backend->backend_pid);
 	backend->events &= ~WL_SOCKET_READABLE;
 	backend_channel_apply_events(backend);
 }
@@ -1584,7 +1757,7 @@ backend_channel_read_resume(BackendChannel* backend)
 	if (backend->is_disconnected || (backend->events & WL_SOCKET_READABLE))
 		return;
 
-	ELOG_PSS(DEBUG5, "backend_channel_read_resume %p, %d", backend, backend->backend_pid);
+	ELOG_PNP(DEBUG5, "backend_channel_read_resume %p, %d", backend, backend->backend_pid);
 	backend->events |= WL_SOCKET_READABLE;
 	backend_channel_apply_events(backend);
 }
@@ -1640,7 +1813,7 @@ PT_THREAD(client_channel_write_self(ClientChannel* client))
 		client->rx_pos -= client->tx_size;
 		client->tx_pos = client->tx_size = 0;
 	}
-	ELOG_PSS(DEBUG5, "client_channel_write_self 1 %p", client);
+	ELOG_PNP(DEBUG5, "client_channel_write_self 1 %p", client);
 
 	return PT_ENDED;
 }
@@ -1653,7 +1826,7 @@ static
 PT_THREAD(client_channel_write(ClientChannel* client))
 {
 	BackendChannel* peer = client->backend;
-	ELOG_PSS(DEBUG5, "client_channel_write 0 %p", client);
+	ELOG_PNP(DEBUG5, "client_channel_write 0 %p", client);
 
 	Assert(peer != NULL);
 	while (peer->tx_pos < peer->tx_size) /* has something to write */
@@ -1667,7 +1840,7 @@ PT_THREAD(client_channel_write(ClientChannel* client))
 #endif
 			rc = secure_raw_write(client->session->info->client_port, peer->buf + peer->tx_pos, peer->tx_size - peer->tx_pos);
 
-		ELOG_PSS(DEBUG5, "%p: write %d tx_pos=%d, tx_size=%d, errno=%m", client, (int)rc, peer->tx_pos, peer->tx_size);
+		ELOG_PNP(DEBUG5, "%p: write %d tx_pos=%d, tx_size=%d, errno=%m", client, (int)rc, peer->tx_pos, peer->tx_size);
 
 		if (unlikely(rc <= 0))
 		{
@@ -1691,7 +1864,7 @@ PT_THREAD(client_channel_write(ClientChannel* client))
 			return PT_EXITED_ERROR;
 		}
 
-		ELOG_PSS(DEBUG5, "Send reply %c to client %d from backend %d (%p:ready=%d)",
+		ELOG_PNP(DEBUG5, "Send reply %c to client %d from backend %d (%p:ready=%d)",
 			peer->buf[peer->tx_pos], client->session->info->client_port->sock,
 			peer->backend_pid, peer, peer->backend_is_ready);
 
@@ -1714,7 +1887,7 @@ PT_THREAD(client_channel_write(ClientChannel* client))
 		peer->rx_pos -= peer->tx_size;
 		peer->tx_pos = peer->tx_size = 0;
 	}
-	ELOG_PSS(DEBUG5, "client_channel_write 1 %p", client);
+	ELOG_PNP(DEBUG5, "client_channel_write 1 %p", client);
 
 	/* the client has caught up */
 	backend_channel_read_resume(peer);
@@ -1731,12 +1904,12 @@ PT_THREAD(backend_channel_write(BackendChannel* backend))
 	ClientChannel* client;
 	client = backend->client;
 
-	ELOG_PSS(DEBUG5, "backend_channel_write 0 %p", backend);
+	ELOG_PNP(DEBUG5, "backend_channel_write 0 %p", backend);
 
 	while (client->tx_pos < client->tx_size) /* has something to write */
 	{
 		ssize_t rc = send(backend->backend_socket, client->buf + client->tx_pos, client->tx_size - client->tx_pos, 0);
-		ELOG_PSS(DEBUG5, "%p: write %d tx_pos=%d, tx_size=%d: error=%m", backend, (int)rc, client->tx_pos, client->tx_size);
+		ELOG_PNP(DEBUG5, "%p: write %d tx_pos=%d, tx_size=%d: error=%m", backend, (int)rc, client->tx_pos, client->tx_size);
 
 		if (unlikely(rc <= 0))
 		{
@@ -1759,7 +1932,7 @@ PT_THREAD(backend_channel_write(BackendChannel* backend))
 			return PT_EXITED_ERROR;
 		}
 
-		ELOG_PSS(DEBUG5, "%p Send command %c from client %d to backend %d (%p:ready=%d)", 
+		ELOG_PNP(DEBUG5, "%p Send command %c from client %d to backend %d (%p:ready=%d)", 
 			backend, client->buf[client->tx_pos], client->session->info->client_port->sock,
 			 backend->backend_pid, backend, backend->backend_is_ready);
 
@@ -1783,7 +1956,7 @@ PT_THREAD(backend_channel_write(BackendChannel* backend))
 		client->rx_pos -= client->tx_size;
 		client->tx_pos = client->tx_size = 0;
 	}
-	ELOG_PSS(DEBUG5, "backend_channel_write 1 %p", backend);
+	ELOG_PNP(DEBUG5, "backend_channel_write 1 %p", backend);
 
 	/* the backend has caught up */
 	client_channel_read_resume(client);
@@ -1924,7 +2097,7 @@ PT_THREAD(client_channel_read(ClientChannel* client, size_t max_len))
 #endif
 		rc = secure_raw_read(client->session->info->client_port, client->buf + client->rx_pos, read_len);
 
-	ELOG_PSS(DEBUG5, "%p: client_channel_read %d, read_len=%lu, error: %m", client, (int)rc, read_len);
+	ELOG_PNP(DEBUG5, "%p: client_channel_read %d, read_len=%lu, error: %m", client, (int)rc, read_len);
 
 	if (unlikely(rc <= 0))
 	{
@@ -1945,7 +2118,7 @@ PT_THREAD(client_channel_read(ClientChannel* client, size_t max_len))
 		return PT_EXITED_ERROR;
 	}
 
-	ELOG_PSS(DEBUG5, "Receive command %c %d bytes from client %d to backend %d (%p:ready=%d)",
+	ELOG_PNP(DEBUG5, "Receive command %c %d bytes from client %d to backend %d (%p:ready=%d)",
 		 client->buf[0] ? client->buf[0] : '?', (int)rc + client->rx_pos, 
 		 client->session->info->client_port->sock, 
 		 client->backend ? client->backend->backend_pid : -1, 
@@ -1953,7 +2126,7 @@ PT_THREAD(client_channel_read(ClientChannel* client, size_t max_len))
 		 client->backend ? client->backend->backend_is_ready : -1);
 
 	client->rx_pos += rc;
-	ELOG_PSS(DEBUG5, "client_channel_read 1 %p", client);
+	ELOG_PNP(DEBUG5, "client_channel_read 1 %p", client);
 
 	return PT_ENDED;
 }
@@ -1983,14 +2156,14 @@ PT_THREAD(backend_channel_read(BackendChannel* backend))
 		return PT_EXITED_ERROR;
 	}
 
-	ELOG_PSS(DEBUG5, "Receive reply %c %d bytes from backend %d (%p:ready=%d) to client %d", 
+	ELOG_PNP(DEBUG5, "Receive reply %c %d bytes from backend %d (%p:ready=%d) to client %d", 
 		backend->buf[0] ? backend->buf[0] : '?',
 		(int)rc + backend->rx_pos, backend->backend_pid, backend,
 		backend->backend_is_ready, 
 		(backend->client && backend->client->session) ? backend->client->session->info->client_port->sock : -1);
 
 	backend->rx_pos += rc;
-	ELOG_PSS(DEBUG5, "backend_channel_read 1 %p", backend);
+	ELOG_PNP(DEBUG5, "backend_channel_read 1 %p", backend);
 
 	return PT_ENDED;
 }
@@ -2026,12 +2199,7 @@ client_channel_create(PolarDispatcher* dispatcher, pgsocket client_sock)
 	client->session->info->client_port->gss = (pg_gssinfo *)MemoryContextAllocZero(client->session->memory_context, sizeof(pg_gssinfo));
 #endif
 
-	if (!RandomCancelKey(&client->session->info->cancel_key))
-	{
-		ereport(LOG, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("could not generate random cancel key")));
-		client->session->info->cancel_key = MyCancelKey;
-	}
-	ELOG_PSS(DEBUG1, "client_channel_create %p:%d", client, client->session->session_id);
+	ELOG_PNP(DEBUG1, "client_channel_create %p:%d", client, client->session->session_id);
 	return client;
 }
 
@@ -2244,7 +2412,7 @@ add_client(PolarDispatcher* dispatcher, pgsocket client_sock)
 
 	if (client_channel_register(dispatcher, client))
 	{
-		ELOG_PSS(DEBUG1, "Add new client %p:%d", client, client->session->session_id);
+		ELOG_PNP(DEBUG1, "Add new client %p:%d", client, client->session->session_id);
 		polar_my_dispatcher->proc->n_startup_clients += 1;
 		polar_my_dispatcher->proc->n_clients += 1;
 	}
@@ -2275,7 +2443,7 @@ client_channel_remove(ClientChannel* client)
 {
 	Assert(client->is_disconnected); /* should be marked as disconnected by channel_hangout */
 
-	ELOG_PSS(DEBUG5, "client_channel_remove %p, %d", client, client->session->id);
+	ELOG_PNP(DEBUG5, "client_channel_remove %p, %d", client, client->session->id);
 
 	if (client->pool)
 		client->pool->n_clients -= 1;
@@ -2299,7 +2467,7 @@ backend_channel_remove(BackendChannel* backend)
 	SessionPool* pool = backend->pool;
 	Assert(backend->is_disconnected); /* should be marked as disconnected by channel_hangout */
 
-	ELOG_PSS(DEBUG5, "backend_channel_remove %p, %d", backend, backend->backend_pid);
+	ELOG_PNP(DEBUG5, "backend_channel_remove %p, %d", backend, backend->backend_pid);
 
 	if (backend->event_pos >= 0)
 	{
@@ -2388,7 +2556,7 @@ check_session_signal()
 	if (n_signalling_clients <= 0)
 		return ;
 
-	ELOG_PSS(DEBUG1, "n_signalling_clients: %d:%d", polar_my_dispatcher_id, n_signalling_clients);
+	ELOG_PNP(DEBUG1, "n_signalling_clients: %d:%d", polar_my_dispatcher_id, n_signalling_clients);
 	while ((local_id = bms_next_member(signalling_sessions, local_id)) >= 0)
 	{
 		int id = local_id + polar_my_dispatcher_id * MaxPolarSessionsPerDispatcher;
@@ -2397,50 +2565,82 @@ check_session_signal()
 
 		n_signalling_clients--;
 
-		if ((status = pg_atomic_read_u32(&session->status)) > PSSE_ACTIVE)
+		if ((status = pg_atomic_read_u32(&session->status)) > PNPE_ACTIVE)
 			continue;
 
-		ELOG_PSS(LOG, "cancel session %d, %d, %d, active:%d, count:%d", 
+		ELOG_PNP(LOG, "cancel session %d, %d, %d, active:%d, count:%d", 
 			session->session_id, session->current_pid, session->signal,
 			status, n_signalling_clients);
 
 		SpinLockAcquire(&session->holding_lock);
-		if ((status = pg_atomic_read_u32(&session->status)) == PSSE_ACTIVE)
+		if ((status = pg_atomic_read_u32(&session->status)) == PNPE_ACTIVE)
 		{
 			int kill_result;
 			if (session->signal > __SIGRTMAX)
-				kill_result = SendProcSignal(session->current_pid, 
+				kill_result = SendProcSignal(session->current_pid,
 					session->signal - __SIGRTMAX, InvalidBackendId);
 			else
-			{
-#ifdef HAVE_SETSID
-				kill_result = kill(-session->current_pid, session->signal);
-#else
-				kill_result = kill(session->current_pid, session->signal);
-#endif
-			}
+				kill_result = polar_np_kill(session->current_pid, session->signal);
 			session->signal = -1;
 			if (kill_result)
 				ereport(WARNING,
 						(errmsg("could not send signal to process %d: %m", session->current_pid)));
 		}
-		else if (status == PSSE_IDLE)
+		else if (status == PNPE_IDLE)
 		{
 			if (session->signal == __SIGRTMAX + POLAR_PROCSIG_BACKEND_MEMORY_CONTEXT)
 			{
-				polar_monitor_hook(POLAR_SS_CHECK_SIGNAL_MCTX, session);
+				polar_monitor_hook(POLAR_NP_CHECK_SIGNAL_MCTX, session);
 			}
 			else if (session->signal == SIGTERM)
 			{
-				session->info->client->is_terminating = true;
-				SpinLockRelease(&session->holding_lock);
+				ClientChannel *client = session->info->client;
+				BackendChannel *backend = client->backend;
 
-				fiber_client_main(session->info->client, CLIENT_TERMINATING);
+				session->signal = -1;
+
+				/* already ending on its Terminate or an earlier signal */
+				if (client->is_terminating || client->is_signal_terminating)
+				{
+					SpinLockRelease(&session->holding_lock);
+					continue;
+				}
+
+				/*
+				 * Idle does not mean unbound.  A bound backend that has not
+				 * finished the client's last command has it unread in its
+				 * socket: terminate the backend, as for an active session,
+				 * so that the command never runs.  Its FATAL reaches the
+				 * client and its exit ends the session, so nothing is added
+				 * here.  One that has finished everything gets a Terminate
+				 * from the epilogue as for a client EOF.  The counters say
+				 * which, not backend_is_ready: the backend counts a command
+				 * finished before it leaves the session, while the flag
+				 * waits for its ReadyForQuery to be read.
+				 */
+				if (backend != NULL && !backend->is_gone &&
+					client->received_command_count !=
+					pg_atomic_read_u64(&session->finished_command_count))
+				{
+					int			kill_result;
+
+					kill_result = polar_np_kill(backend->backend_pid, SIGTERM);
+					SpinLockRelease(&session->holding_lock);
+					if (kill_result)
+						ereport(WARNING,
+								(errmsg("could not send signal to process %d: %m",
+										backend->backend_pid)));
+					continue;
+				}
+				SpinLockRelease(&session->holding_lock);
+				client->is_signal_terminating = true;
+				fiber_client_main(client, CLIENT_TERMINATING);
+				continue;
 			}
 			else if (session->signal > __SIGRTMAX)
 			{
 				ereport(WARNING,
-					(errmsg("polar shared server not support signal %d now for process %d: %m", 
+					(errmsg("polar native pooler not support signal %d now for process %d: %m", 
 					session->signal - __SIGRTMAX, session->current_pid)));
 			}
 			else
@@ -2538,10 +2738,10 @@ dispatcher_loop()
 
 		CHECK_FOR_INTERRUPTS();
 
-		if (polar_ss_backend_idle_timeout)
+		if (polar_np_backend_idle_timeout)
 		{
 			TimestampTz now = approximate_current_timestamp;
-			TimestampTz timeout_usec = polar_ss_backend_idle_timeout * USECS_PER_SEC;
+			TimestampTz timeout_usec = polar_np_backend_idle_timeout * USECS_PER_SEC;
 			if (polar_my_dispatcher->last_idle_timeout_check + timeout_usec < now)
 			{
 				HASH_SEQ_STATUS     seq;
@@ -2557,10 +2757,10 @@ dispatcher_loop()
 					{
 						Assert(backend->type == PCT_Backend);
 						if (backend->backend_last_activity + timeout_usec < now &&
-							(polar_ss_backend_pool_min_size == 0 ||
-							 pool->n_backends - remove_count > polar_ss_backend_pool_min_size))
+							(polar_np_backend_pool_min_size == 0 ||
+							 pool->n_backends - remove_count > polar_np_backend_pool_min_size))
 						{
-							ELOG_PSS(DEBUG5, "idle timeout %p, %d", backend, backend->backend_pid);
+							ELOG_PNP(DEBUG5, "idle timeout %p, %d", backend, backend->backend_pid);
 							backend_channel_hangout(backend);
 							remove_count++;
 						}
@@ -2573,7 +2773,7 @@ dispatcher_loop()
 						pool->n_idle_clients == 0 &&
 						pool->n_pending_clients == 0)
 					{
-						ELOG_PSS(DEBUG1, "remove empty session pool %s-%s-%u",
+						ELOG_PNP(DEBUG1, "remove empty session pool %s-%s-%u",
 								pool->key.database, pool->key.username, pool->key.polar_startup_gucs_hash);
 						hash_search(polar_my_dispatcher->pools, &pool->key, HASH_REMOVE, NULL);
 					}
@@ -2581,10 +2781,10 @@ dispatcher_loop()
 			}
 		}
 
-		if (polar_ss_session_wait_timeout)
+		if (polar_np_session_wait_timeout)
 		{
 			TimestampTz now = approximate_current_timestamp;
-			TimestampTz timeout_usec = polar_ss_session_wait_timeout * USECS_PER_MSEC;
+			TimestampTz timeout_usec = polar_np_session_wait_timeout * USECS_PER_MSEC;
 			if (polar_my_dispatcher->last_wait_timeout_check + timeout_usec < now)
 			{
 				HASH_SEQ_STATUS     seq;
@@ -2600,7 +2800,7 @@ dispatcher_loop()
 						Assert(client->type == PCT_Client);
 						if (client->session->last_wait_start_timestamp + timeout_usec < now)
 						{
-							ELOG_PSS(DEBUG5, "wait timeout %p, %d", client, client->session->session_id);
+							ELOG_PNP(DEBUG5, "wait timeout %p, %d", client, client->session->session_id);
 							report_error_to_client(client->session->info->client_port, "wait idle backend timeout");
 							client_channel_hangout(client);
 						}
@@ -2654,7 +2854,7 @@ dispatcher_loop()
 		ClientChannel* 		tmp_client;
 		BackendChannel* 	backend;
 		BackendChannel* 	tmp_backend;
-		ELOG_PSS(DEBUG1, "dispatcher exit  %d", polar_my_dispatcher_id);
+		ELOG_PNP(DEBUG1, "dispatcher exit  %d", polar_my_dispatcher_id);
 
 		hash_seq_init(&seq, polar_my_dispatcher->pools);
 		while ((pool = hash_seq_search(&seq)) != NULL)
@@ -2704,10 +2904,10 @@ dispatcher_main(int argc, char *argv[])
 	sigjmp_buf	local_sigjmp_buf;
 
 	/* Identify myself via ps */
-	init_ps_display("PSS dispatcher");
+	init_ps_display("PNP dispatcher");
 	IsPolarDispatcher = true;
 
-	ereport(DEBUG1, (errmsg("PSS dispatcher started")));
+	ereport(DEBUG1, (errmsg("PNP dispatcher started")));
 
 	SetProcessingMode(InitProcessing);
 
@@ -2763,7 +2963,7 @@ dispatcher_main(int argc, char *argv[])
 	/* Now that we have a BackendId, we can participate in ProcSignal */
 	ProcSignalInit(MyBackendId);
 
-	polar_ss_shmem_aset_init_backend();
+	polar_np_shmem_aset_init_backend();
 
 	polar_session_id_generator_initialize();
 
@@ -2852,35 +3052,35 @@ dispatcher_main(int argc, char *argv[])
 	proc_exit(0);
 }
 
-Size polar_ss_db_role_setting_shmem_size(void)
+Size polar_np_db_role_setting_shmem_size(void)
 {
 	Size size = 0;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return size;
 
-	size = mul_size(polar_ss_db_role_setting_max_size,
+	size = mul_size(polar_np_db_role_setting_max_size,
 					MAXALIGN(sizeof(PolarDbRoleSetting)));
 	size = add_size(size, MAXALIGN(sizeof(PolarDbRoleSettingArray)));
 	return size;
 }
 
-Size polar_ss_dispatcher_shmem_size(void)
+Size polar_np_dispatcher_shmem_size(void)
 {
 	Size size = 0;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return size;
 
 	Assert(MaxPolarSessionsPerDispatcher > 0);
 
-	size += mul_size(polar_ss_dispatcher_count,
+	size += mul_size(polar_np_dispatcher_count,
 					MAXALIGN(sizeof(PolarDispatcherSISeg)));
 
-	size += mul_size(polar_ss_dispatcher_count,
+	size += mul_size(polar_np_dispatcher_count,
 					MAXALIGN(sizeof(PolarDispatcherProc)));
 
-	size += mul_size(polar_ss_dispatcher_count,
+	size += mul_size(polar_np_dispatcher_count,
 					MAXALIGN(polar_bms_alloc_size(MaxPolarSessionsPerDispatcher)));
 
 	return size;
@@ -2889,11 +3089,11 @@ Size polar_ss_dispatcher_shmem_size(void)
 /*
  * We need some place in shared memory to provide information about proxies proc.
  */
-Size polar_ss_session_context_shmem_size(void)
+Size polar_np_session_context_shmem_size(void)
 {
 	Size size = 0;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return size;
 
 	size = mul_size(MaxPolarSessions, MAXALIGN(sizeof(PolarSessionContext)));
@@ -2902,15 +3102,45 @@ Size polar_ss_session_context_shmem_size(void)
 }
 
 
+/*
+ * polar_np_shared_memory_size = -1, in kB: room for every session
+ * max_connections allows, each with an unnamed statement kept between
+ * backends, and no less than the 1 MB that was once the fixed default.
+ */
+#define POLAR_NP_SHARED_MEMORY_PER_CONNECTION	32
+
+int
+polar_np_choose_shared_memory_size(void)
+{
+	return Max(1024, MaxConnections * POLAR_NP_SHARED_MEMORY_PER_CONNECTION);
+}
+
 Size
-polar_ss_shared_memory_shmem_size(void)
+polar_np_shared_memory_shmem_size(void)
 {
 	Size size = 0;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return size;
 
-	size = mul_size(polar_ss_shared_memory_size, 1024);
+	/*
+	 * Resolve -1 here, once max_connections is final, as XLOGShmemSize()
+	 * does for wal_buffers.  PGC_S_DYNAMIC_DEFAULT keeps it from overriding a
+	 * value set anywhere else.
+	 */
+	if (polar_np_shared_memory_size == -1)
+	{
+		char		buf[32];
+
+		snprintf(buf, sizeof(buf), "%d", polar_np_choose_shared_memory_size());
+		SetConfigOption("polar_np_shared_memory_size", buf, PGC_POSTMASTER,
+						PGC_S_DYNAMIC_DEFAULT);
+		if (polar_np_shared_memory_size == -1)	/* failed to apply it? */
+			SetConfigOption("polar_np_shared_memory_size", buf, PGC_POSTMASTER,
+							PGC_S_OVERRIDE);
+	}
+
+	size = mul_size(polar_np_shared_memory_size, 1024);
 	return size;
 }
 
@@ -2920,18 +3150,18 @@ polar_ss_shared_memory_shmem_size(void)
  * ShmAllocSet to manage memory.
  */
 void
-polar_ss_shmem_aset_init_backend(void)
+polar_np_shmem_aset_init_backend(void)
 {
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
 	if (area == NULL)
 	{
 		MemoryContext old_mcxt;
-		ShmAsetCtl *ctl = &shm_aset_ctl[SHM_ASET_TYPE_SHARED_SERVER];
+		ShmAsetCtl *ctl = &shm_aset_ctl[SHM_ASET_TYPE_NATIVE_POOLER];
 		old_mcxt = MemoryContextSwitchTo(TopMemoryContext);
 		area = dsa_attach_in_place(ctl->base, NULL);
-		polar_shm_aset_set_area(SHM_ASET_TYPE_SHARED_SERVER, area);
+		polar_shm_aset_set_area(SHM_ASET_TYPE_NATIVE_POOLER, area);
 		Assert(area != NULL);
 		MemoryContextSwitchTo(old_mcxt);
 	}
@@ -2939,11 +3169,11 @@ polar_ss_shmem_aset_init_backend(void)
 
 /*
  * Called when backend exit.
- *	1. Clean all prepared statements to minus the shared server plan ref count
+ *	1. Clean all prepared statements to minus the native pooler plan ref count
  *  2. detach dsa area
  */
 void
-polar_shared_server_exit(void)
+polar_native_pooler_exit(void)
 {
 	if (area != NULL)
 	{
@@ -2954,7 +3184,7 @@ polar_shared_server_exit(void)
 
 /* Init shared memory and create a dsa that will be used by GPC. */
 void
-polar_ss_shared_memory_shmem_init(void)
+polar_np_shared_memory_shmem_init(void)
 {
 	void *base;
 	bool found;
@@ -2962,15 +3192,15 @@ polar_ss_shared_memory_shmem_init(void)
 	ShmAsetCtl *ctl;
 	MemoryContext old_mcxt;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
-	size = polar_ss_shared_memory_shmem_size();
+	size = polar_np_shared_memory_shmem_size();
 
 	old_mcxt = MemoryContextSwitchTo(TopMemoryContext);
-	base = ShmemInitStruct("pss shmem", size, &found);
+	base = ShmemInitStruct("pnp shmem", size, &found);
 
-	elog(LOG, "pss shmem share memory total size is %lu", size);
+	elog(LOG, "pnp shmem share memory total size is %lu", size);
 	if (!found)
 	{
 		dsa_area *area;
@@ -2987,7 +3217,7 @@ polar_ss_shared_memory_shmem_init(void)
 	}
 
 	/* Init shm_aset_ctl for global plan cache */
-	ctl = &shm_aset_ctl[SHM_ASET_TYPE_SHARED_SERVER];
+	ctl = &shm_aset_ctl[SHM_ASET_TYPE_NATIVE_POOLER];
 	ctl->base = base;
 	ctl->size = size;
 
@@ -2995,64 +3225,68 @@ polar_ss_shared_memory_shmem_init(void)
 }
 
 void
-polar_ss_db_role_setting_shmem_init(void)
+polar_np_db_role_setting_shmem_init(void)
 {
 	bool  found;
 	char* shmem;
 	Size size;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
-	size = polar_ss_db_role_setting_shmem_size();
-	shmem = ShmemInitStruct("pss global", size, &found);
+	size = polar_np_db_role_setting_shmem_size();
+	shmem = ShmemInitStruct("pnp global", size, &found);
 
-	polar_ss_db_role_setting_array = (PolarDbRoleSettingArray *)shmem;
+	polar_np_db_role_setting_array = (PolarDbRoleSettingArray *)shmem;
 
-	elog(LOG, "pss global share memory total size is %lu", size);
+	elog(LOG, "pnp global share memory total size is %lu", size);
 	if (!found)
 	{
-		memset(polar_ss_db_role_setting_array, 0, size);
+		memset(polar_np_db_role_setting_array, 0, size);
 
-		LWLockRegisterTranche(LWTRANCHE_POLAR_SS_DB_ROLE_SETTING, "polar db role setting");
+		LWLockRegisterTranche(LWTRANCHE_POLAR_NP_DB_ROLE_SETTING, "polar db role setting");
 
-		LWLockInitialize(&polar_ss_db_role_setting_array->db_role_setting_lock.lock, LWTRANCHE_POLAR_SS_DB_ROLE_SETTING);
-		polar_ss_db_role_setting_array->max_count = polar_ss_db_role_setting_max_size;
+		LWLockInitialize(&polar_np_db_role_setting_array->db_role_setting_lock.lock, LWTRANCHE_POLAR_NP_DB_ROLE_SETTING);
+		polar_np_db_role_setting_array->max_count = polar_np_db_role_setting_max_size;
 	}
 }
 
 void
-polar_ss_dispatcher_shmem_init(void)
+polar_np_dispatcher_shmem_init(void)
 {
 	bool  found;
 	char* shmem;
 	Size size;
 	int i ;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
-	size = polar_ss_dispatcher_shmem_size();
-	shmem = ShmemInitStruct("pss dispatcher", size, &found);
+	size = polar_np_dispatcher_shmem_size();
+	shmem = ShmemInitStruct("pnp dispatcher", size, &found);
 
 	dispatcher_siseg_buffers = (PolarDispatcherSISeg *)shmem;
-	shmem += polar_ss_dispatcher_count * MAXALIGN(sizeof(PolarDispatcherSISeg));
+	shmem += polar_np_dispatcher_count * MAXALIGN(sizeof(PolarDispatcherSISeg));
 
 	polar_dispatcher_proc = (PolarDispatcherProc *)shmem;
-	shmem += (polar_ss_dispatcher_count * MAXALIGN(sizeof(PolarDispatcherProc)));
+	shmem += (polar_np_dispatcher_count * MAXALIGN(sizeof(PolarDispatcherProc)));
 
-	elog(LOG, "pss dispatcher share memory total size is %lu", size);
+	elog(LOG, "pnp dispatcher share memory total size is %lu", size);
 
 	if (!found)
 	{
 		memset(dispatcher_siseg_buffers, 0, size);
 
-		LWLockRegisterTranche(LWTRANCHE_POLAR_SS_DISPATCHER_INVAL_BUFFER, "polar dispatcher inval buffer");
+		LWLockRegisterTranche(LWTRANCHE_POLAR_NP_DISPATCHER_INVAL_BUFFER, "polar dispatcher inval buffer");
 
-		for (i = 0; i < polar_ss_dispatcher_count; ++i)
+		for (i = 0; i < polar_np_dispatcher_count; ++i)
 		{
 			SpinLockInit(&polar_dispatcher_proc[i].signalling_session_lock);
-			LWLockInitialize(&dispatcher_siseg_buffers[i].inval_read_lock.lock, LWTRANCHE_POLAR_SS_DISPATCHER_INVAL_BUFFER);
+			LWLockInitialize(&dispatcher_siseg_buffers[i].inval_read_lock.lock, LWTRANCHE_POLAR_NP_DISPATCHER_INVAL_BUFFER);
+
+			/* not 0, which is a descriptor */
+			polar_dispatcher_proc[i].pipes[0] = PGINVALID_SOCKET;
+			polar_dispatcher_proc[i].pipes[1] = PGINVALID_SOCKET;
 
 			polar_dispatcher_proc[i].signalling_sessions = (Bitmapset *)shmem;
 			shmem += MAXALIGN(polar_bms_alloc_size(MaxPolarSessionsPerDispatcher));
@@ -3063,33 +3297,34 @@ polar_ss_dispatcher_shmem_init(void)
 }
 
 void
-polar_ss_session_context_shmem_init(void)
+polar_np_session_context_shmem_init(void)
 {
 	bool  found;
 	void *shmem;
 	Size size;
 
-	if (!POLAR_SHARED_SERVER_RUNNING())
+	if (!POLAR_NATIVE_POOLER_RUNNING())
 		return;
 
-	size = polar_ss_session_context_shmem_size();
-	shmem = ShmemInitStruct("pss session", size, &found);
+	size = polar_np_session_context_shmem_size();
+	shmem = ShmemInitStruct("pnp session", size, &found);
 
 	polar_session_contexts = (PolarSessionContext *)shmem;
 
-	elog(LOG, "pss session_contexts share memory total size is %lu", size);
+	elog(LOG, "pnp session_contexts share memory total size is %lu", size);
 
 	if (!found)
 	{
 		int i ;
 		memset(shmem, 0, size);
 
-		LWLockRegisterTranche(LWTRANCHE_POLAR_SS_SESSION_CONTEXT, "polar session context");
+		LWLockRegisterTranche(LWTRANCHE_POLAR_NP_SESSION_CONTEXT, "polar session context");
 		for (i = 0; i < MaxPolarSessions; ++i)
 		{
-			pg_atomic_init_u32(&polar_session_contexts[i].status, PSSE_RELEASED);
+			pg_atomic_init_u32(&polar_session_contexts[i].status, PNPE_RELEASED);
 			pg_atomic_init_u32(&polar_session_contexts[i].is_shared_backend_exit, 0);
 			pg_atomic_init_u64(&polar_session_contexts[i].finished_command_count, 0);
+			SpinLockInit(&polar_session_contexts[i].holding_lock);
 		}
 	}
 }
@@ -3268,7 +3503,7 @@ polar_update_db_role_setting_version(Oid databaseid, Oid roleid, bool is_drop)
 	uint32 used_count = 0;
 	bool found = false;
 
-	if (polar_ss_db_role_setting_array == NULL)
+	if (polar_np_db_role_setting_array == NULL)
 		return;
 
 	if (OidIsValid(databaseid))
@@ -3283,17 +3518,17 @@ polar_update_db_role_setting_version(Oid databaseid, Oid roleid, bool is_drop)
 		role_name_hash = polar_murmurhash2(role_name, strlen(role_name), role_name_hash);
 	}
 
-	ELOG_PSS(DEBUG1, "polar_update_db_role_setting_version is_drop:%d, %d-%s-%u, %d-%s-%u", 
+	ELOG_PNP(DEBUG1, "polar_update_db_role_setting_version is_drop:%d, %d-%s-%u, %d-%s-%u", 
 		is_drop,
 		databaseid, database_name ? "null" : database_name, database_name_hash,
 		roleid, role_name ? "null" : role_name, role_name_hash);
 
-	LWLockAcquire(&polar_ss_db_role_setting_array->db_role_setting_lock.lock, LW_EXCLUSIVE);//LW_SHARED
-	used_count = polar_ss_db_role_setting_array->used_count;
+	LWLockAcquire(&polar_np_db_role_setting_array->db_role_setting_lock.lock, LW_EXCLUSIVE);//LW_SHARED
+	used_count = polar_np_db_role_setting_array->used_count;
 
 	for (i = 0; i < used_count; i++)
 	{
-		PolarDbRoleSetting *setting = polar_ss_db_role_setting_array->setting + i;
+		PolarDbRoleSetting *setting = polar_np_db_role_setting_array->setting + i;
 		if (setting->version == 0)
 			continue;
 
@@ -3327,23 +3562,23 @@ polar_update_db_role_setting_version(Oid databaseid, Oid roleid, bool is_drop)
 	{
 		PolarDbRoleSetting *setting = NULL;
 		for (i = 0; i < used_count; i++)
-			if (polar_ss_db_role_setting_array->setting[i].version == 0)
+			if (polar_np_db_role_setting_array->setting[i].version == 0)
 				break;
 
 		if (i >= used_count)
-			polar_ss_db_role_setting_array->used_count++;
+			polar_np_db_role_setting_array->used_count++;
 
-		if (polar_ss_db_role_setting_array->used_count > polar_ss_db_role_setting_max_size)
-			elog(ERROR, "polar_ss_db_role_setting_array extend max size %d, need update guc 'polar_ss_db_role_setting_max_size'", 
-				polar_ss_db_role_setting_max_size);
+		if (polar_np_db_role_setting_array->used_count > polar_np_db_role_setting_max_size)
+			elog(ERROR, "polar_np_db_role_setting_array extend max size %d, need update guc 'polar_np_db_role_setting_max_size'", 
+				polar_np_db_role_setting_max_size);
 
-		setting = polar_ss_db_role_setting_array->setting + i;
+		setting = polar_np_db_role_setting_array->setting + i;
 
 		setting->database_name_hash = database_name_hash;
 		setting->role_name_hash = role_name_hash;
 		setting->version++;
 	}
-	LWLockRelease(&polar_ss_db_role_setting_array->db_role_setting_lock.lock);
+	LWLockRelease(&polar_np_db_role_setting_array->db_role_setting_lock.lock);
 }
 
 
@@ -3360,7 +3595,7 @@ get_startup_gucs_hash_from_db_role_setting(char *database_name, char *role_name,
 	database_name_hash = polar_murmurhash2(database_name, strlen(database_name), database_name_hash);
 	role_name_hash = polar_murmurhash2(role_name, strlen(role_name), role_name_hash);
 
-	LWLockAcquire(&polar_ss_db_role_setting_array->db_role_setting_lock.lock, LW_SHARED);
+	LWLockAcquire(&polar_np_db_role_setting_array->db_role_setting_lock.lock, LW_SHARED);
 	/* 
 	 *	ref to process_settings()
 	 *	ApplySetting(snapshot, databaseid, roleid, relsetting, PGC_S_DATABASE_USER);
@@ -3370,9 +3605,9 @@ get_startup_gucs_hash_from_db_role_setting(char *database_name, char *role_name,
 	 *		ApplySetting(snapshot, InvalidOid, InvalidOid, relsetting, PGC_S_GLOBAL);
 	 */
 
-	for (i = 0; i < polar_ss_db_role_setting_array->used_count; i++)
+	for (i = 0; i < polar_np_db_role_setting_array->used_count; i++)
 	{
-		PolarDbRoleSetting *setting = polar_ss_db_role_setting_array->setting + i;
+		PolarDbRoleSetting *setting = polar_np_db_role_setting_array->setting + i;
 		if (setting->version > 0 &&
 			database_name_hash == setting->database_name_hash &&
 			role_name_hash == setting->role_name_hash)
@@ -3381,33 +3616,33 @@ get_startup_gucs_hash_from_db_role_setting(char *database_name, char *role_name,
 			break;
 		}
 	}
-	for (i = 0; i < polar_ss_db_role_setting_array->used_count; i++)
+	for (i = 0; i < polar_np_db_role_setting_array->used_count; i++)
 	{
-		PolarDbRoleSetting *setting = polar_ss_db_role_setting_array->setting + i;
+		PolarDbRoleSetting *setting = polar_np_db_role_setting_array->setting + i;
 		if (setting->version > 0 &&
 			0 == setting->database_name_hash &&
 			role_name_hash == setting->role_name_hash)
 			ret = polar_murmurhash2(&setting->version, sizeof(uint32), ret);
 	}
-	for (i = 0; i < polar_ss_db_role_setting_array->used_count; i++)
+	for (i = 0; i < polar_np_db_role_setting_array->used_count; i++)
 	{
-		PolarDbRoleSetting *setting = polar_ss_db_role_setting_array->setting + i;
+		PolarDbRoleSetting *setting = polar_np_db_role_setting_array->setting + i;
 		if (setting->version > 0 &&
 			database_name_hash == setting->database_name_hash &&
 			0 == setting->role_name_hash)
 			ret = polar_murmurhash2(&setting->version, sizeof(uint32), ret);
 	}
-	for (i = 0; i < polar_ss_db_role_setting_array->used_count; i++)
+	for (i = 0; i < polar_np_db_role_setting_array->used_count; i++)
 	{
-		PolarDbRoleSetting *setting = polar_ss_db_role_setting_array->setting + i;
+		PolarDbRoleSetting *setting = polar_np_db_role_setting_array->setting + i;
 		if (setting->version > 0 &&
 			0 == setting->database_name_hash &&
 			0 == setting->role_name_hash)
 			ret = polar_murmurhash2(&setting->version, sizeof(uint32), ret);
 	}
-	LWLockRelease(&polar_ss_db_role_setting_array->db_role_setting_lock.lock);
+	LWLockRelease(&polar_np_db_role_setting_array->db_role_setting_lock.lock);
 
-	ELOG_PSS(DEBUG1, "get_startup_gucs_hash_from_db_role_setting %s/%s/%u", 
+	ELOG_PNP(DEBUG1, "get_startup_gucs_hash_from_db_role_setting %s/%s/%u", 
 		database_name, role_name, ret);
 
 	return ret;

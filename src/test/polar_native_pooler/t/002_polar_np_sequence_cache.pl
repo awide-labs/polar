@@ -1,4 +1,4 @@
-# Shared Server: the sequence cache belongs to the session, not to the backend.
+# Native Pooler: the sequence cache belongs to the session, not to the backend.
 #
 # A pooled backend serves one client after another and does not exit in
 # between.  While seqhashtab and last_used_seq were plain process-wide
@@ -26,14 +26,14 @@ use Test::More;
 use FindBin;
 use lib $FindBin::RealBin;
 
-use PolarSharedServer;
+use PolarNativePooler;
 
-my $node = PostgreSQL::Test::Cluster->new('ss_seq');
+my $node = PostgreSQL::Test::Cluster->new('np_seq');
 $node->polar_init_primary;
 
-my $ss = PolarSharedServer->new($node);
+my $np = PolarNativePooler->new($node);
 
-$node->append_conf('postgresql.conf', ss_conf(backend_max_count => 1));
+$node->append_conf('postgresql.conf', np_conf(backend_max_count => 1));
 
 $node->start;
 
@@ -46,14 +46,14 @@ my $no_lastval  = qr/lastval is not yet defined in this session/;
 # 1. A client must not inherit the sequence state of the client that used the
 #    backend before it.  This is the case that took the backend down.
 #
-my $first = $ss->psql_session();
+my $first = $np->psql_session();
 my $pooled_pid = backend_pid($first);
 
 is($first->query_safe("SELECT nextval('sq')"),
 	'1', 'first client gets nextval 1');
 $first->quit;
 
-my $second = $ss->psql_session();
+my $second = $np->psql_session();
 is(backend_pid($second), $pooled_pid,
 	'second client landed on the same pooled backend');
 
@@ -80,8 +80,8 @@ $second->quit;
 #    backend only changes client between transactions, so interleaving the two
 #    is what forces the handover.
 #
-my $a = $ss->psql_session();
-my $b = $ss->psql_session();
+my $a = $np->psql_session();
+my $b = $np->psql_session();
 
 is(backend_pid($a), $pooled_pid, 'session A is on the pooled backend');
 is(backend_pid($b), $pooled_pid, 'session B is on the pooled backend');
@@ -140,7 +140,7 @@ for my $i (1 .. $sessions)
 
 	$node->psql(
 		'postgres',
-		"SELECT pg_backend_pid()",
+		"SELECT $backend_pid_sql",
 		stdout => \$stdout,
 		stderr => \$stderr);
 	chomp $stdout;
@@ -166,7 +166,7 @@ is($clean, $sessions,
 #
 is($node->safe_psql('postgres', 'SELECT 1'), '1', 'node is still up');
 
-$ss->assert_clean_log();
+$np->assert_clean_log();
 
 $node->stop;
 

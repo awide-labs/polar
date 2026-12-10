@@ -67,7 +67,7 @@
 #include "utils/relcache.h"
 #include "utils/syscache.h"
 
-/* POLAR: Shared Server */
+/* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
 #include "storage/proc.h"
 
@@ -162,10 +162,10 @@ pg_perm_setlocale(int category, const char *locale)
 	 * client of a pooled backend would inherit.  Take the backend out of the
 	 * pool.
 	 */
-	if (POLAR_SS_NOT_DEDICATED())
+	if (POLAR_NP_NOT_DEDICATED())
 	{
 		MyProc->polar_is_backend_dedicated = true;
-		elog(LOG, "polar shared server set dedicated from pg_perm_setlocale");
+		elog(LOG, "polar native pooler set dedicated from pg_perm_setlocale");
 	}
 
 	/*

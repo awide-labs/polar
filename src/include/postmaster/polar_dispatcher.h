@@ -49,7 +49,7 @@
 /* MaxPolarDispatcher is now a global variable in miscadmin.h */
 
 extern bool am_px_worker;
-extern int	polar_ss_dispatcher_count;
+extern int	polar_np_dispatcher_count;
 
 typedef struct PolarSessionContext PolarSessionContext;
 typedef struct PolarDispatcher PolarDispatcher;
@@ -103,20 +103,21 @@ typedef struct PolarDispatcherProc
 extern PGDLLIMPORT int polar_my_dispatcher_id;
 extern PolarDispatcherProc *polar_dispatcher_proc;
 extern PGDLLIMPORT PolarDispatcher *polar_my_dispatcher;
-extern PolarDbRoleSettingArray *polar_ss_db_role_setting_array;
+extern PolarDbRoleSettingArray *polar_np_db_role_setting_array;
 
 
 
-extern Size polar_ss_shared_memory_shmem_size(void);
-extern void polar_ss_shared_memory_shmem_init(void);
-extern void polar_ss_shmem_aset_init_backend(void);
-extern Size polar_ss_db_role_setting_shmem_size(void);
-extern void polar_ss_db_role_setting_shmem_init(void);
-extern Size polar_ss_dispatcher_shmem_size(void);
-extern void polar_ss_dispatcher_shmem_init(void);
-extern Size polar_ss_session_context_shmem_size(void);
-extern void polar_ss_session_context_shmem_init(void);
-extern void polar_shared_server_exit(void);
+extern int	polar_np_choose_shared_memory_size(void);
+extern Size polar_np_shared_memory_shmem_size(void);
+extern void polar_np_shared_memory_shmem_init(void);
+extern void polar_np_shmem_aset_init_backend(void);
+extern Size polar_np_db_role_setting_shmem_size(void);
+extern void polar_np_db_role_setting_shmem_init(void);
+extern Size polar_np_dispatcher_shmem_size(void);
+extern void polar_np_dispatcher_shmem_init(void);
+extern Size polar_np_session_context_shmem_size(void);
+extern void polar_np_session_context_shmem_init(void);
+extern void polar_native_pooler_exit(void);
 extern int	polar_session_SI_get_data_entries(PolarSessionContext *session, SharedInvalidationMessage *data, int datasize);
 extern void dispatcher_main(int argc, char *argv[]);
 extern void polar_update_db_role_setting_version(Oid databaseid, Oid roleid, bool is_drop);
@@ -185,6 +186,8 @@ typedef struct ClientChannel
 	bool		is_idle;		/* no activity on this channel */
 	bool		is_backend_error;
 	bool		is_terminating;
+	bool		is_signal_terminating;	/* SIGTERM ended the session; the
+										 * client sent no Terminate */
 	bool		is_read_finished;	/* client socket will never be read again;
 									 * read interest must stay off */
 	bool		is_write_finished;	/* a client write failed; never write
@@ -227,6 +230,7 @@ typedef struct BackendChannel
 	pgsocket	backend_socket;
 	PGPROC	   *backend_proc;
 	int			backend_pid;
+	bool		is_gone;		/* backend_proc went to another process */
 	bool		is_private;		/* Backend is bound to 1 session and serves
 								 * only that session. */
 	bool		backend_is_ready;	/* ready for query */
