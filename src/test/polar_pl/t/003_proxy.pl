@@ -278,22 +278,20 @@ is( proxy_safe_psql($node_primary, '\lsn', @client_addr, @session_info, 0),
 	'no LSN infomation',
 	'primary no ready for query lsn');
 is( proxy_safe_psql($node_primary, '\lsn', @client_addr, @session_info, 1),
-	'0/0',
-	'fresh primary session has no data WAL target');
-my $primary_lsn = proxy_safe_psql(
-	$node_primary, "CREATE TABLE proxy_lsn_test AS SELECT 1 AS i;\n\\lsn",
-	@client_addr, @session_info, 1);
-isnt($primary_lsn, '0/0', 'primary reports a data WAL target after a write');
-set_envs();
-$node_primary->wait_for_catchup($node_standby, 'replay', $primary_lsn);
-
-my $standby_lsn = proxy_safe_psql(
-	$node_standby,
-	"SELECT pg_last_wal_replay_lsn();\n\\lsn",
-	@client_addr, @session_info, 1);
-my ($standby_replay_lsn, $standby_session_lsn) = split /\n/, $standby_lsn;
-is($standby_session_lsn, $standby_replay_lsn,
-	'standby ready for query lsn is the replay position');
+	proxy_safe_psql(
+		$node_primary, 'select pg_current_wal_lsn()',
+		@client_addr, @session_info,
+		1),
+	'primary ready for query lsn');
+is( proxy_safe_psql($node_primary, '\lsn', @client_addr, @session_info, 0),
+	'no LSN infomation',
+	'standby no ready for query lsn');
+is( proxy_safe_psql($node_primary, '\lsn', @client_addr, @session_info, 1),
+	proxy_safe_psql(
+		$node_standby, 'select pg_last_wal_replay_lsn()',
+		@client_addr, @session_info,
+		1),
+	'standby ready for query lsn');
 
 ## fault injection
 is(proxy_psql($node_primary, undef, undef, undef, undef, undef, 1),

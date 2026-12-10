@@ -2455,8 +2455,6 @@ RecordTransactionCommitPrepared(TransactionId xid,
 		polar_xact_commit_tree_csn(xid, nchildren, children, InvalidXLogRecPtr);
 		END_CRIT_SECTION();
 	}
-
-	polar_session_data_lsn = recptr;
 }
 
 /*

@@ -306,7 +306,7 @@ ReadyForQuery(CommandDest dest)
  *   POLAR_RFQ_UNSPLITTABLE_WAL ('w')  xids follow; the proxy should keep
  *                                     the next statement on the primary
  *                                     for now and cache the xids. The
- *                                     session's data WAL is not yet
+ *                                     transaction's own WAL is not yet
  *                                     flushed to shared storage, so the
  *                                     walsender has not shipped it and
  *                                     the replica cannot replay it. The
@@ -337,18 +337,17 @@ typedef enum
 
 /*
  * The LSN this session most recently produced: XactLastRecEnd while a
- * write xact with an xid is still in flight, else polar_session_data_lsn.
- * Ignore xid-less WAL (pruning/hint bits). Invalid until the first data write.
+ * write xact is still in flight, else XactLastCommitEnd left behind by
+ * the xact that just committed. Invalid if this session hasn't written
+ * anything yet.
  */
 static inline XLogRecPtr
 polar_rfq_session_lsn(void)
 {
-	XLogRecPtr	lsn = InvalidXLogRecPtr;
+	XLogRecPtr	lsn = XactLastRecEnd;
 
-	if (FullTransactionIdIsValid(GetTopFullTransactionIdIfAny()))
-		lsn = XactLastRecEnd;
 	if (XLogRecPtrIsInvalid(lsn))
-		lsn = polar_session_data_lsn;
+		lsn = XactLastCommitEnd;
 
 	return lsn;
 }
@@ -384,22 +383,29 @@ polar_send_proxy_info(StringInfo buf)
 	/*
 	 * POLAR: send a per-session LSN to the proxy, not the global WAL tip.
 	 *
-	 * On primary, XactLastRecEnd from an in-flight xact with an xid is the
-	 * proxy's correct wait target; after COMMIT it falls back to
-	 * polar_session_data_lsn (set on ordinary and prepared commits). For
-	 * sessions that did write, this avoids forcing the replica to replay
-	 * unrelated WAL from other backends, which is what GetXLogInsertRecPtr()
-	 * would have made it do.
+	 * On primary, XactLastRecEnd is non-zero during an in-flight write xact
+	 * and is the proxy's correct wait target; after COMMIT it falls back to
+	 * XactLastCommitEnd (set in CommitTransaction()). For sessions that did
+	 * write, this avoids forcing the replica to replay unrelated WAL from
+	 * other backends, which is what GetXLogInsertRecPtr() would have made it
+	 * do.
 	 *
-	 * For a session that has done no data writes yet, send 0/0: there is no
-	 * session WAL to wait for.
+	 * For a session that has done no writes yet, neither is set; fall back to
+	 * the global WAL tip so the proxy still receives a well-formed
+	 * cluster-state value rather than 0/0.
 	 */
 	if (MyProcPort->polar_proxy_send_lsn)
 	{
 		if (RecoveryInProgress())
 			pq_sendint64(buf, (uint64) GetXLogReplayRecPtr(NULL));
 		else
-			pq_sendint64(buf, (uint64) polar_rfq_session_lsn());
+		{
+			XLogRecPtr	session_lsn = polar_rfq_session_lsn();
+
+			if (XLogRecPtrIsInvalid(session_lsn))
+				session_lsn = GetXLogInsertRecPtr();
+			pq_sendint64(buf, (uint64) session_lsn);
+		}
 	}
 
 	if (unlikely(polar_enable_xact_split_debug) && !RecoveryInProgress())
