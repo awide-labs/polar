@@ -37,6 +37,39 @@ jobs:
             bash -c "cd /home/postgres/polar && \
                      .ci/check_pgindent.sh"
 
+  pgperltidy:
+    name: Perl Code Style (pgperltidy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # The Ubuntu images carry the Perl::Tidy version pgperltidy needs.
+      - name: create and start the container
+        run: |
+          image=$(.ci/docker/image.sh ensure ubuntu22.04) &&            \
+          docker create                                                  \
+            -t                                                           \
+            --name polardb_ubuntu                                        \
+            -v `pwd`:/home/postgres/polar                                \
+            "$image"                                                     \
+            bash &&                                                      \
+          docker start polardb_ubuntu
+
+      - name: change ownership of the source code
+        run: |
+          docker exec                                            \
+            polardb_ubuntu                                       \
+            bash -c "cd /home/postgres/polar && \
+                     sudo chown -R postgres:postgres ./"
+
+      - name: Check Perl code style with pgperltidy
+        run: |
+          docker exec                                            \
+            polardb_ubuntu                                       \
+            bash -c "cd /home/postgres/polar && \
+                     CHECK_LANG=Perl .ci/check_pgindent.sh"
+
   check-polar-version:
     name: Check POLAR_VERSION
     runs-on: ubuntu-latest
