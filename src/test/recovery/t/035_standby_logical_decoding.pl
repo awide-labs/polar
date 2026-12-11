@@ -1036,7 +1036,7 @@ COMMIT};
 SKIP:
 {
 	skip 'Injection points not supported by this build', 2
-		unless (($ENV{enable_injection_points} // 'no') eq 'yes');
+	  unless (($ENV{enable_injection_points} // 'no') eq 'yes');
 
 	# Create a logical slot on the cascading standby for this test.
 	$node_cascading_standby->create_logical_slot_on_standby($node_standby,
@@ -1090,7 +1090,8 @@ SKIP:
 
 	# Resume promotion.
 	$node_cascading_standby->safe_psql('testdb',
-		"SELECT injection_points_wakeup('promotion-after-wal-segment-cleanup');");
+		"SELECT injection_points_wakeup('promotion-after-wal-segment-cleanup');"
+	);
 }
 
 done_testing();

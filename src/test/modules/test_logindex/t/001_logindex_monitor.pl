@@ -83,7 +83,7 @@ sub wait_for_mon_stat
 {
 	my ($node) = @_;
 	my $sql =
-"select free_up_cnt >= 0, total_written > 0, recv_phys_io_cnt >= 0, evict_ref_cnt >= 0 from polar_xlog_queue_stat_detail();";
+	  "select free_up_cnt >= 0, total_written > 0, recv_phys_io_cnt >= 0, evict_ref_cnt >= 0 from polar_xlog_queue_stat_detail();";
 
 	for (1 .. 30)
 	{
