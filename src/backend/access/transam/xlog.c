@@ -8592,6 +8592,15 @@ StartupXLOG(void)
 	if (standbyState != STANDBY_DISABLED)
 		ShutdownRecoveryTransactionEnvironment();
 
+	if (promoted)
+	{
+		/*
+		 * Local pg_control already has DB_IN_PRODUCTION, but this process has
+		 * not exited and the postmaster is not accepting connections yet.
+		 */
+		INJECTION_POINT("promotion-after-db-in-production");
+	}
+
 	if (POLAR_WAL_PIPELINER_ENABLE())
 	{
 		pg_atomic_write_u64(&XLogCtl->polar_wal_pipeline_recent_written_position_buffer.ready_write_position, polar_xlog_current_bytepos());

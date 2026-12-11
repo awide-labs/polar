@@ -5742,6 +5742,12 @@ polar_postmaster_receive_promote(void)
 	/* Refuse any connection until startup replay all wal to logindex table */
 	pmState = PM_STARTUP;
 
+	/*
+	 * Clear the ready status left by hot standby so that pg_ctl promote waits
+	 * until we enter PM_RUN and accept connections again.
+	 */
+	AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STARTING);
+
 	/* Terminate any existing backend process */
 	SignalSomeChildren(SIGTERM, BACKEND_TYPE_NORMAL);
 

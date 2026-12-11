@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed `pg_ctl promote` returning while a replica promotion was still
+  finishing, so a connection or query issued immediately after it could be
+  rejected (XCOM-281)
 - Fixed the Native Pooler sometimes refusing a valid connection with
   `invalid length of startup packet` on a busy server, when the connection
   had to wait for a new pooled backend to start (XCOM-281)
