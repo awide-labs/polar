@@ -246,6 +246,11 @@ typedef struct BackendChannel
 	bool		is_idle;		/* no activity on this channel */
 	bool		is_startup_failed;
 
+	uint32		ready_base;		/* number of the backend's last ReadyForQuery */
+	uint32		read_base;		/* number of messages the backend had read */
+	uint32		ready_parsed;	/* number of ReadyForQuery messages parsed
+								 * since backend_proc_take_base() */
+
 	/*
 	 * We need to save startup packet response to be able to send it to new
 	 * connection

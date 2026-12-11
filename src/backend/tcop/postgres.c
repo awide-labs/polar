@@ -207,6 +207,9 @@ static bool got_oom_signal = false;
 /* Init flag to mark check interrupts signal */
 static bool polar_init_checkinterrupts = false;
 
+/* How many ReadyForQuery messages this backend has sent to the client */
+static uint32 polar_np_ready_count = 0;
+
 /* ----------------------------------------------------------------
  *		decls for routines only used in this file
  * ----------------------------------------------------------------
@@ -5021,13 +5024,6 @@ PostgresMain(const char *dbname, const char *username)
 		 */
 		InvalidateCatalogSnapshotConditionally();
 
-		/* POLAR: Native Pooler - increment command count */
-		if (POLAR_NATIVE_POOLER_RUNNING())
-		{
-			pg_atomic_fetch_add_u64(&polar_session()->finished_command_count, 1);
-		}
-		/* POLAR end */
-
 		/*
 		 * (1) If we've reached idle state, tell the frontend we're ready for
 		 * a new query.
@@ -5133,6 +5129,18 @@ PostgresMain(const char *dbname, const char *username)
 			 */
 			ReportChangedGUCOptions();
 
+			/*
+			 * Save, for the dispatcher, the number of the ReadyForQuery we
+			 * are about to send and how many messages we have read.  Do it
+			 * before we leave the session, because the dispatcher may read
+			 * these numbers as soon as the session is idle.  If the leave
+			 * fails, we come back here and save the same numbers again.
+			 */
+			if (polar_np_pooled_backend)
+				pg_atomic_write_membarrier_u64(&MyProc->polar_np_ready_mark,
+											   ((uint64) (polar_np_ready_count + 1) << 32) |
+											   pg_atomic_read_u32(&MyProc->polar_np_read_count));
+
 			if (polar_need_switch_session())
 			{
 				/* POLAR: Native Pooler */
@@ -5149,6 +5157,8 @@ PostgresMain(const char *dbname, const char *username)
 			}
 
 			ReadyForQuery(whereToSendOutput);
+			if (whereToSendOutput == DestRemote)
+				polar_np_ready_count++;
 			send_ready_for_query = false;
 		}
 

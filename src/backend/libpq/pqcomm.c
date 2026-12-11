@@ -77,6 +77,8 @@
 #include "miscadmin.h"
 #include "port/pg_bswap.h"
 #include "storage/ipc.h"
+#include "storage/proc.h"
+#include "tcop/backend_startup.h"
 #include "utils/guc_hooks.h"
 #include "utils/memutils.h"
 
@@ -1262,6 +1264,18 @@ pq_is_reading_msg(void)
 	return PqCommReadingMsg;
 }
 
+/*
+ * Count every message a pooled backend reads, whatever code reads it.  The
+ * dispatcher compares this count with the number of messages it sent.
+ */
+static inline void
+pq_count_message_read(void)
+{
+	if (polar_np_pooled_backend)
+		pg_atomic_write_u32(&MyProc->polar_np_read_count,
+							pg_atomic_read_u32(&MyProc->polar_np_read_count) + 1);
+}
+
 /* --------------------------------
  *		pq_getmessage	- get a message with length word from connection
  *
@@ -1328,6 +1342,7 @@ pq_getmessage(StringInfo s, int maxlen)
 
 			/* we discarded the rest of the message so we're back in sync. */
 			PqCommReadingMsg = false;
+			pq_count_message_read();
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -1347,6 +1362,7 @@ pq_getmessage(StringInfo s, int maxlen)
 
 	/* finished reading the message. */
 	PqCommReadingMsg = false;
+	pq_count_message_read();
 
 	return 0;
 }

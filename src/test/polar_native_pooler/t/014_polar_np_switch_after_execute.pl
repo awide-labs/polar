@@ -31,21 +31,13 @@ my $user = $node->safe_psql('postgres', 'SELECT current_user');
 my $execute =
   wire_parse('SELECT 1') . wire_bind() . wire_execute() . wire_sync();
 
-sub backend_of
-{
-	my ($sock) = @_;
-
-	return wire_exchange($sock, wire_query("SELECT $backend_pid_sql"))
-	  ->{rows}[0];
-}
-
 # 1. Whose session the next statement runs in, and on which backend.
 my $ca = wire_connect($node, $user, application_name => 'np_switch_one');
 my $cb = wire_connect($node, $user, application_name => 'np_switch_one');
 my $whose = q{SELECT pg_backend_pid(), current_setting('work_mem')};
-my $backend = backend_of($ca);
+my $backend = wire_backend_pid($ca);
 
-is(backend_of($cb), $backend, 'one backend: serves both clients');
+is(wire_backend_pid($cb), $backend, 'one backend: serves both clients');
 wire_exchange($ca, wire_query(q{SET work_mem = '7MB'}));
 my $a_own = wire_exchange($ca, wire_query($whose))->{rows}[0];
 my $b_own = wire_exchange($cb, wire_query($whose))->{rows}[0];
@@ -56,7 +48,8 @@ is(wire_exchange($cb, wire_query($whose))->{rows}[0],
 	$b_own, 'after an Execute: the next client runs in its own session');
 is(wire_exchange($ca, wire_query($whose))->{rows}[0],
 	$a_own, 'after an Execute: the client that ran it keeps its session');
-is(backend_of($cb), $backend, 'after an Execute: the backend stays pooled');
+is(wire_backend_pid($cb), $backend,
+	'after an Execute: the backend stays pooled');
 
 # 2. client_encoding restored on the backend of another session's Execute.
 $node->safe_psql('postgres',
@@ -73,9 +66,10 @@ defined syswrite($ce, wire_query('SELECT pg_sleep(1)'))
 wire_exchange($cc, wire_query('SELECT 1'));
 wire_reply($ce);
 
-my $first = backend_of($ce);
+my $first = wire_backend_pid($ce);
 
-isnt(backend_of($ce), $first, 'encoding: round trips alternate backends');
+isnt(wire_backend_pid($ce), $first,
+	'encoding: round trips alternate backends');
 
 # c sets it on the first backend, d's Execute is the other's last round trip,
 # and c arrives there after e's turn on the first.

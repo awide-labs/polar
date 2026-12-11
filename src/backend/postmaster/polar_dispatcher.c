@@ -232,6 +232,80 @@ backend_proc_is_closing(BackendChannel *backend)
 }
 
 /*
+ * Save the backend's counters before we send it new messages.  The backend
+ * is idle, so they do not change.  Use its current read count, not the one
+ * saved with its last ReadyForQuery, which misses a later Terminate.
+ * Returns false if the backend has exited.
+ */
+static bool
+backend_proc_take_base(BackendChannel *backend)
+{
+	backend->ready_parsed = 0;
+	if (backend_proc_lock(backend))
+	{
+		PGPROC	   *proc = backend->backend_proc;
+
+		backend->ready_base =
+			(uint32) (pg_atomic_read_u64(&proc->polar_np_ready_mark) >> 32);
+		backend->read_base = pg_atomic_read_u32(&proc->polar_np_read_count);
+		backend_proc_unlock(backend);
+	}
+	else if (backend->is_gone)
+		return false;
+	return true;
+}
+
+/*
+ * Read what the backend saved before its last ReadyForQuery: the number of
+ * that ReadyForQuery and its read count, both counted from the values saved
+ * by backend_proc_take_base().  Returns false if the backend has exited.
+ */
+static bool
+backend_proc_get_mark(BackendChannel *backend, uint32 *ready, uint32 *read)
+{
+	uint64		mark;
+
+	if (!backend_proc_lock(backend))
+		return false;
+	mark = pg_atomic_read_u64(&backend->backend_proc->polar_np_ready_mark);
+	backend_proc_unlock(backend);
+
+	*ready = (uint32) (mark >> 32) - backend->ready_base;
+	*read = (uint32) mark - backend->read_base;
+	return true;
+}
+
+/*
+ * True if the backend had read all of the client's messages before its last
+ * ReadyForQuery.
+ */
+static bool
+backend_proc_answered(BackendChannel *backend, ClientChannel *client)
+{
+	uint32		ready;
+	uint32		read;
+
+	return backend_proc_get_mark(backend, &ready, &read) &&
+		read == (uint32) client->received_command_count;
+}
+
+/*
+ * True if the ReadyForQuery we just parsed is the backend's last one, and the
+ * backend had read all of the client's messages before it.  If it is not the
+ * last one, more answers are still on the way.
+ */
+static bool
+backend_proc_ready(BackendChannel *backend, ClientChannel *client)
+{
+	uint32		ready;
+	uint32		read;
+
+	return backend_proc_get_mark(backend, &ready, &read) &&
+		ready == backend->ready_parsed &&
+		read == (uint32) client->received_command_count;
+}
+
+/*
  * False if the backend is gone, or closing: DROP DATABASE ... WITH (FORCE) is
  * terminating it.  The caller drops it and finds the client another one.
  */
@@ -243,7 +317,7 @@ bind_client_backend(ClientChannel* client, BackendChannel* backend)
 	SIMPLE_FAULT_INJECTOR("polar_np_bind_locking");
 	set = backend_proc_set_session(backend, client->session);
 	SIMPLE_FAULT_INJECTOR("polar_np_bind_unlocked");
-	if (!set)
+	if (!set || !backend_proc_take_base(backend))
 		return false;
 	client_channel_read_resume(client);
 	backend->client = client;
@@ -275,8 +349,7 @@ backend_reschedule(BackendChannel* backend)
 		if (backend->client)
 		{
 			last_session_id = backend->client->session->session_id;
-			backend->client->received_command_count -= pg_atomic_read_u64(&backend->client->session->finished_command_count);
-			pg_atomic_write_u64(&backend->client->session->finished_command_count, 0);
+			backend->client->received_command_count = 0;
 			backend->client->session->n_transactions += 1;
 			backend->client->session->last_wait_start_timestamp = 0;
 			backend_proc_set_session(backend, NULL);
@@ -404,8 +477,8 @@ backend_reschedule(BackendChannel* backend)
 		{
 			ELOG_PNP(DEBUG1, "Backend %d, Session %d is already tainted %lu",
 				backend->backend_pid, backend->client->session->session_id, backend->client->session->n_transactions);
-			backend->client->received_command_count -= pg_atomic_read_u64(&backend->client->session->finished_command_count);
-			pg_atomic_write_u64(&backend->client->session->finished_command_count, 0);
+			backend->client->received_command_count = 0;
+			backend_proc_take_base(backend);
 			backend->client->session->n_transactions += 1;
 			backend->client->session->last_wait_start_timestamp = 0;
 		}
@@ -689,8 +762,6 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	 * 2. main loop, async read/write of client and backend
 	 *----------------------------------------------------------------
 	 */
-	/* client->session->finished_command_count was upated by the code above. must reset it. */
-	pg_atomic_write_u64(&client->session->finished_command_count, 0);
 	client->received_command_count = 0;
 	schedule_source = CLIENT_READABLE;
 	while(true)
@@ -808,16 +879,17 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 					}
 					if (backend->rx_pos - msg_start >= msg_len) /* Message is completely fetched */
 					{
-						if (backend->buf[msg_start] == 'Z'	/* Ready for query */
-							&& backend->buf[msg_start+5] == 'I') /* Transaction block status is idle */
+						if (backend->buf[msg_start] == 'Z')	/* ReadyForQuery */
 						{
-							/* barrier keep order between check 'Z' and  client->session->finished_command_count. */
-							backend->dispatcher->proc->n_transactions += 1;
-							if (backend->rx_pos - msg_start == msg_len   /* last message */
-								&& client->received_command_count ==
-									pg_atomic_read_u64(&client->session->finished_command_count)) /* all command processed */
+							/* count all of them, as the backend does */
+							backend->ready_parsed += 1;
+							if (backend->buf[msg_start + 5] == 'I')	/* idle */
 							{
-								backend->backend_is_ready = true; /* Backend is ready for query */
+								backend->dispatcher->proc->n_transactions += 1;
+								/* last message, and all answered */
+								if (backend->rx_pos - msg_start == msg_len &&
+									backend_proc_ready(backend, client))
+									backend->backend_is_ready = true;
 							}
 						}
 						else if (backend->buf[msg_start] == 'X')  /* session close */
@@ -996,8 +1068,8 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 		 * answers on until its own 'X'.  The backend reads in order, so by
 		 * then everything is answered.  A half-closed client still reads and
 		 * gets them; for a gone one the write fails and the rest is dropped.
-		 * Wait for the 'X', not the command counters: they don't see input
-		 * read outside the main loop, e.g. COPY data.
+		 * Wait for the backend's 'X'.  It sends no ReadyForQuery after a
+		 * Terminate.
 		 */
 		do
 		{
@@ -2633,14 +2705,17 @@ check_session_signal()
 				 * so that the command never runs.  Its FATAL reaches the
 				 * client and its exit ends the session, so nothing is added
 				 * here.  One that has finished everything gets a Terminate
-				 * from the epilogue as for a client EOF.  The counters say
-				 * which, not backend_is_ready: the backend counts a command
-				 * finished before it leaves the session, while the flag
-				 * waits for its ReadyForQuery to be read.
+				 * from the epilogue as for a client EOF.  To tell which,
+				 * look at the numbers the backend saved, not at
+				 * backend_is_ready.  The backend saves them before it leaves
+				 * the session, but backend_is_ready is set only when we read
+				 * its ReadyForQuery.  Here we take the backend's lock while
+				 * we hold the session's lock.  No code takes them in the
+				 * other order.
 				 */
-				if (backend != NULL && !backend->is_gone &&
-					client->received_command_count !=
-					pg_atomic_read_u64(&session->finished_command_count))
+				if (backend != NULL &&
+					!backend_proc_answered(backend, client) &&
+					!backend->is_gone)
 				{
 					int			kill_result;
 
@@ -3341,7 +3416,6 @@ polar_np_session_context_shmem_init(void)
 		{
 			pg_atomic_init_u32(&polar_session_contexts[i].status, PNPE_RELEASED);
 			pg_atomic_init_u32(&polar_session_contexts[i].is_shared_backend_exit, 0);
-			pg_atomic_init_u64(&polar_session_contexts[i].finished_command_count, 0);
 			SpinLockInit(&polar_session_contexts[i].holding_lock);
 		}
 	}

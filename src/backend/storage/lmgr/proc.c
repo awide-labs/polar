@@ -333,6 +333,8 @@ InitProcGlobal(void)
 		pg_atomic_init_u32(&(proc->procArrayGroupNext), INVALID_PROC_NUMBER);
 		pg_atomic_init_u32(&(proc->clogGroupNext), INVALID_PROC_NUMBER);
 		pg_atomic_init_u64(&(proc->waitStart), 0);
+		pg_atomic_init_u32(&(proc->polar_np_read_count), 0);
+		pg_atomic_init_u64(&(proc->polar_np_ready_mark), 0);
 	}
 
 	/* Should have consumed exactly the expected amount of fast-path memory. */
@@ -473,6 +475,8 @@ InitProcess(void)
 	MyProc->polar_is_backend_dedicated = false;
 	MyProc->polar_shared_session = NULL;
 	MyProc->polar_is_backend_closing = false;
+	pg_atomic_write_u32(&MyProc->polar_np_read_count, 0);
+	pg_atomic_write_u64(&MyProc->polar_np_ready_mark, 0);
 	SpinLockRelease(&MyProc->polar_np_lock);
 	MyProc->polar_session_pid = MyProcPid;
 

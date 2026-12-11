@@ -103,7 +103,6 @@ typedef struct PolarSessionContext
 	int			will_close;
 
 	pg_atomic_uint32 is_shared_backend_exit;
-	pg_atomic_uint64 finished_command_count;
 
 	/*
 	 * Memory context used for global session data (instead of

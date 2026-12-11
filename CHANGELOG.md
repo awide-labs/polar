@@ -17,6 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed an issue in Native Pooler where a client's backend could be
+  handed over to another client while responses to the first client's
+  pipelined queries were still pending. The client could wait forever
+  for the rest of its results, another client could receive them, or the
+  server could crash. A client that loaded data with `COPY ... FROM STDIN`
+  also kept its backend until it disconnected (XCOM-281)
 - Fixed cases where reads routed through a proxy returned older data
   than earlier queries in the same session (XCOM-281)
 - Fixed `pg_ctl promote` returning while a replica promotion was still

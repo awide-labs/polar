@@ -22,6 +22,7 @@ our @EXPORT = qw(
 );
 
 our @EXPORT_OK = qw(
+  wire_backend_pid
   wire_bind
   wire_cancel
   wire_close
@@ -490,6 +491,16 @@ sub wire_exchange
 
 	defined syswrite($sock, $msg) or die "could not send: $!";
 	return wire_reply($sock);
+}
+
+# The pid of the backend that runs the session of raw connection $sock.
+# backend_pid() does the same for a psql session.
+sub wire_backend_pid
+{
+	my ($sock) = @_;
+
+	return wire_exchange($sock, wire_query("SELECT $backend_pid_sql"))
+	  ->{rows}[0];
 }
 
 sub wire_msg

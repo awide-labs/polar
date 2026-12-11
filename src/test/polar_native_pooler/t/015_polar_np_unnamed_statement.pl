@@ -41,14 +41,6 @@ $node->start;
 my $np = PolarNativePooler->new($node);
 my $user = $node->safe_psql('postgres', 'SELECT current_user');
 
-sub backend_of
-{
-	my ($sock) = @_;
-
-	return wire_exchange($sock, wire_query("SELECT $backend_pid_sql"))
-	  ->{rows}[0];
-}
-
 my $missing = qr/unnamed prepared statement does not exist/;
 
 $node->safe_psql('postgres', 'CREATE TABLE np_unnamed (who text)');
@@ -69,9 +61,10 @@ wire_reply($cc);
 sub on_both_backends
 {
 	my ($case) = @_;
-	my $first = backend_of($cc);
+	my $first = wire_backend_pid($cc);
 
-	isnt(backend_of($cc), $first, "$case: round trips alternate backends");
+	isnt(wire_backend_pid($cc), $first,
+		"$case: round trips alternate backends");
 	return;
 }
 
@@ -225,7 +218,8 @@ is($res->{rows}[0], $parsed_at, "now: the Parse's time");
 my $cd = wire_connect($node, $user, application_name => 'np_unnamed_one');
 my $ce = wire_connect($node, $user, application_name => 'np_unnamed_one');
 
-is(backend_of($ce), backend_of($cd), 'one backend: serves both clients');
+is(wire_backend_pid($ce), wire_backend_pid($cd),
+	'one backend: serves both clients');
 
 # 8. The statement stays d's across e's turn on the same backend.
 wire_exchange($cd, wire_parse(q{SELECT 'kept'}) . wire_sync());

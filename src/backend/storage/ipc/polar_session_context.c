@@ -141,7 +141,6 @@ polar_session_create(bool is_shared)
 	}
 
 	pg_atomic_write_u32(&session->is_shared_backend_exit, 0);
-	pg_atomic_write_u64(&session->finished_command_count, 0);
 
 	session->is_shared = is_shared;
 	session->memory_context = mctx;

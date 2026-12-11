@@ -250,14 +250,6 @@ sub stored_a
 		"SELECT val = U&'\\0410' FROM probe WHERE id = $id");
 }
 
-sub backend_of
-{
-	my ($sock) = @_;
-
-	return wire_exchange($sock, wire_query("SELECT $backend_pid_sql"))
-	  ->{rows}[0];
-}
-
 sub closed_by_server
 {
 	my ($sock) = @_;
@@ -324,7 +316,7 @@ my $ce = wire_connect($node, $user, %cut);
 wire_exchange($ce, wire_query("SET client_encoding = 'WIN1251'"));
 
 my $one_pid = wire_exchange($cc, wire_query($set_win1251))->{rows}[0];
-is(backend_of($cd), $one_pid,
+is(wire_backend_pid($cd), $one_pid,
 	'function dropped: one backend serves both clients');
 
 $node->safe_psql($koi8u, 'DROP FUNCTION win1251_to_koi8u CASCADE');
@@ -470,7 +462,7 @@ foreach my $i (1 .. 5)
 	my $c = wire_connect($node, $user, %conv);
 
 	wire_exchange($c, wire_query('BEGIN'));
-	if (backend_of($c) eq $conv_b2)
+	if (wire_backend_pid($c) eq $conv_b2)
 	{
 		$conv_h = $c;
 		last;
@@ -480,7 +472,7 @@ foreach my $i (1 .. 5)
 ok(defined $conv_h, 'own conversion: a holder keeps B2 busy');
 wire_exchange($_, wire_query('ROLLBACK')) foreach @conv_others;
 
-is(backend_of($conv_a), $conv_b1, 'own conversion: A moved to B1');
+is(wire_backend_pid($conv_a), $conv_b1, 'own conversion: A moved to B1');
 is(insert_a_on($conv_v, 11),
 	$conv_b1, 'own conversion: V inserted on B1 after A');
 is(stored_a(11), 't',
