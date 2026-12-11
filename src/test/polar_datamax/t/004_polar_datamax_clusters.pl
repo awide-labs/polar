@@ -5,7 +5,7 @@ use FindBin;
 use lib $FindBin::RealBin;
 use PolarDatamaxUtils;
 use PostgreSQL::Test::Cluster;
-use Test::More tests=>33;
+use Test::More tests => 33;
 
 #### primary az in main region
 # master
@@ -40,7 +40,8 @@ $node_standby1->polar_set_root_node($node_master);
 $node_standby1->polar_standby_build_data;
 
 # datamax for standby1
-my $node_standby1_datamax = PostgreSQL::Test::Cluster->new('standby1_datamax');
+my $node_standby1_datamax =
+  PostgreSQL::Test::Cluster->new('standby1_datamax');
 $node_standby1_datamax->polar_init_datamax($primary_system_identifier);
 
 # create extension
@@ -48,19 +49,23 @@ $node_active_datamax->start;
 $node_active_datamax->polar_create_slot($node_backup_datamax->name);
 $node_active_datamax->polar_create_slot($node_standby->name);
 $node_active_datamax->polar_create_slot($node_standby1->name);
-$node_active_datamax->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_active_datamax->safe_psql('postgres',
+	'CREATE EXTENSION polar_monitor;');
 $node_active_datamax->stop;
 
 $node_backup_datamax->start;
-$node_backup_datamax->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_backup_datamax->safe_psql('postgres',
+	'CREATE EXTENSION polar_monitor;');
 $node_backup_datamax->stop;
 
 $node_standby_datamax->start;
-$node_standby_datamax->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_standby_datamax->safe_psql('postgres',
+	'CREATE EXTENSION polar_monitor;');
 $node_standby_datamax->stop;
 
 $node_standby1_datamax->start;
-$node_standby1_datamax->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_standby1_datamax->safe_psql('postgres',
+	'CREATE EXTENSION polar_monitor;');
 $node_standby1_datamax->stop;
 
 # set recovery.conf
@@ -73,27 +78,35 @@ $node_standby1_datamax->polar_datamax_set_recovery($node_standby1);
 
 # start clusters
 $node_master->append_conf('postgresql.conf', "synchronous_commit = on");
-$node_master->append_conf('postgresql.conf', "synchronous_standby_names='".$node_active_datamax->name."'");
-$node_master->append_conf('postgresql.conf', "polar_enable_promote_wait_for_walreceive_done = on");
+$node_master->append_conf('postgresql.conf',
+	"synchronous_standby_names='" . $node_active_datamax->name . "'");
+$node_master->append_conf('postgresql.conf',
+	"polar_enable_promote_wait_for_walreceive_done = on");
 $node_master->start;
 $node_master->polar_create_slot($node_active_datamax->name);
-$node_active_datamax->append_conf('postgresql.conf', "polar_enable_promote_wait_for_walreceive_done = on");
+$node_active_datamax->append_conf('postgresql.conf',
+	"polar_enable_promote_wait_for_walreceive_done = on");
 $node_active_datamax->start;
 $node_backup_datamax->start;
 
 $node_standby->append_conf('postgresql.conf', "synchronous_commit = on");
-$node_standby->append_conf('postgresql.conf', "synchronous_standby_names='".$node_standby_datamax->name."'");
-$node_standby->append_conf('postgresql.conf', "polar_enable_promote_wait_for_walreceive_done = on");
+$node_standby->append_conf('postgresql.conf',
+	"synchronous_standby_names='" . $node_standby_datamax->name . "'");
+$node_standby->append_conf('postgresql.conf',
+	"polar_enable_promote_wait_for_walreceive_done = on");
 $node_standby->start;
 $node_standby->polar_create_slot($node_standby_datamax->name);
-$node_standby_datamax->append_conf('postgresql.conf', "polar_enable_promote_wait_for_walreceive_done = on");
+$node_standby_datamax->append_conf('postgresql.conf',
+	"polar_enable_promote_wait_for_walreceive_done = on");
 $node_standby_datamax->start;
 
 $node_standby1->append_conf('postgresql.conf', "synchronous_commit = on");
-$node_standby1->append_conf('postgresql.conf', "synchronous_standby_names='".$node_standby1_datamax->name."'");
+$node_standby1->append_conf('postgresql.conf',
+	"synchronous_standby_names='" . $node_standby1_datamax->name . "'");
 $node_standby1->start;
 $node_standby1->polar_create_slot($node_standby1_datamax->name);
-$node_standby1_datamax->append_conf('postgresql.conf', "polar_enable_promote_wait_for_walreceive_done = on");
+$node_standby1_datamax->append_conf('postgresql.conf',
+	"polar_enable_promote_wait_for_walreceive_done = on");
 $node_standby1_datamax->start;
 
 # wait for last node start
@@ -102,24 +115,35 @@ $node_standby1_datamax->polar_wait_for_startup($wait_time);
 
 # 1.check whether wal streaming is normal
 my $wait_timeout = 50;
-my $adm_walpid = $node_active_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+my $adm_walpid =
+  $node_active_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of active_datamax: $adm_walpid\n";
 ok($adm_walpid != 0, "walstream between master and active_datamax is normal");
-my $bdm_walpid = $node_backup_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+my $bdm_walpid =
+  $node_backup_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of backup_datamax: $bdm_walpid\n";
-ok($bdm_walpid != 0, "walstream between active_datamax and backup_datamax is normal");
-my $standby_walpid = $node_standby->wait_walstreaming_establish_timeout($wait_timeout);
+ok($bdm_walpid != 0,
+	"walstream between active_datamax and backup_datamax is normal");
+my $standby_walpid =
+  $node_standby->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby: $standby_walpid\n";
-ok($standby_walpid != 0, "walstream between active_datamax and standby is normal");
-my $standbydm_walpid = $node_standby_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+ok($standby_walpid != 0,
+	"walstream between active_datamax and standby is normal");
+my $standbydm_walpid =
+  $node_standby_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby_datamax: $standbydm_walpid\n";
-ok($standbydm_walpid != 0, "walstream between standby_datamax and standby is normal");
-my $standby1_walpid = $node_standby1->wait_walstreaming_establish_timeout($wait_timeout);
+ok($standbydm_walpid != 0,
+	"walstream between standby_datamax and standby is normal");
+my $standby1_walpid =
+  $node_standby1->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby1: $standby1_walpid\n";
-ok($standby1_walpid != 0, "walstream between active_datamax and standby1 is normal");
-my $standby1dm_walpid = $node_standby1_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+ok($standby1_walpid != 0,
+	"walstream between active_datamax and standby1 is normal");
+my $standby1dm_walpid =
+  $node_standby1_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby1_datamax: $standby1dm_walpid\n";
-ok($standby1dm_walpid != 0, "walstream between standby1_datamax and standby1 is normal");
+ok($standby1dm_walpid != 0,
+	"walstream between standby1_datamax and standby1 is normal");
 
 # The asynchronous nodes sit on separate branches, and a standby forwards WAL
 # before replaying it, so each one is waited for on its own.
@@ -142,15 +166,17 @@ sub wait_replayed
 # insert data in master and check whether other node received the data
 $node_master->safe_psql('postgres', 'CREATE TABLE test_table(val integer);');
 my ($newval, $commit_lsn) = polar_psql_commit_lsn($node_master,
-	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 FROM test_table RETURNING val'
+);
 my $result = $node_master->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
+	qq[SELECT 1 FROM test_table WHERE val = $newval]);
 ok($result == 1, "master insert data success");
 
 print "commit_lsn: $commit_lsn\n";
 $result = 0;
 $result = $node_active_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()");
+	"SELECT last_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()"
+);
 ok($result eq "t", "active_datamax received the wal");
 ok(wait_received($node_backup_datamax, $commit_lsn),
 	"backup_datamax received the wal");
@@ -180,8 +206,10 @@ $node_standby2->polar_init_standby_no_recovery();
 $node_standby2->polar_set_root_node($node_master);
 $node_standby2->polar_standby_build_data;
 $node_standby2->polar_standby_set_recovery($node_standby_datamax);
-$node_standby2->append_conf('postgresql.conf', "polar_enable_promote_wait_for_walreceive_done = on");
-$node_standby2->append_conf('postgresql.conf', "synchronous_standby_names='".$node_active_datamax->name."'");
+$node_standby2->append_conf('postgresql.conf',
+	"polar_enable_promote_wait_for_walreceive_done = on");
+$node_standby2->append_conf('postgresql.conf',
+	"synchronous_standby_names='" . $node_active_datamax->name . "'");
 
 $node_standby_datamax->polar_create_slot($node_standby2->name);
 $node_active_datamax->stop;
@@ -193,36 +221,50 @@ $node_active_datamax->start;
 $node_active_datamax->polar_wait_for_startup($wait_time);
 
 # check whether wal streaming is normal after promote
-$adm_walpid = $node_active_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+$adm_walpid =
+  $node_active_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of active_datamax: $adm_walpid\n";
-ok($adm_walpid != 0, "walstream between standby2 and active_datamax is normal");
-$bdm_walpid = $node_backup_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+ok($adm_walpid != 0,
+	"walstream between standby2 and active_datamax is normal");
+$bdm_walpid =
+  $node_backup_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of backup_datamax: $bdm_walpid\n";
-ok($bdm_walpid != 0, "walstream between active_datamax and backup_datamax is normal");
-$standbydm_walpid = $node_standby_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+ok($bdm_walpid != 0,
+	"walstream between active_datamax and backup_datamax is normal");
+$standbydm_walpid =
+  $node_standby_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby_datamax: $standbydm_walpid\n";
-ok($standbydm_walpid != 0, "walstream between standby_datamax and standby is normal");
-$standby1_walpid = $node_standby1->wait_walstreaming_establish_timeout($wait_timeout);
+ok($standbydm_walpid != 0,
+	"walstream between standby_datamax and standby is normal");
+$standby1_walpid =
+  $node_standby1->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby1: $standby1_walpid\n";
-ok($standby1_walpid != 0, "walstream between standby_datamax and standby1 is normal");
-$standby1dm_walpid = $node_standby1_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+ok($standby1_walpid != 0,
+	"walstream between standby_datamax and standby1 is normal");
+$standby1dm_walpid =
+  $node_standby1_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby1_datamax: $standby1dm_walpid\n";
-ok($standby1dm_walpid != 0, "walstream between standby1_datamax and standby1 is normal");
-my $standby2_walpid = $node_standby2->wait_walstreaming_establish_timeout($wait_timeout);
+ok($standby1dm_walpid != 0,
+	"walstream between standby1_datamax and standby1 is normal");
+my $standby2_walpid =
+  $node_standby2->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby2: $standby2_walpid\n";
-ok($standby1_walpid != 0, "walstream between standby_datamax and standby2 is normal");
+ok($standby1_walpid != 0,
+	"walstream between standby_datamax and standby2 is normal");
 
 # insert data in new master and check whether other node received the data
 ($newval, $commit_lsn) = polar_psql_commit_lsn($node_standby,
-	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 FROM test_table RETURNING val'
+);
 $result = $node_standby->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
+	qq[SELECT 1 FROM test_table WHERE val = $newval]);
 ok($result == 1, "new master insert data success");
 
 print "commit_lsn: $commit_lsn\n";
 $result = 0;
 $result = $node_standby_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()");
+	"SELECT last_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()"
+);
 ok($result eq "t", "standby_datamax received the wal");
 
 ok(wait_received($node_active_datamax, $commit_lsn),
@@ -238,9 +280,10 @@ ok(wait_replayed($node_standby2, $newval), "standby2 replayed the data");
 # stop standby1 and insert data in master
 $node_standby1->stop;
 my $val_before_promote = $node_standby->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+);
 $result = $node_standby->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_before_promote]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_before_promote]);
 print "new master insert data result: $result\n";
 ok($result == 1, "new master insert data success");
 
@@ -253,43 +296,48 @@ $node_standby_datamax->stop;
 # check whether standby has received all data before promote
 $result = 0;
 $result = $node_standby2->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_before_promote]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_before_promote]);
 print "standby2 select result before promote: $result\n";
 ok($result == 1, "standby2 received all data before promote");
 
 # insert data in new master node
 $result = 0;
 my $val_after_promote = $node_standby2->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+);
 $result = $node_standby2->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_after_promote]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_after_promote]);
 $insert_lsn = $node_standby2->lsn('insert');
 print "standby2 insert data result after promote: $result\n";
 ok($result == 1, "standby2 insert data success after promote");
 
-# start standby1 and check whether it received data inserted before/after promote in master 
+# start standby1 and check whether it received data inserted before/after promote in master
 $node_standby1->polar_standby_set_recovery($node_active_datamax);
 $node_standby1->start;
-$node_standby1->polar_wait_for_startup($wait_time); 
+$node_standby1->polar_wait_for_startup($wait_time);
 
 # check whether wal streaming is normal after promote
-$standby1_walpid = $node_standby1->wait_walstreaming_establish_timeout($wait_timeout);
+$standby1_walpid =
+  $node_standby1->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby1: $standby1_walpid\n";
-ok($standby1_walpid != 0, "walstream between active_datamax and standby1 is normal");
-$standby1dm_walpid = $node_standby1_datamax->wait_walstreaming_establish_timeout($wait_timeout);
+ok($standby1_walpid != 0,
+	"walstream between active_datamax and standby1 is normal");
+$standby1dm_walpid =
+  $node_standby1_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 print "walreceiver pid of standby1_datamax: $standby1dm_walpid\n";
-ok($standby1dm_walpid != 0, "walstream between standby1_datamax and standby1 is normal");
+ok($standby1dm_walpid != 0,
+	"walstream between standby1_datamax and standby1 is normal");
 
 # check whether standby has received the data inserted before/after promote in master
 $node_active_datamax->wait_for_catchup($node_standby1, 'replay', $insert_lsn);
 $result = 0;
 $result = $node_standby1->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_before_promote]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_before_promote]);
 print "standby1 select val_before_promote result: $result\n";
 ok($result == 1, "standby1 received data inserted before promote");
 $result = 0;
 $result = $node_standby1->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_after_promote]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_after_promote]);
 print "standby1 select val_after_promote result: $result\n";
 ok($result == 1, "standby1 received data inserted after promote");
 

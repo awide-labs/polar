@@ -24,7 +24,8 @@ use Test::More tests => 1;
 my $node_master = PostgreSQL::Test::Cluster->new('master');
 $node_master->polar_init_primary();
 my $primary_system_identifier = $node_master->polar_get_system_identifier;
-$node_master->append_conf('postgresql.conf', "polar_wal_pipeline_enable = false");
+$node_master->append_conf('postgresql.conf',
+	"polar_wal_pipeline_enable = false");
 $node_master->append_conf('postgresql.conf', "polar_logindex_mem_size = 0");
 
 # datamax
@@ -82,7 +83,8 @@ sleep 5;
 # Snapshot what is already archived; anything completed before now (including a
 # possible startup burst on the buggy code) is excluded from the assertion.
 my %archived_before = map { $_ => 1 } archived_segments($archive_dir);
-note("archived before steady-state burst: " . join(',', sort keys %archived_before));
+note("archived before steady-state burst: "
+	  . join(',', sort keys %archived_before));
 
 # Complete several fresh WAL segments AFTER settling.
 $node_master->safe_psql('postgres', 'CREATE TABLE t_archive_always(i int);');
@@ -96,8 +98,11 @@ my $insert_lsn = $node_master->lsn('insert');
 
 # Make sure the datamax has received/flushed the freshly completed segments
 # before we start timing the archive poll.
-$node_master->wait_for_catchup($node_datamax, 'flush',
-	$insert_lsn, timeout => 60, return_failed => 1);
+$node_master->wait_for_catchup(
+	$node_datamax, 'flush',
+	$insert_lsn,
+	timeout => 60,
+	return_failed => 1);
 
 # A brand-new segment (completed after the settle window) must get archived.
 my $got_new_segment = 0;
