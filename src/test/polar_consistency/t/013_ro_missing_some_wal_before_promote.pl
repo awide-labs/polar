@@ -70,6 +70,11 @@ print "attach fault inject: $result\n";
 my $pid = $node_replica->find_child('startup');
 BAIL_OUT('startup process is gone!') if $pid eq 0;
 
+# The startup process PANICs on promote below. A core dump of its shared
+# memory can take over a minute on a loaded machine, so disable it.
+system('prlimit', '--pid', $pid, '--core=0') == 0
+  or note "could not disable core dumps for startup process $pid";
+
 my ($time, $out, $err);
 for ($time = 0; $time < 60; $time = $time + 1)
 {
