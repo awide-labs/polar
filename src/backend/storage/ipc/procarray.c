@@ -65,7 +65,11 @@
 #include "storage/procarray.h"
 #include "utils/acl.h"
 #include "utils/backend_status.h"
+
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
 #include "utils/builtins.h"
+#include "utils/faultinjector.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -4690,6 +4694,89 @@ CountUserBackends(Oid roleid)
 	return count;
 }
 
+/* A pooled backend between sessions serves no client */
+static inline bool
+polar_is_idle_pooled_backend(PGPROC *proc)
+{
+	return proc->polar_is_pooled_backend &&
+		proc->polar_shared_session == NULL &&
+		!proc->polar_is_backend_dedicated;
+}
+
+/*
+ * Stops a backend from taking a new session, which a pooled one would do
+ * without the database lock, even before its dispatcher has marked it.
+ * True if it is a pooled backend that serves no session, so it never will.
+ * With idle_only, one that serves a session is left as it is.
+ */
+static bool
+polar_close_backend(PGPROC *proc, bool idle_only)
+{
+	bool		idle;
+
+	SpinLockAcquire(&proc->polar_np_lock);
+	idle = polar_is_idle_pooled_backend(proc);
+	if (idle || !idle_only)
+		proc->polar_is_backend_closing = true;
+	SpinLockRelease(&proc->polar_np_lock);
+
+	return idle;
+}
+
+/*
+ * Every backend of the database but this one, under ProcArrayLock so that
+ * none joins or leaves the array meanwhile.
+ */
+static void
+polar_mark_db_backends(Oid databaseId, bool closing)
+{
+	ProcArrayStruct *arrayP = procArray;
+	int			i;
+
+	LWLockAcquire(ProcArrayLock, LW_SHARED);
+
+	for (i = 0; i < arrayP->numProcs; i++)
+	{
+		PGPROC	   *proc = &allProcs[arrayP->pgprocnos[i]];
+
+		if (proc->databaseId != databaseId || proc == MyProc ||
+			proc->pid == 0)
+			continue;
+		SpinLockAcquire(&proc->polar_np_lock);
+		proc->polar_is_backend_closing = closing;
+		SpinLockRelease(&proc->polar_np_lock);
+	}
+
+	LWLockRelease(ProcArrayLock);
+}
+
+/*
+ * DROP DATABASE ... WITH (FORCE) calls this as soon as it holds the database
+ * lock.  From then on a session can start in the database only on a new
+ * backend, which waits for the lock, so TerminateOtherDBBackends() sees
+ * every session there is: a marked pooled backend takes no session, and its
+ * dispatcher drops it after the one it serves, or at once if a client is
+ * given to it.  Nothing is terminated here.  polar_reopen_db_backends()
+ * takes the marks back if the command fails or dies after them, so a FORCE
+ * that fails leaves the pool as it found it, but for a backend a client was
+ * given to meanwhile.
+ */
+void
+polar_close_db_backends(Oid databaseId)
+{
+	polar_mark_db_backends(databaseId, true);
+}
+
+/*
+ * Takes the marks of polar_close_db_backends() back, for a FORCE that fails
+ * or dies after setting them.
+ */
+void
+polar_reopen_db_backends(Oid databaseId)
+{
+	polar_mark_db_backends(databaseId, false);
+}
+
 /*
  * CountOtherDBBackends -- check for other backends running in the given DB
  *
@@ -4703,6 +4790,10 @@ CountUserBackends(Oid roleid)
  * Returns true if there are (still) other backends in the DB, false if not.
  * Also, *nbackends and *nprepared are set to the number of other backends
  * and prepared transactions in the DB, respectively.
+ *
+ * With Native Pooler, *nbackends counts sessions, including idle ones, which
+ * run on no backend.  Pooled backends between sessions are marked closing
+ * and sent SIGTERM once nothing else is in the DB.
  *
  * This function is used to interlock DROP DATABASE and related commands
  * against there being any active backends in the target DB --- dropping the
@@ -4726,6 +4817,8 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 	for (tries = 0; tries < 50; tries++)
 	{
 		int			nautovacs = 0;
+		Bitmapset  *bound = NULL;
+		Bitmapset  *sessions;
 		bool		found = false;
 		int			index;
 
@@ -4750,9 +4843,17 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 
 			if (proc->pid == 0)
 				(*nprepared)++;
-			else
+			/* an idle pooled backend is not counted: terminated below */
+			else if (!polar_is_idle_pooled_backend(proc))
 			{
+				PolarSessionContext *session = proc->polar_shared_session;
+
 				(*nbackends)++;
+
+				/* Counted with its backend */
+				if (session != NULL)
+					bound = bms_add_member(bound, session->id);
+
 				if ((statusFlags & PROC_IS_AUTOVACUUM) &&
 					nautovacs < MAXAUTOVACPIDS)
 					autovac_pids[nautovacs++] = proc->pid;
@@ -4760,6 +4861,21 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 		}
 
 		LWLockRelease(ProcArrayLock);
+
+		/*
+		 * The sessions on no backend.  One whose backend died running it is
+		 * in neither scan, but stays bound to that backend until the
+		 * dispatcher closes its client.
+		 */
+		sessions = bms_del_members(polar_pgstat_get_db_sessions(databaseId),
+								   bound);
+		if (!bms_is_empty(sessions))
+		{
+			found = true;
+			*nbackends += bms_num_members(sessions);
+		}
+		bms_free(sessions);
+		bms_free(bound);
 
 		if (!found)
 			return false;		/* no conflicting backends, so done */
@@ -4772,6 +4888,41 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
 		 */
 		for (index = 0; index < nautovacs; index++)
 			(void) kill(autovac_pids[index], SIGTERM);	/* ignore any error */
+
+		/*
+		 * Terminate idle pooled backends only once nothing else is in the
+		 * database: until then the check fails anyway.  Each is marked
+		 * closing under the lock the dispatcher binds under, so none takes a
+		 * session after the mark, and one given a session since the scan is
+		 * left for the next scan to count.  A new backend waits for the
+		 * database lock instead, and after TEMPLATE or SET TABLESPACE gets
+		 * in.
+		 */
+		if (*nbackends == 0 && *nprepared == 0)
+		{
+			int			idle_pooled_pids[MAXAUTOVACPIDS];
+			int			nidlepooled = 0;
+
+			SIMPLE_FAULT_INJECTOR("polar_np_db_idle_pooled_only");
+
+			LWLockAcquire(ProcArrayLock, LW_SHARED);
+			for (index = 0; index < arrayP->numProcs; index++)
+			{
+				PGPROC	   *proc = &allProcs[arrayP->pgprocnos[index]];
+
+				if (proc->databaseId != databaseId || proc == MyProc ||
+					proc->pid == 0 || nidlepooled >= MAXAUTOVACPIDS)
+					continue;
+				if (polar_close_backend(proc, true))
+					idle_pooled_pids[nidlepooled++] = proc->pid;
+			}
+			LWLockRelease(ProcArrayLock);
+
+			/* reported if they outlive the wait */
+			*nbackends = nidlepooled;
+			for (index = 0; index < nidlepooled; index++)
+				(void) polar_np_kill(idle_pooled_pids[index], SIGTERM); /* ignore any error */
+		}
 
 		/* sleep, then try again */
 		pg_usleep(100 * 1000L); /* 100ms */
@@ -4790,14 +4941,25 @@ CountOtherDBBackends(Oid databaseId, int *nbackends, int *nprepared)
  *
  * If the target database has a prepared transaction or permissions checks
  * fail for a connection, this fails without terminating anything.
+ *
+ * The caller has run polar_close_db_backends(), so a pooled backend that
+ * serves no session never will.  It needs no check, no client being on it,
+ * and is terminated with the rest once the checks have passed.
  */
 void
 TerminateOtherDBBackends(Oid databaseId)
 {
 	ProcArrayStruct *arrayP = procArray;
 	List	   *pids = NIL;
+	List	   *idle_pids = NIL;
 	int			nprepared = 0;
 	int			i;
+
+	Bitmapset  *sessions;
+	List	   *session_pids = NIL;
+	List	   *session_keys = NIL;
+	ListCell   *lc_pid;
+	ListCell   *lc_key;
 
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
 
@@ -4810,6 +4972,12 @@ TerminateOtherDBBackends(Oid databaseId)
 			continue;
 		if (proc == MyProc)
 			continue;
+
+		if (polar_is_idle_pooled_backend(proc))
+		{
+			idle_pids = lappend_int(idle_pids, proc->pid);
+			continue;
+		}
 
 		if (proc->pid != 0)
 			pids = lappend_int(pids, proc->pid);
@@ -4828,6 +4996,45 @@ TerminateOtherDBBackends(Oid databaseId)
 								  "There are %d prepared transactions using the database.",
 								  nprepared,
 								  nprepared)));
+
+	/*
+	 * Each session is signalled wherever it runs, as pg_terminate_backend()
+	 * does, after the same checks as a process.  One on a backend in the scan
+	 * above may have left it since.
+	 */
+	sessions = polar_pgstat_get_db_sessions(databaseId);
+	i = -1;
+	while ((i = bms_next_member(sessions, i)) >= 0)
+	{
+		int			pid = POLAR_MAX_PROCESS_COUNT + i;
+		Oid			roleId;
+		int			cancelKey;
+
+		SIMPLE_FAULT_INJECTOR("polar_np_db_session_found");
+
+		if (!polar_get_session_roleid(pid, &roleId, &cancelKey))
+			continue;
+
+		/* a slot reused since the scan gives another session's role and key */
+		if (!polar_pgstat_session_in_db(i, databaseId))
+			continue;
+
+		if (superuser_arg(roleId) && !superuser())
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("must be a superuser to terminate superuser process")));
+
+		if (!has_privs_of_role(GetUserId(), roleId) &&
+			!has_privs_of_role(GetUserId(), ROLE_PG_SIGNAL_BACKEND))
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("must be a member of the role whose process is being terminated or member of pg_signal_backend")));
+
+		session_pids = lappend_int(session_pids, pid);
+		session_keys = lappend_int(session_keys, cancelKey);
+	}
+
+	SIMPLE_FAULT_INJECTOR("polar_np_db_sessions_listed");
 
 	if (pids)
 	{
@@ -4897,6 +5104,17 @@ TerminateOtherDBBackends(Oid databaseId)
 			}
 		}
 	}
+
+	/* The key fails a session that took a slot since */
+	forboth(lc_pid, session_pids, lc_key, session_keys)
+	{
+		int			cancelKey = lfirst_int(lc_key);
+
+		(void) polar_send_signal(lfirst_int(lc_pid), &cancelKey, SIGTERM);
+	}
+
+	foreach(lc_pid, idle_pids)
+		(void) polar_np_kill(lfirst_int(lc_pid), SIGTERM);	/* ignore any error */
 }
 
 /*

@@ -204,6 +204,9 @@ static const char *const BuiltinTrancheNames[] = {
 	[LWTRANCHE_XLOG_BUFFER_CONTENT] = "xlog_buffer_content",
 	[LWTRANCHE_CSNLOG_BUFFERS] = "csnlog_buffers",
 	[LWTRANCHE_POLAR_CSNLOG_LOCAL_CACHE] = "csnlog_local_cache",
+	[LWTRANCHE_POLAR_NP_DISPATCHER_INVAL_BUFFER] = "polar_np_dispatcher_inval_buffer",
+	[LWTRANCHE_POLAR_NP_DB_ROLE_SETTING] = "polar_np_db_role_setting",
+	[LWTRANCHE_POLAR_NP_SESSION_CONTEXT] = "polar_np_session_context",
 	/* POLAR end */
 };
 

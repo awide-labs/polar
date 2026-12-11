@@ -23,13 +23,14 @@ use strict;
 use warnings;
 use PostgreSQL::Test::Cluster;
 use Test::More;
-use Time::HiRes qw(gettimeofday);
 
 # init primary
 my $node_primary = PostgreSQL::Test::Cluster->new('primary');
 $node_primary->polar_init_primary;
 $node_primary->append_conf('postgresql.conf',
 	'polar_enable_rel_size_cache = on');
+# RSC counters are global, keep background lookups out of them
+$node_primary->append_conf('postgresql.conf', 'autovacuum = off');
 $node_primary->append_conf('postgresql.conf',
 	'polar_rsc_shared_relations = 16384');
 
@@ -89,83 +90,71 @@ $node_primary->safe_psql(
 	CREATE MATERIALIZED VIEW test_matview AS SELECT oid FROM pg_class;
 ));
 
+$node_primary->safe_psql('postgres', 'CREATE EXTENSION polar_monitor;');
+
 $node_primary->wait_for_catchup($node_replica);
 $node_primary->wait_for_catchup($node_standby);
 
-my $round = 50000;
-my $time_slow;
-my $time_fast;
-my $size_slow;
-my $size_fast;
-
-$time_slow = gettimeofday();
-$size_slow = $node_primary->safe_psql(
+#
+# Each call to the size functions looks up RSC once per fork it serves from
+# the cache, on every node at least the main fork of each relation with
+# storage. Planning and catalog access add a few lookups per query, not per
+# round, so $round only has to be well above them.
+#
+my $round = 1000;
+my $nrels = $node_primary->safe_psql(
 	'postgres', qq(
-		SET polar_rsc_optimize_rel_size_udf TO off;
-		SELECT SUM(pg_total_relation_size(oid)) FROM pg_class, generate_series(1, $round) WHERE relname LIKE 'test%'
+	SELECT count(*) FROM pg_class
+	WHERE relname LIKE 'test%' AND relkind IN ('r', 'i', 'S', 't', 'm')
 ));
-$time_slow = gettimeofday() - $time_slow;
 
-$time_fast = gettimeofday();
-$size_fast = $node_primary->safe_psql(
-	'postgres', qq(
-		SET polar_rsc_optimize_rel_size_udf TO on;
-		SELECT SUM(pg_total_relation_size(oid)) FROM pg_class, generate_series(1, $round) WHERE relname LIKE 'test%'
-));
-$time_fast = gettimeofday() - $time_fast;
+sub rsc_lookups
+{
+	my ($node) = @_;
 
-ok( $time_fast < $time_slow,
-	"pg_total_relation_size (primary) with RSC uses: $time_fast; without RSC uses: $time_slow."
-);
-ok( $size_fast == $size_slow,
-	"pg_total_relation_size (primary) w/wo RSC is the same: $size_fast/$size_slow."
-);
+	return $node->safe_psql(
+		'postgres', qq(
+		SELECT nblocks_pointer_hit + nblocks_mapping_hit + nblocks_mapping_miss
+		FROM polar_rsc_stat_counters()
+	));
+}
 
-$time_slow = gettimeofday();
-$size_slow = $node_replica->safe_psql(
-	'postgres', qq(
-		SET polar_rsc_optimize_rel_size_udf TO off;
-		SELECT SUM(pg_total_relation_size(oid)) FROM pg_class, generate_series(1, $round) WHERE relname LIKE 'test%'
-));
-$time_slow = gettimeofday() - $time_slow;
+# Return SUM($func) over $round repetitions and the RSC lookups it made. The
+# relations are unnested from an array, so no heap rescan per round can look
+# up RSC whatever the join order.
+sub sum_and_lookups
+{
+	my ($node, $optimize, $func) = @_;
+	my $before = rsc_lookups($node);
+	my $size = $node->safe_psql(
+		'postgres', qq(
+		SET polar_rsc_optimize_rel_size_udf TO $optimize;
+		SELECT SUM($func)
+		FROM unnest(ARRAY(SELECT oid FROM pg_class WHERE relname LIKE 'test%')) AS t(oid),
+			generate_series(1, $round)
+	));
 
-$time_fast = gettimeofday();
-$size_fast = $node_replica->safe_psql(
-	'postgres', qq(
-		SET polar_rsc_optimize_rel_size_udf TO on;
-		SELECT SUM(pg_total_relation_size(oid)) FROM pg_class, generate_series(1, $round) WHERE relname LIKE 'test%'
-));
-$time_fast = gettimeofday() - $time_fast;
+	return ($size, rsc_lookups($node) - $before);
+}
 
-ok( $time_fast < $time_slow,
-	"pg_total_relation_size (replica) with RSC uses: $time_fast; without RSC uses: $time_slow."
-);
-ok( $size_fast == $size_slow,
-	"pg_total_relation_size (replica) w/wo RSC is the same: $size_fast/$size_slow."
-);
+foreach my $node ($node_primary, $node_replica, $node_standby)
+{
+	my $name = $node->name;
+	my ($size_slow, $lookups_slow) =
+	  sum_and_lookups($node, 'off', 'pg_total_relation_size(oid)');
+	my ($size_fast, $lookups_fast) =
+	  sum_and_lookups($node, 'on', 'pg_total_relation_size(oid)');
 
-$time_slow = gettimeofday();
-$size_slow = $node_standby->safe_psql(
-	'postgres', qq(
-		SET polar_rsc_optimize_rel_size_udf TO off;
-		SELECT SUM(pg_total_relation_size(oid)) FROM pg_class, generate_series(1, $round) WHERE relname LIKE 'test%'
-));
-$time_slow = gettimeofday() - $time_slow;
-
-$time_fast = gettimeofday();
-$size_fast = $node_standby->safe_psql(
-	'postgres', qq(
-		SET polar_rsc_optimize_rel_size_udf TO on;
-		SELECT SUM(pg_total_relation_size(oid)) FROM pg_class, generate_series(1, $round) WHERE relname LIKE 'test%'
-));
-$time_fast = gettimeofday() - $time_fast;
-
-ok( $time_fast < $time_slow,
-	"pg_total_relation_size (standby) with RSC uses: $time_fast; without RSC uses: $time_slow."
-);
-ok( $size_fast == $size_slow,
-	"pg_total_relation_size (standby) w/wo RSC is the same: $size_fast/$size_slow."
-);
+	ok($size_fast == $size_slow,
+		"pg_total_relation_size ($name) w/wo RSC is the same: $size_fast/$size_slow."
+	);
+	ok($lookups_slow < $round,
+		"pg_total_relation_size ($name) without RSC does not use it: $lookups_slow lookups."
+	);
+	ok($lookups_fast >= $round * $nrels,
+		"pg_total_relation_size ($name) with RSC uses it: $lookups_fast lookups, expected at least $round * $nrels."
+	);
+}
 
 $node_primary->stop('fast');
 $node_replica->stop('fast');

@@ -34,6 +34,8 @@
 
 #include "storage/pg_shmem.h"
 
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
 
 /*
  * This flag is set during proc_exit() to change ereport()'s behavior,
@@ -161,6 +163,13 @@ proc_exit(int code)
 	/* Clean up everything that must be cleaned up */
 	proc_exit_prepare(code);
 
+	/* POLAR: Native Pooler - mark session exit */
+	if (IS_POLAR_SESSION_SHARED())
+	{
+		pg_atomic_write_u32(&polar_session()->is_shared_backend_exit, 1);
+	}
+	/* POLAR end */
+
 #ifdef PROFILE_PID_DIR
 	{
 		/*
@@ -286,6 +295,12 @@ shmem_exit(int code)
 	 * to acquire new locks.
 	 */
 	LWLockReleaseAll();
+
+	/*
+	 * Likewise a session's switch lock, which others would spin on while the
+	 * callbacks run.
+	 */
+	polar_release_switch_lock();
 
 	/*
 	 * Call before_shmem_exit callbacks.

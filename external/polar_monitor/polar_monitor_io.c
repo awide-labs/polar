@@ -169,10 +169,18 @@ polar_stat_process(PG_FUNCTION_ARGS)
 		}
 		beentry = &local_beentry->backendStatus;
 
-		values[0] = Int32GetDatum(beentry->st_procpid);
-		values[19] = UInt64GetDatum(beentry->st_query_id);
+		/*
+		 * Rows are processes.  A backend shows the session it is running, so
+		 * polar_stat_activity joins the two.
+		 */
+		if (polar_is_session_id(beentry->st_procpid))
+			continue;
 
 		proc = BackendPidGetProc(beentry->st_procpid);
+
+		values[0] = Int32GetDatum(proc ? proc->polar_session_pid :
+								  beentry->st_procpid);
+		values[19] = UInt64GetDatum(beentry->st_query_id);
 
 		if (beentry->st_backendType != B_BACKEND)
 		{

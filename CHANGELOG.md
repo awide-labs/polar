@@ -6,11 +6,67 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [17.12.4] - 2026-12-11
+
+### Added
+
+- Add Native Pooler, a connection pool built into the server: many client
+  connections share a small pool of backends. Disabled by default (XCOM-274)
+- Add the `unflushed` counter to the `polar_stat_proxy_info` view in
+  `polar_monitor`: the number of statements whose WAL was not immediately
+  flushed to storage, so the proxy kept the next query on the primary
+  for a while. These statements remain included in the general `splittable`
+  count (XCOM-278)
+
+### Changed
+
+- **BREAKING** `polar_resource_manager` is no longer loaded by default, so
+  backends are no longer terminated when the instance nears its cgroup
+  memory limit. To keep that, add `polar_resource_manager` to
+  `shared_preload_libraries` (XCOM-275).
+- **BREAKING** `pg_cron` is no longer loaded by default. To use the job
+  scheduler, add `pg_cron` to `shared_preload_libraries`; otherwise
+  `CREATE EXTENSION pg_cron` fails and existing jobs do not run
+  (XCOM-275).
+
 ### Fixed
 
+- Fixed possibly wrong data returned by multi-block reads on PolarFS when
+  the read ended before the requested length (XCOM-277)
+- Fixed a fast shutdown of a shared-storage primary hanging until the
+  replicas disconnected when an online checkpoint was still waiting for
+  them. WAL written after the checkpoint started, by a transaction the
+  shutdown terminated or by a replication=database session, was never
+  flushed, so the replicas could not replay it (XCOM-273)
+- Fixed `pg_ctl promote` of a shared-storage replica reporting
+  completion too early (XCOM-273)
+- Fixed a crash of a standby with parallel replay when a session read a
+  page while that page's WAL was applied (XCOM-273)
 - Fixed a startup process crash on read-only replicas with
   polar_enable_ro_resolve_conflict enabled that could occur
   when GIS data was inserted or deleted (XCOM-255)
+- Fixed `pg_ctl stop` hanging when a smart or fast shutdown was
+  requested while the server was restarting after a process crash
+  (XCOM-273)
+- Fixed a recovery failure that could prevent a standby from restarting after a
+  table's visibility map was truncated. During WAL replay, the standby could
+  report `PANIC: WAL contains references to invalid pages` for a page the
+  truncation had already removed (XCOM-273)
+
+### Performance
+
+- Reduced WALWrite lock waits under heavy write load with
+  `polar_wal_pipeline_enable = on`, especially with small wal_buffers (XCOM-273)
+- Reduced latency of multi-block reads and writes on PolarFS (XCOM-277)
+- `polar_resource_manager` no longer reads the `/proc/<pid>/stat` file of
+  every process twice a second when `pfsdaemon` is not running, and does
+  nothing when the cgroup has no memory limit. Before, with many processes
+  on the host this took noticeable CPU time, and in parallel test runs
+  about a third of the busy CPU (XCOM-275)
+- Reduced lock manager contention for queries that lock many relations,
+  such as joins over many tables or queries on partitioned tables with
+  many partitions or indexes. If you still see `LockManager` waits,
+  increase `max_locks_per_transaction` (requires a restart) (XCOM-276)
 
 ## [17.12.3] - 2026-12-04
 
@@ -453,7 +509,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   partitions (currently 64), with each partition having its own lock, control
   structure and statistics (XCOM-38)
 
-[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.3..POLARDB_17_STABLE
+[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.4..POLARDB_17_STABLE
+[17.12.4]: https://github.com/awide-labs/polar/compare/v17.12.3..v17.12.4
 [17.12.3]: https://github.com/awide-labs/polar/compare/v17.12.2..v17.12.3
 [17.12.2]: https://github.com/awide-labs/polar/compare/v17.12.1..v17.12.2
 [17.12.1]: https://github.com/awide-labs/polar/compare/v17.12.0..v17.12.1

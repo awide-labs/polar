@@ -62,10 +62,13 @@
 
 #include "access/polar_csnlog.h"
 #include "access/polar_logindex_redo.h"
+#include "catalog/namespace.h"
 #include "common/file_perm.h"
 #include "postmaster/polar_async_lock_replay.h"
+#include "postmaster/polar_dispatcher.h"
 #include "postmaster/polar_parallel_bgwriter.h"
 #include "storage/polar_io_stat.h"
+#include "storage/polar_memutils.h"
 #include "storage/polar_rsc.h"
 #include "storage/polar_xlogbuf.h"
 /* POLAR end */
@@ -217,6 +220,15 @@ CalculateShmemSize(int *num_semaphores)
 	/* include additional requested shmem from preload libraries */
 	size = add_size(size, total_addin_request);
 
+	/* POLAR: Native Pooler */
+	size = add_size(size, polar_shm_aset_ctl_size());
+	size = add_size(size, polar_np_shared_memory_shmem_size());
+	size = add_size(size, polar_np_db_role_setting_shmem_size());
+	size = add_size(size, polar_np_dispatcher_shmem_size());
+	size = add_size(size, polar_np_session_context_shmem_size());
+	size = add_size(size, polar_np_path_generation_shmem_size());
+	/* POLAR end */
+
 	/*
 	 * NOTE NOTE NOTE: DO NOT ADD YOUR ADD_SIZE FUNCTION BELOW ME !!!
 	 *
@@ -332,6 +344,12 @@ AttachSharedMemoryStructs(void)
 	/* InitProcess must've been called already */
 	Assert(MyProc != NULL);
 	Assert(IsUnderPostmaster);
+
+	/*
+	 * In EXEC_BACKEND mode, backends don't inherit the number of fast-path
+	 * groups we calculated before setting the shmem up, so recalculate it.
+	 */
+	InitializeFastPathLocks();
 
 	CreateOrAttachShmemStructs();
 
@@ -547,6 +565,15 @@ CreateOrAttachShmemStructs(void)
 	InjectionPointShmemInit();
 	polar_feature_shmem_init();
 	polar_write_combine_stat_shmem_init();
+
+	/* POLAR: Native Pooler */
+	polar_shm_aset_ctl_init();
+	polar_np_shared_memory_shmem_init();
+	polar_np_db_role_setting_shmem_init();
+	polar_np_dispatcher_shmem_init();
+	polar_np_session_context_shmem_init();
+	polar_np_path_generation_shmem_init();
+	/* POLAR end */
 }
 
 /*

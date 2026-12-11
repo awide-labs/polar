@@ -154,6 +154,20 @@ pg_log_backend_memory_contexts(PG_FUNCTION_ARGS)
 	if (POLAR_IS_PROXY_SID(pid))
 		pid = polar_proxy_get_pid(pid, 0, false);
 
+	/* A session's memory is in the backend running it */
+	if (polar_is_session_id(pid) && polar_session_exists(pid))
+	{
+		int			backend_pid = polar_get_session_backend_pid(pid);
+
+		if (backend_pid == 0)
+		{
+			ereport(WARNING,
+					(errmsg("PID %d is a session that no backend is running", pid)));
+			PG_RETURN_BOOL(false);
+		}
+		pid = backend_pid;
+	}
+
 	/*
 	 * See if the process with given pid is a backend or an auxiliary process.
 	 */

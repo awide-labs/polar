@@ -44,6 +44,9 @@ extern void assign_checkpoint_completion_target(double newval, void *extra);
 extern bool check_client_connection_check_interval(int *newval, void **extra,
 												   GucSource source);
 extern bool check_client_encoding(char **newval, void **extra, GucSource source);
+extern bool polar_check_client_encoding_again(const char *newval, void **extra,
+											  Oid to_server_proc,
+											  Oid to_client_proc);
 extern void assign_client_encoding(const char *newval, void *extra);
 extern bool check_cluster_name(char **newval, void **extra, GucSource source);
 extern bool check_commit_ts_buffers(int *newval, void **extra,
@@ -191,5 +194,14 @@ extern void polar_assign_max_standby_streaming_delay(int newval, void *extra);
 extern bool polar_check_max_replica_archive_delay(int *newval, void **extra, GucSource source);
 extern bool polar_check_max_replica_streaming_delay(int *newval, void **extra, GucSource source);
 extern bool polar_check_xact_split_wait_lsn(char **newval, void **extra, GucSource source);
+
+/* POLAR: Native Pooler */
+extern bool polar_check_dedicated_names(char **newval, void **extra, GucSource source);
+extern void polar_assign_dedicated_guc_names(const char *newval, void *extra);
+extern void polar_assign_dedicated_extension_names(const char *newval, void *extra);
+extern void polar_assign_dedicated_dbuser_names(const char *newval, void *extra);
+extern void polar_assign_native_pooler_enable(bool newval, void *extra);
+extern bool check_polar_np_shared_memory_size(int *newval, void **extra,
+											  GucSource source);
 
 #endif							/* GUC_HOOKS_H */

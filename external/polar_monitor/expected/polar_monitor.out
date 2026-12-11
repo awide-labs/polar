@@ -200,11 +200,23 @@ select polar_used_logindex_fullpage_snapshot_mem_tbl_size() >= 0 As result;
  t
 (1 row)
 
-select count(*) >= 0 AS result from polar_stat_proxy_info;
- result 
---------
- t
-(1 row)
+select reason from polar_stat_proxy_info order by reason;
+     reason      
+-----------------
+ autoxact
+ combocid
+ createenum
+ disablesplit
+ error
+ lock
+ readafterwrite
+ readbeforewrite
+ readimplicit
+ splittable
+ total
+ unflushed
+ unsplittable
+(13 rows)
 
 select polar_stat_reset_proxy_info();
  polar_stat_reset_proxy_info 
@@ -249,6 +261,24 @@ select count(*) = 26 AS result from polar_stat_proxy_lsn_wait();
  result 
 --------
  t
+(1 row)
+
+select count(*) >= 0 from polar_stat_session where backend_type='client backend';
+ ?column? 
+----------
+ t
+(1 row)
+
+select count(*) >= 0 from polar_stat_dispatcher;
+ ?column? 
+----------
+ t
+(1 row)
+
+select polar_dispatcher_pid() - polar_dispatcher_pid(), polar_session_backend_pid() - polar_session_backend_pid(), pg_backend_pid() - pg_backend_pid();
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+        0 |        0 |        0
 (1 row)
 
 --cleanup

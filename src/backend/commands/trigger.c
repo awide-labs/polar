@@ -45,6 +45,7 @@
 #include "pgstat.h"
 #include "rewrite/rewriteManip.h"
 #include "storage/lmgr.h"
+#include "storage/polar_session_context.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -6721,7 +6722,7 @@ assign_session_replication_role(int newval, void *extra)
 	 * Must flush the plan cache when changing replication role; but don't
 	 * flush unnecessarily.
 	 */
-	if (SessionReplicationRole != newval)
+	if (!POLAR_NATIVE_POOLER_RUNNING() && SessionReplicationRole != newval)
 		ResetPlanCache();
 }
 

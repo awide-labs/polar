@@ -81,21 +81,20 @@ sysseek($fh, $page_offset, 0) or die "sysseek failed: $!";
 sysread($fh, $second_block_content, $block_size) or die "sysread failed: $!";
 # write some error data into the second block
 sysseek($fh, $page_offset + $block_size / 2, 0) or die "sysseek failed: $!";
-my $zero_str = 'A';
-my $error_block = $zero_str * $block_size / 2;
+my $error_block = 'A' x ($block_size / 2);
 syswrite($fh, $error_block) or die "syswrite failed: $!";
 close $fh;
 print "succ to corrupt the target relation file.\n";
 
-# access the target block in ro
-my $timed_out = 0;
-$node_replica->psql(
-	'postgres', 'select count(*) from t1;',
-	on_error_stop => 0,
-	on_error_die => 0,
-	timeout => 5,
-	timed_out => \$timed_out);
-ok($timed_out eq 1, "RO query timed out!");
+# access the target block in ro, it keeps repeat reading the corrupted block
+my $log_offset = -s $node_replica->logfile;
+my $ro_session = $node_replica->background_psql('postgres');
+$ro_session->query_until(qr/start/, "\\echo start\nselect count(*) from t1;\n");
+
+# one WARNING is logged per 100 repeat reads, wait for the second one
+$node_replica->wait_for_log(qr/100 times to repeat read blocks of relation/,
+	$log_offset);
+ok(1, "RO query is repeat reading the corrupted block");
 
 # restore the second block
 open $fh, '+<', "$rel_file_path" or die "open($rel_file_path) failed: $!";
@@ -104,6 +103,13 @@ sysseek($fh, $page_offset, 0) or die "sysseek failed: $!";
 syswrite($fh, $second_block_content) or die "syswrite failed: $!";
 close $fh;
 print "succ to restore the target relation file.\n";
+
+# the waiting RO query finishes once it reads the restored block
+my $waited_count = $ro_session->query_until(qr/^\d+\n/m, '');
+chomp $waited_count;
+ok($waited_count eq $rw_count,
+	"waiting RO query result is consistent: ro $waited_count, rw $rw_count");
+$ro_session->quit;
 
 # access the target block in ro
 my $ro_count =

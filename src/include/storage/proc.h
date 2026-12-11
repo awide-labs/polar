@@ -24,6 +24,9 @@
 #include "storage/procnumber.h"
 #include "portability/instr_time.h"
 
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
+
 /*
  * Each backend advertises up to PGPROC_MAX_CACHED_SUBXIDS TransactionIds
  * for non-aborted subtransactions of its current top transaction.  These
@@ -89,12 +92,26 @@ struct XidCache
 #define		PROC_XMIN_FLAGS (PROC_IN_VACUUM | PROC_IN_SAFE_IC)
 
 /*
- * We allow a small number of "weak" relation locks (AccessShareLock,
+ * We allow a limited number of "weak" relation locks (AccessShareLock,
  * RowShareLock, RowExclusiveLock) to be recorded in the PGPROC structure
- * rather than the main lock table.  This eases contention on the lock
- * manager LWLocks.  See storage/lmgr/README for additional details.
+ * (or rather in shared memory referenced from PGPROC) rather than the main
+ * lock table.  This eases contention on the lock manager LWLocks.  See
+ * storage/lmgr/README for additional details.
  */
-#define		FP_LOCK_SLOTS_PER_BACKEND 16
+extern PGDLLIMPORT int FastPathLockGroupsPerBackend;
+
+/*
+ * Define the maximum number of fast-path locking groups per backend.
+ * This must be a power-of-two value.  The actual number of fast-path
+ * lock groups is calculated in InitializeFastPathLocks() based on
+ * max_locks_per_transaction.  1024 is an arbitrary upper limit (matching
+ * max_locks_per_transaction = 16k).  Values over 1024 are unlikely to be
+ * beneficial as there are bottlenecks we'll hit way before that.
+ */
+#define		FP_LOCK_GROUPS_PER_BACKEND_MAX	1024
+#define		FP_LOCK_SLOTS_PER_GROUP		16	/* don't change */
+#define		FastPathLockSlotsPerBackend() \
+	(FP_LOCK_SLOTS_PER_GROUP * FastPathLockGroupsPerBackend)
 
 /*
  * Flags for PGPROC.delayChkptFlags
@@ -314,8 +331,8 @@ struct PGPROC
 
 	/* Lock manager data, recording fast-path locks taken by this backend. */
 	LWLock		fpInfoLock;		/* protects per-backend fast-path state */
-	uint64		fpLockBits;		/* lock modes held for each fast-path slot */
-	Oid			fpRelId[FP_LOCK_SLOTS_PER_BACKEND]; /* slots for rel oids */
+	uint64	   *fpLockBits;		/* lock modes held for each fast-path slot */
+	Oid		   *fpRelId;		/* slots for rel oids */
 	bool		fpVXIDLock;		/* are we holding a fast-path VXID lock? */
 	LocalTransactionId fpLocalTransactionId;	/* lxid for fast-path VXID
 												 * lock */
@@ -345,6 +362,21 @@ struct PGPROC
 	 * list. If committed, value is csn, else InvalidTransactionId.
 	 */
 	CommitSeqNo polar_csn;
+
+	/* POLAR: Native Pooler */
+	bool		isPolarDispatcher;	/* true if polar dispatcher worker */
+	/* Backend is in a dispatcher's pool; set by the dispatcher */
+	volatile bool polar_is_pooled_backend;
+	/* Backend is bound to 1 session and serves only that session */
+	volatile bool polar_is_backend_dedicated;
+	struct PolarSessionContext *volatile polar_shared_session;
+	/* Takes no new session: its database is being dropped */
+	volatile bool polar_is_backend_closing;
+	/* Held to access the four above, and to reset them */
+	slock_t		polar_np_lock;
+	/* MySessionPid: the session this backend is running, or its own pid */
+	volatile int polar_session_pid;
+	/* POLAR end */
 };
 
 /* NOTE: "typedef struct PGPROC PGPROC" appears in storage/lock.h. */
@@ -432,6 +464,8 @@ typedef struct PROC_HDR
 	dlist_head	freeProcs;
 	/* Head of list of autovacuum & special worker free PGPROC structures */
 	dlist_head	autovacFreeProcs;
+	/* Head of list of dispatcher worker free PGPROC structures */
+	dlist_head	polarDispatcherFreeProcs;
 	/* Head of list of bgworker free PGPROC structures */
 	dlist_head	bgworkerFreeProcs;
 	/* Head of list of walsender free PGPROC structures */

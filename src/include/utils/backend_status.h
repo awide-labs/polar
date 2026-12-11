@@ -16,6 +16,7 @@
 #include "miscadmin.h"			/* for BackendType */
 #include "storage/procnumber.h"
 #include "utils/backend_progress.h"
+#include "storage/polar_session_context.h"
 
 
 /* ----------
@@ -185,6 +186,13 @@ typedef struct PgBackendStatus
 	bool		polar_proxy_ssl_in_use;
 	char		polar_proxy_ssl_cipher_name[NAMEDATALEN];
 	char		polar_proxy_ssl_version[NAMEDATALEN];
+
+	/* POLAR: Native Pooler */
+	int32		dispatcher_pid;
+	int32		session_local_id;
+	int32		last_backend_pid;
+	int32		saved_guc_count;
+	TimestampTz last_wait_start_timestamp;
 	/* POLAR end */
 } PgBackendStatus;
 
@@ -271,6 +279,14 @@ typedef struct LocalPgBackendStatus
 	ProcNumber	proc_number;
 
 	/*
+	 * The backend ID the SQL functions show.  For a Native Pooler session
+	 * running on a backend, that backend's ProcNumber, the one its temporary
+	 * schema is named after; otherwise proc_number.  The xid fields below are
+	 * the process's it names.
+	 */
+	ProcNumber	polar_beid;
+
+	/*
 	 * The xid of the current transaction if available, InvalidTransactionId
 	 * if not.
 	 */
@@ -296,6 +312,20 @@ typedef struct LocalPgBackendStatus
 
 
 /* ----------
+ * Total number of backends including auxiliary
+ *
+ * We reserve a slot for each possible PGPROC entry, including aux processes.
+ * (But not including PGPROC entries reserved for prepared xacts; they are not
+ * real processes.)
+ * ----------
+ */
+#define NumBackendStatSlots_base (MaxBackends + NUM_AUXILIARY_PROCS)
+
+/* POLAR: Native Pooler - add slots for sessions */
+#define NumBackendStatSlots (NumBackendStatSlots_base + MaxPolarSessions)
+
+
+/* ----------
  * GUC parameters
  * ----------
  */
@@ -308,6 +338,7 @@ extern PGDLLIMPORT int pgstat_track_activity_query_size;
  * ----------
  */
 extern PGDLLIMPORT PgBackendStatus *MyBEEntry;
+extern PGDLLIMPORT PgBackendStatus *BackendStatusArray;
 
 
 /* ----------
@@ -326,6 +357,12 @@ extern void CreateSharedBackendStatus(void);
 /* Initialization functions */
 extern void pgstat_beinit(void);
 extern void pgstat_bestart(void);
+extern void polar_pgstat_beshutdown(int id);	/* POLAR: Native Pooler */
+extern void polar_pgstat_report_session_backend(void);
+extern int	polar_pgstat_get_backend_pid(PgBackendStatus *beentry);
+extern struct Bitmapset *polar_pgstat_get_db_sessions(Oid databaseId);
+extern bool polar_pgstat_session_in_db(int id, Oid databaseId);
+extern bool polar_pgstat_is_hidden_backend(PgBackendStatus *beentry);
 
 extern void pgstat_clear_backend_activity_snapshot(void);
 
@@ -359,6 +396,8 @@ extern char *pgstat_clip_activity(const char *raw_activity);
  *	Pid is the processs id, which is from OS
  *	Session id is the id identifies a session, which shows up in all kinds of views
  *	Proxy session id, is the session id used in proxy.
+ *	A Native Pooler session shows its own session id as its pid instead of
+ *	the pid of the backend running it.
  *
  * So, session id can be a pid or a proxy session id depends on the display method.
  *
@@ -367,7 +406,8 @@ extern char *pgstat_clip_activity(const char *raw_activity);
  */
 #define POLAR_BASE_PROXY_SID		10000000
 #define POLAR_IS_PID(pid)			((pid) > 0 && (pid) < POLAR_BASE_PROXY_SID)
-#define POLAR_IS_PROXY_SID(pid)		((pid) > POLAR_BASE_PROXY_SID)
+/* Native Pooler session ids share the range; they are never proxy sids */
+#define POLAR_IS_PROXY_SID(pid)		((pid) > POLAR_BASE_PROXY_SID && !polar_is_session_id(pid))
 #define POLAR_IS_VALID_SID(pid)		(POLAR_IS_PID(pid) || POLAR_IS_PROXY_SID(pid))
 
 typedef enum polar_session_id_display_enum
@@ -396,6 +436,8 @@ typedef struct PolarStat_Proxy
 	uint64		proxy_total;	/* Total count of SQL */
 	uint64		proxy_splittable;	/* Total count of splittable SQL */
 	uint64		proxy_disablesplit; /* Total count of disablesplit SQL */
+	uint64		proxy_unflushed_wal;	/* Total count of SQL statements with
+										 * unflushed WAL during RFQ */
 	uint64		proxy_unsplittable; /* Total count of unsplittable SQL */
 	uint64		proxy_error;	/* Total count of unsplittable for error SQL */
 	uint64		proxy_lock;		/* Total count of unsplittable for lock SQL */

@@ -248,6 +248,13 @@ polar_proc_stat_lock(PG_FUNCTION_ARGS)
 		if (!CHECK_LOCK_STAT_BACKENDID_VALID(beentry->backendid))
 			continue;
 
+		/* POLAR: Native Pooler */
+		/* only show session pid */
+		if (POLAR_NATIVE_POOLER_RUNNING() &&
+			beentry->st_backendType == B_BACKEND &&
+			beentry->session_local_id < 0)
+			continue;
+
 		procstat = &polar_locks_stat_array[beentry->backendid];
 
 		for (i = 0; i <= LOCKTAG_LAST_TYPE; i++)

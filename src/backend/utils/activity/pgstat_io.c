@@ -331,6 +331,7 @@ pgstat_tracks_io_bktype(BackendType bktype)
 		case B_WAL_WRITER:
 		case B_WAL_SUMMARIZER:
 		case B_POLAR_WAL_PIPELINER:
+		case B_POLAR_DISPATCHER:
 			return false;
 
 		case B_AUTOVAC_LAUNCHER:

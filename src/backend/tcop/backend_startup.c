@@ -39,18 +39,32 @@
 #include "utils/ps_status.h"
 #include "utils/timeout.h"
 
+/* POLAR: Native Pooler */
+#include "postmaster/polar_dispatcher.h"
+#include "storage/polar_session_context.h"
+
 /* GUCs */
 bool		Trace_connection_negotiation = false;
 
 static void BackendInitialize(ClientSocket *client_sock, CAC_state cac);
 static int	ProcessSSLStartup(Port *port);
-static int	ProcessStartupPacket(Port *port, bool ssl_done, bool gss_done);
+static int	polar_get_startup_packet(bool ssl_done, bool gss_done, char **polar_buf, int32 *polar_len);
 static void SendNegotiateProtocolVersion(List *unrecognized_protocol_options);
 static void process_startup_packet_die(SIGNAL_ARGS);
 static void StartupPacketTimeoutHandler(void);
 
 /* POLAR */
 static bool polar_encode_client_conn(char *host, char *port, SockAddr *sock);
+
+/* POLAR: Native Pooler - startup packet received from dispatcher */
+static char *polar_dispatcher_startup_buf = NULL;
+static int32 polar_dispatcher_startup_len = 0;
+
+/*
+ * Launched by a Native Pooler dispatcher for its pool: the backend has no
+ * client of its own, only the sessions the dispatcher gives it.
+ */
+bool		polar_np_pooled_backend = false;
 
 /* POLAR end */
 
@@ -65,8 +79,20 @@ BackendMain(char *startup_data, size_t startup_data_len)
 {
 	BackendStartupData *bsdata = (BackendStartupData *) startup_data;
 
-	Assert(startup_data_len == sizeof(BackendStartupData));
+	Assert(startup_data_len >= offsetof(BackendStartupData, polar_startup_packet));
+	Assert(startup_data_len == offsetof(BackendStartupData, polar_startup_packet) +
+		   bsdata->polar_startup_len);
 	Assert(MyClientSocket != NULL);
+
+	/* POLAR: Native Pooler */
+	if (bsdata->polar_dispatcher_id >= 0)
+	{
+		polar_my_dispatcher_id = bsdata->polar_dispatcher_id;
+		polar_np_pooled_backend = bsdata->polar_pooled;
+		polar_dispatcher_startup_buf = bsdata->polar_startup_packet;
+		polar_dispatcher_startup_len = bsdata->polar_startup_len;
+	}
+	/* POLAR end */
 
 #ifdef EXEC_BACKEND
 
@@ -271,15 +297,37 @@ BackendInitialize(ClientSocket *client_sock, CAC_state cac)
 	RegisterTimeout(STARTUP_PACKET_TIMEOUT, StartupPacketTimeoutHandler);
 	enable_timeout_after(STARTUP_PACKET_TIMEOUT, AuthenticationTimeout * 1000);
 
-	/* Handle direct SSL handshake */
-	status = ProcessSSLStartup(port);
+	if (POLAR_NATIVE_POOLER_RUNNING() && polar_dispatcher_startup_buf != NULL)
+	{
+		/* this port is received from dispatcher. Don't support SSL/GSS now. */
+		status = polar_parse_startup_packet(port,
+											TopMemoryContext,
+											polar_dispatcher_startup_buf,
+											polar_dispatcher_startup_len,
+											true, true);
+		polar_dispatcher_startup_buf = NULL;
+	}
+	else
+	{
+		/* Handle direct SSL handshake */
+		status = ProcessSSLStartup(port);
 
-	/*
-	 * Receive the startup packet (which might turn out to be a cancel request
-	 * packet).
-	 */
-	if (status == STATUS_OK)
-		status = ProcessStartupPacket(port, false, false);
+		/*
+		 * Receive the startup packet (which might turn out to be a cancel
+		 * request packet).
+		 */
+		if (status == STATUS_OK)
+		{
+			char	   *polar_buf = NULL;
+			int32		polar_len = 0;
+
+			status = polar_get_startup_packet(false, false, &polar_buf, &polar_len);
+			if (STATUS_OK == status)
+				status = polar_parse_startup_packet(port, TopMemoryContext, polar_buf, polar_len, false, false);
+			if (polar_buf != NULL)
+				pfree(polar_buf);
+		}
+	}
 
 	/*
 	 * If we're going to reject the connection due to database state, say so
@@ -469,14 +517,11 @@ reject:
  * requests.
  */
 static int
-ProcessStartupPacket(Port *port, bool ssl_done, bool gss_done)
+polar_get_startup_packet(bool ssl_done, bool gss_done, char **polar_buf, int32 *polar_len)
 {
 	int32		len;
 	char	   *buf;
-	ProtocolVersion proto;
-	MemoryContext oldcontext;
 
-retry:
 	pq_startmsgread();
 
 	/*
@@ -530,6 +575,9 @@ retry:
 	buf = palloc(len + 1);
 	buf[len] = '\0';
 
+	*polar_buf = buf;
+	*polar_len = len;
+
 	if (pq_getbytes(buf, len) == EOF)
 	{
 		ereport(COMMERROR,
@@ -538,6 +586,23 @@ retry:
 		return STATUS_ERROR;
 	}
 	pq_endmsgread();
+	return STATUS_OK;
+}
+
+
+/* POLAR: Native Pooler */
+int
+polar_parse_startup_packet(Port *port, MemoryContext memctx, char *buf, int len, bool ssl_done, bool gss_done)
+{
+	ProtocolVersion proto;
+	MemoryContext oldcontext;
+	char	   *polar_next_buf = NULL;	/* packet read during SSL/GSS
+										 * renegotiation */
+	int32		polar_next_len = 0;
+
+retry:
+	am_walsender = false;
+	am_db_walsender = false;
 
 	/*
 	 * The first field is either a protocol version number or a special
@@ -627,7 +692,35 @@ retry:
 		 * regular startup packet, cancel, etc packet should follow, but not
 		 * another SSL negotiation request, and a GSS request should only
 		 * follow if SSL was rejected (client may negotiate in either order)
+		 *
+		 * POLAR: Native Pooler - read the follow-up packet and loop back
+		 * instead of recursing into polar_parse_startup_packet(), so that a
+		 * malicious client cannot exhaust the stack by alternating rejected
+		 * SSL and GSS negotiation requests.
 		 */
+		{
+			int			polar_status;
+
+			/* discard the buffer read during a previous renegotiation, if any */
+			if (polar_next_buf != NULL)
+			{
+				pfree(polar_next_buf);
+				polar_next_buf = NULL;
+			}
+
+			polar_status = polar_get_startup_packet(true, SSLok == 'S',
+													&polar_next_buf, &polar_next_len);
+			if (polar_status != STATUS_OK)
+			{
+				if (polar_next_buf != NULL)
+					pfree(polar_next_buf);
+				return polar_status;
+			}
+			buf = polar_next_buf;
+			len = polar_next_len;
+		}
+		/* POLAR: end */
+
 		ssl_done = true;
 		if (SSLok == 'S')
 		{
@@ -695,7 +788,35 @@ retry:
 		 * regular startup packet, cancel, etc packet should follow, but not
 		 * another GSS negotiation request, and an SSL request should only
 		 * follow if GSS was rejected (client may negotiate in either order)
+		 *
+		 * POLAR: Native Pooler - read the follow-up packet and loop back
+		 * instead of recursing into polar_parse_startup_packet(), so that a
+		 * malicious client cannot exhaust the stack by alternating rejected
+		 * SSL and GSS negotiation requests.
 		 */
+		{
+			int			polar_status;
+
+			/* discard the buffer read during a previous renegotiation, if any */
+			if (polar_next_buf != NULL)
+			{
+				pfree(polar_next_buf);
+				polar_next_buf = NULL;
+			}
+
+			polar_status = polar_get_startup_packet(GSSok == 'G', true,
+													&polar_next_buf, &polar_next_len);
+			if (polar_status != STATUS_OK)
+			{
+				if (polar_next_buf != NULL)
+					pfree(polar_next_buf);
+				return polar_status;
+			}
+			buf = polar_next_buf;
+			len = polar_next_len;
+		}
+		/* POLAR: end */
+
 		gss_done = true;
 		if (GSSok == 'G')
 		{
@@ -731,7 +852,7 @@ retry:
 	 * Now fetch parameters out of startup packet and save them into the Port
 	 * structure.
 	 */
-	oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+	oldcontext = MemoryContextSwitchTo(memctx);
 
 	/* Handle protocol version 3 startup packet */
 	{
@@ -989,6 +1110,39 @@ retry:
 	if (port->database_name == NULL || port->database_name[0] == '\0')
 		port->database_name = pstrdup(port->user_name);
 
+	/* POLAR: Native Pooler */
+	port->polar_startup_gucs_hash = 0;
+	if (port->cmdline_options != NULL)
+		port->polar_startup_gucs_hash = polar_murmurhash2(port->cmdline_options,
+														  strlen(port->cmdline_options), port->polar_startup_gucs_hash);
+
+	elog(DEBUG1, "startup_gucs cmd: %u, %s", port->polar_startup_gucs_hash,
+		 port->cmdline_options ? port->cmdline_options : "null");
+
+	if (port->guc_options != NULL)
+	{
+		ListCell   *gucopts = list_head(port->guc_options);
+
+		while (gucopts)
+		{
+			char	   *name;
+			char	   *value;
+
+			name = lfirst(gucopts);
+			gucopts = lnext(port->guc_options, gucopts);
+
+			value = lfirst(gucopts);
+			gucopts = lnext(port->guc_options, gucopts);
+
+			port->polar_startup_gucs_hash = polar_murmurhash2(name, strlen(name), port->polar_startup_gucs_hash);
+			port->polar_startup_gucs_hash = polar_murmurhash2(value, strlen(value), port->polar_startup_gucs_hash);
+
+			elog(DEBUG1, "startup_gucs opt: %u, %s='%s'", port->polar_startup_gucs_hash, name, value);
+		}
+	}
+	else
+		elog(DEBUG1, "startup_gucs opt: null");
+
 	/*
 	 * Truncate given database and user names to length of a Postgres name.
 	 * This avoids lookup failures when overlength names are given.
@@ -998,10 +1152,14 @@ retry:
 	if (strlen(port->user_name) >= NAMEDATALEN)
 		port->user_name[NAMEDATALEN - 1] = '\0';
 
-	if (am_walsender)
-		MyBackendType = B_WAL_SENDER;
-	else
-		MyBackendType = B_BACKEND;
+	/* Native Pooler: the dispatcher parses packets of its clients */
+	if (!AmPolarDispatcherProcess())
+	{
+		if (am_walsender)
+			MyBackendType = B_WAL_SENDER;
+		else
+			MyBackendType = B_BACKEND;
+	}
 
 	/*
 	 * Normal walsender backends, e.g. for streaming replication, are not
@@ -1018,6 +1176,10 @@ retry:
 	 * Done filling the Port structure
 	 */
 	MemoryContextSwitchTo(oldcontext);
+
+	/* POLAR: Native Pooler - release the buffer read during renegotiation */
+	if (polar_next_buf != NULL)
+		pfree(polar_next_buf);
 
 	return STATUS_OK;
 }

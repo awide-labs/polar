@@ -90,3 +90,9 @@ src/include/utils/faultinjector_lists.h
 
 # The PolarFS submodule built into the development images
 \.ci/docker/polarfs/
+
+# Native Pooler: the protothread library is imported third-party code, and
+# polar_dispatcher.c is built on its computed-goto/switch coroutine macros,
+# which pgindent cannot parse.
+src/include/protothread/
+src/backend/postmaster/polar_dispatcher\.c$

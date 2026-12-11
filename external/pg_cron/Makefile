@@ -8,6 +8,8 @@ DATA = $(wildcard $(EXTENSION)--*--*.sql)
 # Temporarily return through superuser, and open to ordinary users after the privilege is upgraded once
 REGRESS = pg_cron-test 
 ORA_REGRESS = pg_cron-test 
+REGRESS_OPTS = --temp-config $(top_srcdir)/external/pg_cron/pg_cron.conf
+NO_INSTALLCHECK = 1
 
 # compilation configuration
 MODULE_big = $(EXTENSION)

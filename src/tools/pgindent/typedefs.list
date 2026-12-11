@@ -57,6 +57,7 @@ AggregateInstrumentation
 AlenState
 Alias
 AllocBlock
+AllocChunkData
 AllocFreeListLink
 AllocPointer
 AllocSet
@@ -233,6 +234,7 @@ BUF_MEM
 BYTE
 BY_HANDLE_FILE_INFORMATION
 Backend
+BackendChannel
 BackendId
 BackendMemoryStat
 BackendParameters
@@ -405,6 +407,7 @@ CkptTsStatus
 ClientAuthentication_hook_type
 ClientCertMode
 ClientCertName
+ClientChannel
 ClientConnectionInfo
 ClientData
 ClientSocket
@@ -585,6 +588,8 @@ DR_intorel
 DR_printtup
 DR_sqlfunction
 DR_transientrel
+DSAContextCounters
+DSALockStat
 DSMRegistryCtxStruct
 DSMRegistryEntry
 DWORD
@@ -631,6 +636,7 @@ DirectoryMethodFile
 DisableTimeoutParams
 DiscardMode
 DiscardStmt
+DispatcherStateContext
 DistanceValue
 DistinctColInfo
 DistinctExpr
@@ -1648,6 +1654,7 @@ MemoryContextCallback
 MemoryContextCallbackFunction
 MemoryContextCounters
 MemoryContextData
+MemoryContextFallbackData
 MemoryContextMethodID
 MemoryContextIteratorState
 MemoryContextMethods
@@ -1991,6 +1998,7 @@ PTEntryArray
 PTIterationArray
 PTOKEN_PRIVILEGES
 PTOKEN_USER
+PT_RESULT
 PUTENVPROC
 PVIndStats
 PVIndVacStatus
@@ -2209,6 +2217,14 @@ PlannerInfo
 PlannerParamItem
 Point
 Pointer
+PolarChannelType
+PolarDbRoleSetting
+PolarDbRoleSettingArray
+PolarDispatcher
+PolarDispatcherProc
+PolarDispatcherSISeg
+PolarName
+PolarNames
 PolarNodeType
 PolarProcStatm
 PolarCollectIoStat
@@ -2217,6 +2233,13 @@ PolarHookActionType
 PolarProcIOStat
 POLAR_PROC_GLOBAL_IO_READ
 POLAR_PROC_IO
+PolarReportedGUC
+PolarSessionAcl
+PolarSessionContext
+PolarSessionGUC
+PolarSessionInfo
+PolarSessionNamespace
+PolarSessionSuperUser
 PolarVFSKind
 PolarNodeMetrics
 PolarRfqSplitState
@@ -2251,6 +2274,7 @@ PortalStrategy
 PostParseColumnRefHook
 PostgresPollingStatusType
 PostingItem
+PostmasterChannel
 PreParseColumnRefHook
 PredClass
 PredIterInfo
@@ -2614,6 +2638,7 @@ ScanKeywordList
 ScanState
 ScanTypeControl
 ScannerCallbackState
+ScheduleSource
 SchemaQuery
 SearchPathCacheEntry
 SearchPathCacheKey
@@ -2647,6 +2672,8 @@ SerializedTransactionState
 Session
 SessionBackupState
 SessionEndType
+SessionPool
+SessionPoolKey
 SetConstraintState
 SetConstraintStateData
 SetConstraintTriggerData
@@ -2694,6 +2721,11 @@ Sharedsort
 ShellTypeInfo
 ShippableCacheEntry
 ShippableCacheKey
+ShmAllocSet
+ShmAllocSetContext
+ShmAsetCtl
+ShmAsetFreeList
+ShmAsetType
 ShmemIndexEnt
 ShutdownForeignScan_function
 ShutdownInformation
@@ -2778,6 +2810,7 @@ SplitPoint
 SplitTextOutputData
 SplitVar
 StackElem
+StackInfoOnDisk
 StartDataPtrType
 StartLOPtrType
 StartLOsPtrType
@@ -3643,6 +3676,7 @@ keepwal_entry
 keepwal_hash
 keyEntryData
 key_t
+lc_t
 lclContext
 lclTocEntry
 leafSegmentInfo
@@ -3900,6 +3934,7 @@ polar_logindex_bg_proc_t
 polar_logindex_bg_redo_ctl_t
 polar_logindex_promote_replay_t
 polar_logindex_redo_ctl_data_t
+polar_monitor_hook_type
 polar_node_status_t
 polar_redo_action
 polar_relation_size_t
@@ -4132,6 +4167,9 @@ tablespaceinfo
 td_entry
 teSection
 temp_tablespaces_extra
+test_mode
+test_msg
+test_parameters
 test_re_flags
 test_regex_ctx
 test_shm_mq_header

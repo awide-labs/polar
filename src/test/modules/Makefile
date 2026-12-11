@@ -58,6 +58,8 @@ SUBDIRS += test_polar_shm_limit
 SUBDIRS += test_wal_pipeline
 SUBDIRS += test_csn
 SUBDIRS += test_csn_xact
+SUBDIRS += test_polar_np_encoding
+SUBDIRS += test_polar_np_memory
 # POLAR end
 
 ifeq ($(enable_injection_points),yes)

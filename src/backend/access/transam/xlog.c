@@ -1001,6 +1001,7 @@ static bool PerformRecoveryXLogAction(bool polar_enable_inc_ckpt);
 static void InitControlFile(uint64 sysidentifier);
 static void WriteControlFile(void);
 static void UpdateControlFile(void);
+static void UpdateLocalControlFile(void);
 static char *str_time(pg_time_t tnow);
 
 static void CopyXLogRecordToWAL(int write_len, bool isLogSwitch,
@@ -3649,6 +3650,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic,
 
 				if (POLAR_WAL_PIPELINER_READY())
 					polar_wal_pipeline_commit_wait(OldPageRqstPtr);
+				else
 				{
 					WaitXLogInsertionsToFinish(OldPageRqstPtr);
 
@@ -6581,6 +6583,19 @@ UpdateControlFile(void)
 }
 
 /*
+ * POLAR: utility wrapper to update the local control file.
+ * Note that the control file gets flushed. Only for replica
+ */
+static void
+UpdateLocalControlFile(void)
+{
+	char		path[MAXPGPATH];
+
+	snprintf(path, MAXPGPATH, "%s/%s", DataDir, XLOG_CONTROL_FILE);
+	update_controlfile_by_exact_path(path, ControlFile, true);
+}
+
+/*
  * Returns the unique system identifier from control file.
  */
 uint64
@@ -8554,6 +8569,15 @@ StartupXLOG(void)
 	SpinLockRelease(&XLogCtl->info_lck);
 
 	UpdateControlFile();
+
+	/*
+	 * POLAR: pg_ctl promote of a replica keeps reading the local pg_control
+	 * chosen before replica.signal was removed. Publish DB_IN_PRODUCTION
+	 * there after recovery is done.
+	 */
+	if (promoted && endOfRecoveryInfo->replica_signal_file_found)
+		UpdateLocalControlFile();
+
 	LWLockRelease(ControlFileLock);
 
 	/*
@@ -12883,6 +12907,34 @@ polar_recompute_apply_lsn_for_shutdown(void)
 }
 
 /*
+ * Fast shutdown can kill a transaction after it updates a page that was
+ * already dirty at the checkpoint's redo point.  Before writing the page,
+ * the checkpoint must wait for replicas to replay its latest change.  The
+ * WAL writer has already exited, so flush all inserted WAL before the loop.
+ *
+ * Flush again on each pass.  If shutdown interrupted an online checkpoint,
+ * walsenders enter stopping mode only after that checkpoint finishes.
+ * An existing replication=database session runs as a walsender, so it can
+ * still run an UPDATE on the same page while the checkpoint waits.
+ *
+ * Flush up to GetXLogInsertEndRecPtr() (the end of the last inserted record),
+ * not GetXLogInsertRecPtr() (the start of the next record), because the
+ * latter may point past a WAL page header that has not been inserted yet.
+ *
+ * On a standby, CreateRestartPoint() gets here during recovery.  Use redo
+ * there.  XLogFlush only advances minRecoveryPoint during recovery, and
+ * the local WAL insert position is set only when recovery ends.
+ */
+static void
+polar_flush_wal_for_shutdown(XLogRecPtr redo)
+{
+	if (XLogInsertAllowed())
+		XLogFlush(GetXLogInsertEndRecPtr());
+	else
+		XLogFlush(redo);
+}
+
+/*
  * When server is shutting down, the bgwriter has already exited, checkpoint
  * process will flush all dirty buffers in the flush list.
  */
@@ -12913,16 +12965,7 @@ polar_flush_buffer_for_shutdown(XLogRecPtr redo, int flags)
 	 */
 	polar_recompute_apply_lsn_for_shutdown();
 
-	/*
-	 * The wal writer process has been terminated, we should flush wal records
-	 * before redo lsn that still in the wal buffer.
-	 *
-	 * Otherwise, there may be some buffers can not be flushed because their
-	 * latest lsn greater than oldest apply lsn. The replica can not get more
-	 * wal records to replay, so the oldest apply lsn will never be updated.
-	 * Server will wait forever.
-	 */
-	XLogFlush(redo);
+	polar_flush_wal_for_shutdown(redo);
 
 	while (!polar_is_checkpoint_legal(redo))
 	{
@@ -12948,6 +12991,14 @@ polar_flush_buffer_for_shutdown(XLogRecPtr redo, int flags)
 		 * out.
 		 */
 		polar_recompute_apply_lsn_for_shutdown();
+
+		/*
+		 * Flush again.  A redirected online checkpoint gets here before
+		 * ShutdownXLOG() puts walsenders into stopping mode, so a
+		 * replication=database session can still write WAL that changes a
+		 * page this loop waits for.
+		 */
+		polar_flush_wal_for_shutdown(redo);
 
 		/* wake bgwriter */
 		polar_bg_buffer_sync(&wb_context, flags);

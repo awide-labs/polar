@@ -970,9 +970,25 @@ polar_set_buffer_fake_oldest_lsn(BufferDesc *buf_hdr)
 	 */
 	if (XLogRecPtrIsInvalid(oldest_lsn))
 	{
-		polar_put_buffer_to_flush_list(buf_hdr, InvalidXLogRecPtr);
-		buf_hdr->polar_flags |= POLAR_BUF_OLDEST_LSN_IS_FAKE;
-		set = true;
+#ifdef FAULT_INJECTOR
+
+		/*
+		 * Another process may put the buffer into flush list from here on.
+		 * Filtered by relfilenode, since every first dirtying reaches this
+		 * point.
+		 */
+		{
+			char		relnode[32];
+
+			snprintf(relnode, sizeof(relnode), "%u", buf_hdr->tag.relNumber);
+			FaultInjector_TriggerFaultIfSet("polar_stall_fake_oldest_lsn", "", relnode);
+		}
+#endif
+		if (polar_put_buffer_to_flush_list(buf_hdr, InvalidXLogRecPtr))
+		{
+			buf_hdr->polar_flags |= POLAR_BUF_OLDEST_LSN_IS_FAKE;
+			set = true;
+		}
 	}
 	else if (polar_buffer_first_touch_after_copy(buf_hdr))
 	{

@@ -141,34 +141,39 @@ const vfs_mgr polar_vfs_pfsd =
 };
 
 #ifdef USE_PFSD
-static void *
-aligned_malloc(size_t required_bytes, size_t alignment)
-{
-	/*
-	 * Calculate the total size we need to allocate, taking the alignment into
-	 * account.
-	 */
-	void	   *ptr = malloc(required_bytes + alignment - 1 + sizeof(void *));
-	void	   *aligned_address = NULL;
+#define PFSD_IOV_BUFSIZE			(4 * 1024 * 1024)
 
-	if (ptr == NULL)
-	{
-		return NULL;			/* Allocation failed */
-	}
-	/* Calculate the aligned address. */
-	aligned_address = (void *) (((size_t) ptr + sizeof(void *) + alignment - 1) & ~(alignment - 1));
-	/* Store the original pointer just before the aligned address. */
-	((void **) aligned_address)[-1] = ptr;
-	return aligned_address;
-}
+static char polar_pfsd_iov_buf[PFSD_IOV_BUFSIZE] pg_attribute_aligned(PG_IO_ALIGN_SIZE);
 
 static void
-aligned_free(void *aligned_alloc_ptr)
+polar_pfsd_iov_copy(const struct iovec *iov, int iovcnt, size_t start,
+					size_t len, char *buf, bool gather)
 {
-	/* Retrieve the original pointer and free it. */
-	void	   *original_ptr = ((void **) aligned_alloc_ptr)[-1];
+	size_t		copied = 0;
+	int			i;
 
-	free(original_ptr);
+	for (i = 0; i < iovcnt && copied < len; ++i)
+	{
+		size_t		off;
+		size_t		n;
+
+		if (start >= iov[i].iov_len)
+		{
+			start -= iov[i].iov_len;
+			continue;
+		}
+
+		off = start;
+		start = 0;
+		n = Min(iov[i].iov_len - off, len - copied);
+		if (gather)
+			memcpy(buf + copied, (char *) iov[i].iov_base + off, n);
+		else
+			memcpy((char *) iov[i].iov_base + off, buf + copied, n);
+		copied += n;
+	}
+
+	Assert(copied == len);
 }
 
 static int
@@ -376,67 +381,6 @@ polar_pfsd_pread(int fd, void *buf, size_t len, off_t offset)
 }
 
 static ssize_t
-polar_pfsd_preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset)
-{
-	ssize_t		count = 0;
-	ssize_t		part;
-	void	   *buf = NULL;
-	int			i = 0;
-
-	if (iovcnt == 1)
-	{
-		return polar_pfsd_pread(fd, iov[0].iov_base, iov[0].iov_len, offset);
-	}
-	for (i = 0; i < iovcnt; ++i)
-	{
-		count += iov[i].iov_len;
-	}
-	buf = aligned_malloc(count, PG_IO_ALIGN_SIZE);
-	if (buf != NULL)
-	{
-		char	   *src = (char *) buf;
-
-		part = polar_pfsd_pread(fd, buf, count, offset);
-		count = 0;
-		if (part < 0)
-		{
-			aligned_free(buf);
-			return -1;
-		}
-		for (i = 0; i < iovcnt; ++i)
-		{
-			if (part >= count + iov[i].iov_len)
-			{
-				memcpy((char *) iov[i].iov_base, src, iov[i].iov_len);
-				count += iov[i].iov_len;
-				src += iov[i].iov_len;
-			}
-		}
-		aligned_free(buf);
-	}
-	else
-	{
-		count = 0;
-		for (i = 0; i < iovcnt; ++i)
-		{
-			part = polar_pfsd_pread(fd, iov[i].iov_base, iov[i].iov_len, offset);
-			if (part < 0)
-			{
-				if (i == 0)
-					return -1;
-				else
-					return count;
-			}
-			count += part;
-			offset += part;
-			if (part < iov[i].iov_len)
-				return count;
-		}
-	}
-	return count;
-}
-
-static ssize_t
 polar_pfsd_pwrite(int fd, const void *buf, size_t len, off_t offset)
 {
 	char	   *from;
@@ -480,29 +424,92 @@ polar_pfsd_pwrite(int fd, const void *buf, size_t len, off_t offset)
 }
 
 static ssize_t
-polar_pfsd_pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+polar_pfsd_iov_io(int fd, const struct iovec *iov, int iovcnt, off_t offset,
+				  bool is_write)
 {
+	const size_t max_chunk = Min((size_t) max_pfsd_io_size, sizeof(polar_pfsd_iov_buf));
+	size_t		total = 0;
+	size_t		skip = 0;
 	ssize_t		count = 0;
-	ssize_t		part;
 	int			i;
 
 	for (i = 0; i < iovcnt; ++i)
+		total += iov[i].iov_len;
+
+	while (count < total)
 	{
-		part = polar_pfsd_pwrite(fd, iov[i].iov_base, iov[i].iov_len, offset);
-		if (part < 0)
+		size_t		chunk = Min(total - count, max_chunk);
+		size_t		contiguous;
+		char	   *buf;
+		bool		use_scratch;
+		ssize_t		part;
+
+		while (skip >= iov->iov_len)
 		{
-			if (i == 0)
-				return -1;
-			else
-				return count;
+			skip -= iov->iov_len;
+			iov++;
+			iovcnt--;
 		}
+
+		/* Keep a contiguous request in its original buffer for zero-copy I/O. */
+		buf = (char *) iov->iov_base + skip;
+		contiguous = iov->iov_len - skip;
+		for (i = 1; i < iovcnt && contiguous < chunk; i++)
+		{
+			if (iov[i].iov_len == 0)
+				continue;
+			if (iov[i].iov_base != buf + contiguous)
+				break;
+			contiguous += iov[i].iov_len;
+		}
+
+		use_scratch = contiguous < chunk;
+		if (use_scratch)
+			buf = polar_pfsd_iov_buf;
+
+		if (is_write)
+		{
+			if (use_scratch)
+				polar_pfsd_iov_copy(iov, iovcnt, skip, chunk, buf, true);
+			part = polar_pfsd_pwrite(fd, buf, chunk, offset);
+		}
+		else
+		{
+			part = polar_pfsd_pread(fd, buf, chunk, offset);
+			if (use_scratch && part > 0)
+				polar_pfsd_iov_copy(iov, iovcnt, skip, part, buf, false);
+		}
+		if (part < 0)
+			return count == 0 ? part : count;
+		if (part == 0)
+			break;
+
 		count += part;
 		offset += part;
-		if (part < iov[i].iov_len)
-			return count;
+		skip += part;
+		if (part < chunk)
+			break;
 	}
 
 	return count;
+}
+
+static ssize_t
+polar_pfsd_preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+{
+	if (iovcnt == 1 && iov[0].iov_len <= PFSD_IOV_BUFSIZE)
+		return polar_pfsd_pread(fd, iov[0].iov_base, iov[0].iov_len, offset);
+
+	return polar_pfsd_iov_io(fd, iov, iovcnt, offset, false);
+}
+
+static ssize_t
+polar_pfsd_pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+{
+	if (iovcnt == 1 && iov[0].iov_len <= PFSD_IOV_BUFSIZE)
+		return polar_pfsd_pwrite(fd, iov[0].iov_base, iov[0].iov_len, offset);
+
+	return polar_pfsd_iov_io(fd, iov, iovcnt, offset, true);
 }
 
 int

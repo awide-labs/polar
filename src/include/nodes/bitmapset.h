@@ -137,4 +137,12 @@ extern uint32 bms_hash_value(const Bitmapset *a);
 extern uint32 bitmap_hash(const void *key, Size keysize);
 extern int	bitmap_match(const void *key1, const void *key2, Size keysize);
 
+/* POLAR: Native Pooler */
+extern uint32 polar_bms_alloc_size(const int upper);
+extern void polar_bms_reset(Bitmapset *a, const int upper);
+extern void polar_bms_add_member(Bitmapset *a, int x);
+extern bool polar_bms_is_member(const Bitmapset *a, int x);
+extern int	polar_bms_num_members(const Bitmapset *a);
+extern Bitmapset *polar_bms_copy(const Bitmapset *a);
+
 #endif							/* BITMAPSET_H */

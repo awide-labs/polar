@@ -17,5 +17,8 @@ extern ControlFileData *get_controlfile_by_exact_path(const char *ControlFilePat
 													  bool *crc_ok_p);
 extern void update_controlfile(const char *DataDir,
 							   ControlFileData *ControlFile, bool do_sync);
+extern void update_controlfile_by_exact_path(const char *ControlFilePath,
+											 ControlFileData *ControlFile,
+											 bool do_sync);
 
 #endif							/* COMMON_CONTROLDATA_UTILS_H */

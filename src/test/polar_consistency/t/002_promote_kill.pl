@@ -34,6 +34,8 @@ my $node_replica = PostgreSQL::Test::Cluster->new('replica1');
 $node_replica->polar_init_replica($node_primary);
 
 $node_replica->append_conf('postgresql.conf', 'restart_after_crash=on');
+# Keep server messages in the node's log file for wait_for_log()
+$node_replica->append_conf('postgresql.conf', 'logging_collector=off');
 
 $node_primary->start;
 
@@ -55,7 +57,15 @@ $node_replica->promote;
 $node_replica->polar_wait_for_startup(30);
 $node_replica->polar_drop_all_slots;
 # kill background writer after replica is running after promote
+my $log_offset = -s $node_replica->logfile;
 $node_replica->kill_child('background writer');
+
+# The first query of polar_wait_for_startup() can reach the server before
+# the postmaster notices the crash, so wait for the crash restart first.
+$log_offset = $node_replica->wait_for_log(
+	qr/all server processes terminated; reinitializing/, $log_offset);
+$node_replica->wait_for_log(
+	qr/database system is ready to accept connections/, $log_offset);
 
 # wait for new primary to startup
 $result = $node_replica->polar_wait_for_startup(30);

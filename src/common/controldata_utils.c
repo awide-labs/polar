@@ -206,9 +206,32 @@ void
 update_controlfile(const char *DataDir,
 				   ControlFileData *ControlFile, bool do_sync)
 {
+	char		ControlFilePath[MAXPGPATH];
+
+#ifndef FRONTEND
+	if (polar_enable_shared_storage_mode && !polar_is_replica())
+#else
+	if (polar_enable_shared_storage_mode && !polar_in_replica_mode_fe(DataDir))
+#endif
+		snprintf(ControlFilePath, MAXPGPATH, "%s/%s", polar_datadir, XLOG_CONTROL_FILE);
+	else
+		snprintf(ControlFilePath, MAXPGPATH, "%s/%s", DataDir, XLOG_CONTROL_FILE);
+
+	update_controlfile_by_exact_path(ControlFilePath, ControlFile, do_sync);
+}
+
+/*
+ * update_controlfile_by_exact_path()
+ *
+ * As update_controlfile(), but the caller supplies the control file path.
+ * The backend caller must hold ControlFileLock.
+ */
+void
+update_controlfile_by_exact_path(const char *ControlFilePath,
+								 ControlFileData *ControlFile, bool do_sync)
+{
 	int			fd;
 	char		buffer[PG_CONTROL_FILE_SIZE];
-	char		ControlFilePath[MAXPGPATH];
 
 	/* Update timestamp  */
 	ControlFile->time = (pg_time_t) time(NULL);
@@ -227,16 +250,6 @@ update_controlfile(const char *DataDir,
 	 */
 	memset(buffer, 0, PG_CONTROL_FILE_SIZE);
 	memcpy(buffer, ControlFile, sizeof(ControlFileData));
-
-#ifndef FRONTEND
-	if (polar_enable_shared_storage_mode && !polar_is_replica())
-#else
-	if (polar_enable_shared_storage_mode && !polar_in_replica_mode_fe(DataDir))
-#endif
-		snprintf(ControlFilePath, MAXPGPATH, "%s/%s", polar_datadir, XLOG_CONTROL_FILE);
-	else
-		snprintf(ControlFilePath, MAXPGPATH, "%s/%s", DataDir, XLOG_CONTROL_FILE);
-
 
 #ifndef FRONTEND
 

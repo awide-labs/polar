@@ -1,0 +1,4 @@
+# ----------
+# src/test/regress/np_schedule
+#
+test: polar_native_pooler

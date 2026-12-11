@@ -105,6 +105,8 @@ extern int	CountUserBackends(Oid roleid);
 extern bool CountOtherDBBackends(Oid databaseId,
 								 int *nbackends, int *nprepared);
 extern void TerminateOtherDBBackends(Oid databaseId);
+extern void polar_close_db_backends(Oid databaseId);
+extern void polar_reopen_db_backends(Oid databaseId);
 
 extern void XidCacheRemoveRunningXids(TransactionId xid,
 									  int nxids, const TransactionId *xids,

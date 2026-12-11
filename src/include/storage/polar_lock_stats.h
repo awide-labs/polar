@@ -90,8 +90,14 @@ typedef struct polar_all_locks_stat
 
 #define CHECK_LOCK_STAT_BACKENDID_VALID(backendid) (backendid >= 0 && backendid < POLAR_MAX_LOCK_STAT_SLOTS)
 
+/* POLAR: Native Pooler - base index for session lock stats */
+#define POLAR_MAX_LOCK_STAT_SLOTS_BASE (MaxBackends + NUM_AUXILIARY_PROCS)
+
+/* POLAR: Native Pooler - use session ID for shared backends */
 #define POLAR_LOCK_STAT_BACKEND_INDEX() \
-    (CHECK_LOCK_STAT_BACKENDID_VALID(MyProcNumber) ? MyProcNumber : -1)
+	(IS_POLAR_SESSION_SHARED() \
+		? (polar_session()->id + POLAR_MAX_LOCK_STAT_SLOTS_BASE) \
+		: (CHECK_LOCK_STAT_BACKENDID_VALID(MyProcNumber) ? MyProcNumber : -1))
 
 extern polar_lwlock_stat polar_lwlock_stat_local_summary;
 extern polar_all_lwlocks_stat *polar_lwlocks_stat_array;

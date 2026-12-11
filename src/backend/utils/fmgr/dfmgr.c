@@ -34,6 +34,8 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "storage/fd.h"
+#include "storage/polar_session_context.h"
+#include "storage/proc.h"
 #include "storage/shmem.h"
 #include "utils/hsearch.h"
 
@@ -82,6 +84,14 @@ char	   *Dynamic_library_path;
 
 /* POLAR: GUC */
 bool		polar_suppress_preload_error;
+
+/*
+ * Name of the first library with a _PG_init() that this process preloaded
+ * through session_preload_libraries or local_preload_libraries, or NULL.  It
+ * points into that library's file_list entry, which is malloc'd and never
+ * freed once the load has got as far as _PG_init().
+ */
+static const char *polar_np_preload_dedicated_libname = NULL;
 
 /* POLAR end */
 
@@ -235,6 +245,23 @@ exit:
 
 
 /*
+ * Take the backend out of the pool if it preloaded a library with a
+ * _PG_init().  Called from polar_switch_to_session() when the backend is
+ * given a shared session, which is the first moment it has a client to keep.
+ */
+void
+polar_np_dedicate_for_preloaded_library(void)
+{
+	if (polar_np_preload_dedicated_libname != NULL &&
+		POLAR_NP_NOT_DEDICATED())
+	{
+		MyProc->polar_is_backend_dedicated = true;
+		elog(LOG, "polar native pooler set dedicated from internal_load_library '%s'",
+			 polar_np_preload_dedicated_libname);
+	}
+}
+
+/*
  * Load the specified dynamic-link library file, unless it already is
  * loaded.  Return the pg_dl* handle for the file.
  *
@@ -362,7 +389,31 @@ internal_load_library(const char *libname)
 		 */
 		PG_init = (PG_init_t) dlsym(file_scanner->handle, "_PG_init");
 		if (PG_init)
+		{
+			/*
+			 * A library with a _PG_init() takes the backend out of the pool.
+			 * One preloaded at backend startup can only be remembered, since
+			 * the backend has no client yet.
+			 */
+			bool		preloading = (polar_session_preload_libraries_in_progress &&
+									  POLAR_NATIVE_POOLER_ENABLE() &&
+									  IS_POLAR_BACKEND_SHARED());
+
+			if (preloading)
+			{
+				/* only the first one is kept; the backend leaves once */
+				if (!polar_np_preload_dedicated_libname)
+					polar_np_preload_dedicated_libname = file_scanner->filename;
+			}
+			else if (POLAR_NP_NOT_DEDICATED())
+			{
+				MyProc->polar_is_backend_dedicated = true;
+				elog(LOG, "polar native pooler set dedicated from internal_load_library '%s'",
+					 libname);
+			}
+
 			(*PG_init) ();
+		}
 
 		/* OK to link it into list */
 		if (file_list == NULL)

@@ -209,6 +209,12 @@ datamax-check-lite: | temp-install
 datamax-check: | temp-install
 	$(MAKE) -C src/test/polar_datamax check PROVE_FLAGS="$(PROVE_FLAGS)"
 
+# Native Pooler TAP suite and regression suites.
+npcheck: | temp-install
+	$(MAKE) -C src/test/polar_native_pooler check PROVE_FLAGS="$(PROVE_FLAGS)"
+	$(MAKE) -C src/test/regress check_np_fifo check_np_disposable \
+		check_np_dedicated check_np_oom
+
 # The ci-* targets run polar-check concurrently with check-world, so it cannot
 # rely on check-world to set up the temporary installation.
 polar-check: | temp-install
@@ -219,9 +225,9 @@ polar-check: | temp-install
 # make -jN they then start first instead of queueing behind every check-world
 # subdirectory and ending up on the critical path. They must be .PHONY: make
 # defers the non-phony ones until after check-world anyway.
-ci-full: plcheck dccheck-parallel datamax-check check-world polar-check
+ci-full: plcheck dccheck-parallel datamax-check npcheck check-world polar-check
 
-ci-quick: plcheck dccheck-lite datamax-check-lite check-world polar-check
+ci-quick: plcheck dccheck-lite datamax-check-lite npcheck check-world polar-check
 
 # PolarDB nodes in TAP tests use direct I/O for polar_datadir by default, so
 # their reads and writes wait for the disk. On slow CI disks this makes tests
@@ -230,7 +236,7 @@ ci-quick: plcheck dccheck-lite datamax-check-lite check-world polar-check
 ci-quick: export PG_TEST_POLAR_VFS_PROTOCOL = file
 
 .PHONY: plcheck dccheck-lite dccheck-parallel datamax-check datamax-check-lite \
-	ci-full ci-quick
+	npcheck ci-full ci-quick
 
 #
 # POLAR end

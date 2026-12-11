@@ -57,7 +57,7 @@ print "test relfilenode: $relfilenode\n";
 
 $node_replica->start;
 
-my $lsn = $node_primary->safe_psql($db, 'select pg_current_wal_insert_lsn();');
+my $lsn = $node_primary->safe_psql($db, 'select pg_current_wal_lsn();');
 $node_replica->poll_query_until($db,
 	"select pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn")
   or die 'replica did not catch up after initial load';
@@ -130,7 +130,7 @@ $result = $node_replica->safe_psql($db,
 	"select inject_fault('polar_stall_replay_frontier_publish', 'reset');");
 print "reset: $result\n";
 
-$lsn = $node_primary->safe_psql($db, 'select pg_current_wal_insert_lsn();');
+$lsn = $node_primary->safe_psql($db, 'select pg_current_wal_lsn();');
 $node_replica->poll_query_until($db,
 	"select pg_last_wal_replay_lsn() >= '$lsn'::pg_lsn")
   or die 'replica did not catch up after resume';

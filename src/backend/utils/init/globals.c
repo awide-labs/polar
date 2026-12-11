@@ -47,6 +47,7 @@ volatile uint32 QueryCancelHoldoffCount = 0;
 volatile uint32 CritSectionCount = 0;
 
 int			MyProcPid;
+int			MySessionPid;		/* POLAR: Native Pooler */
 pg_time_t	MyStartTime;
 TimestampTz MyStartTimestamp;
 struct ClientSocket *MyClientSocket;
@@ -120,6 +121,7 @@ pid_t		PostmasterPid = 0;
 bool		IsPostmasterEnvironment = false;
 bool		IsUnderPostmaster = false;
 bool		IsBinaryUpgrade = false;
+bool		IsPolarDispatcher = false;	/* POLAR: Native Pooler */
 
 bool		ExitOnAnyError = false;
 
@@ -145,6 +147,15 @@ int			MaxConnections = 100;
 int			max_worker_processes = 16;
 int			max_parallel_workers = 8;
 int			MaxBackends = 0;
+
+/* POLAR: Native Pooler */
+int			MaxPolarDispatcher = 0;
+int			MaxPolarSessions = 0;
+int			MaxPolarSharedBackends = 0;
+int			MaxPolarSessionsPerDispatcher = 0;
+int			MaxPolarSharedBackendsPerDispatcher = 0;
+
+/* POLAR end */
 
 /* GUC parameters for vacuum */
 int			VacuumBufferUsageLimit = 131072;

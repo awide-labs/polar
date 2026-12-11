@@ -827,6 +827,76 @@ AcceptConnection(pgsocket server_fd, ClientSocket *client_sock)
 }
 
 /*
+ * POLAR: Native Pooler
+ *
+ * polar_np_init_port_socket -- fill in the addresses of an already connected
+ *		socket and set the TCP options, as pq_init() does for a backend.
+ *
+ * Used by the dispatcher for the client sockets it receives from the
+ * postmaster.  Unlike pq_init(), this does not set up PqSendBuffer or
+ * FeBeWaitSet, and it reports failures to the log instead of exiting.
+ *
+ * RETURNS: STATUS_OK or STATUS_ERROR
+ */
+int
+polar_np_init_port_socket(Port *port)
+{
+	/* Get real client address of ALB / Native Pooler */
+	port->raddr.salen = sizeof(port->raddr.addr);
+	if (getpeername(port->sock,
+					(struct sockaddr *) &port->raddr.addr,
+					&port->raddr.salen) < 0)
+	{
+		ereport(LOG,
+				(errmsg("%s() failed: %m", "getpeername")));
+		return STATUS_ERROR;
+	}
+
+	/* fill in the server (local) address */
+	port->laddr.salen = sizeof(port->laddr.addr);
+	if (getsockname(port->sock,
+					(struct sockaddr *) &port->laddr.addr,
+					&port->laddr.salen) < 0)
+	{
+		ereport(LOG,
+				(errmsg("%s() failed: %m", "getsockname")));
+		return STATUS_ERROR;
+	}
+
+	/* select NODELAY and KEEPALIVE options if it's a TCP connection */
+	if (port->laddr.addr.ss_family != AF_UNIX)
+	{
+		int			on;
+
+#ifdef	TCP_NODELAY
+		on = 1;
+		if (setsockopt(port->sock, IPPROTO_TCP, TCP_NODELAY,
+					   (char *) &on, sizeof(on)) < 0)
+		{
+			ereport(LOG,
+					(errmsg("%s(%s) failed: %m", "setsockopt", "TCP_NODELAY")));
+			return STATUS_ERROR;
+		}
+#endif
+		on = 1;
+		if (setsockopt(port->sock, SOL_SOCKET, SO_KEEPALIVE,
+					   (char *) &on, sizeof(on)) < 0)
+		{
+			ereport(LOG,
+					(errmsg("%s(%s) failed: %m", "setsockopt", "SO_KEEPALIVE")));
+			return STATUS_ERROR;
+		}
+
+		(void) pq_setkeepalivesidle(tcp_keepalives_idle, port);
+		(void) pq_setkeepalivesinterval(tcp_keepalives_interval, port);
+		(void) pq_setkeepalivescount(tcp_keepalives_count, port);
+		(void) pq_settcpusertimeout(tcp_user_timeout, port);
+	}
+
+	return STATUS_OK;
+}
+
+/*
  * TouchSocketFiles -- mark socket files as recently accessed
  *
  * This routine should be called every so often to ensure that the socket

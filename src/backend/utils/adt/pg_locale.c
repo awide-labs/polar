@@ -69,6 +69,10 @@
 #include "utils/relcache.h"
 #include "utils/syscache.h"
 
+/* POLAR: Native Pooler */
+#include "storage/polar_session_context.h"
+#include "storage/proc.h"
+
 #ifdef USE_ICU
 #include <unicode/ucnv.h>
 #include <unicode/ustring.h>
@@ -219,6 +223,17 @@ pg_perm_setlocale(int category, const char *locale)
 #ifndef WIN32
 	result = setlocale(category, locale);
 #else
+
+	/*
+	 * On Windows the locale is set in the process environment, which the next
+	 * client of a pooled backend would inherit.  Take the backend out of the
+	 * pool.
+	 */
+	if (POLAR_NP_NOT_DEDICATED())
+	{
+		MyProc->polar_is_backend_dedicated = true;
+		elog(LOG, "polar native pooler set dedicated from pg_perm_setlocale");
+	}
 
 	/*
 	 * On Windows, setlocale(LC_MESSAGES) does not work, so just assume that

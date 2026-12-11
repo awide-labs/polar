@@ -95,6 +95,23 @@ extern void BumpStats(MemoryContext context, MemoryStatsPrintFunc printfunc,
 extern void BumpCheck(MemoryContext context);
 #endif
 
+/* polar_shm_aset.c */
+extern void *ShmAllocSetAlloc(MemoryContext context, Size size, int flags);
+extern void ShmAllocSetFree(void *pointer);
+extern void *ShmAllocSetRealloc(void *pointer, Size size, int flags);
+extern void ShmAllocSetReset(MemoryContext context);
+extern void ShmAllocSetDelete(MemoryContext context);
+extern MemoryContext ShmAllocSetGetChunkContext(void *pointer);
+extern Size ShmAllocSetGetChunkSpace(void *pointer);
+extern bool ShmAllocSetIsEmpty(MemoryContext context);
+extern void ShmAllocSetStats(MemoryContext context,
+							 MemoryStatsPrintFunc printfunc, void *passthru,
+							 MemoryContextCounters *totals,
+							 bool print_to_stderr);
+#ifdef MEMORY_CONTEXT_CHECKING
+extern void ShmAllocSetCheck(MemoryContext context);
+#endif
+
 /*
  * How many extra bytes do we need to request in order to ensure that we can
  * align a pointer to 'alignto'.  Since palloc'd pointers are already aligned
@@ -134,7 +151,7 @@ typedef enum MemoryContextMethodID
 	MCTX_11_UNUSED_ID,
 	MCTX_12_UNUSED_ID,
 	MCTX_13_UNUSED_ID,
-	MCTX_14_UNUSED_ID,
+	MCTX_POLAR_SHM_ASET_ID,		/* polar_shm_aset.c */
 	MCTX_15_RESERVED_WIPEDMEM_ID	/* 1111 occurs in wipe_mem'd memory */
 } MemoryContextMethodID;
 

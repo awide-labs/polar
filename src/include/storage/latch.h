@@ -158,6 +158,9 @@ typedef struct WaitEvent
 #ifdef WIN32
 	bool		reset;			/* Is reset of the event required? */
 #endif
+	/* POLAR: Native Pooler */
+	int			polar_index;	/* position in descriptors array (for
+								 * poll/win32) */
 } WaitEvent;
 
 /* forward declaration to avoid exposing latch.c implementation details */
@@ -181,6 +184,9 @@ extern void FreeWaitEventSetAfterFork(WaitEventSet *set);
 extern int	AddWaitEventToSet(WaitEventSet *set, uint32 events, pgsocket fd,
 							  Latch *latch, void *user_data);
 extern void ModifyWaitEvent(WaitEventSet *set, int pos, uint32 events, Latch *latch);
+
+/* POLAR: Native Pooler */
+extern void DeleteWaitEventFromSet(WaitEventSet *set, int event_pos);
 
 extern int	WaitEventSetWait(WaitEventSet *set, long timeout,
 							 WaitEvent *occurred_events, int nevents,

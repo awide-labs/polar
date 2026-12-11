@@ -28,6 +28,9 @@
 #include "utils/memutils.h"
 #include "utils/memutils_internal.h"
 #include "utils/memutils_memorychunk.h"
+
+/* POLAR */
+#include "storage/polar_session_context.h"
 #include "utils/guc.h"
 
 
@@ -116,6 +119,19 @@ static const MemoryContextMethods mcxt_methods[] = {
 	[MCTX_BUMP_ID].check = BumpCheck,
 #endif
 
+	/* POLAR: polar_shm_aset.c */
+	[MCTX_POLAR_SHM_ASET_ID].alloc = ShmAllocSetAlloc,
+	[MCTX_POLAR_SHM_ASET_ID].free_p = ShmAllocSetFree,
+	[MCTX_POLAR_SHM_ASET_ID].realloc = ShmAllocSetRealloc,
+	[MCTX_POLAR_SHM_ASET_ID].reset = ShmAllocSetReset,
+	[MCTX_POLAR_SHM_ASET_ID].delete_context = ShmAllocSetDelete,
+	[MCTX_POLAR_SHM_ASET_ID].get_chunk_context = ShmAllocSetGetChunkContext,
+	[MCTX_POLAR_SHM_ASET_ID].get_chunk_space = ShmAllocSetGetChunkSpace,
+	[MCTX_POLAR_SHM_ASET_ID].is_empty = ShmAllocSetIsEmpty,
+	[MCTX_POLAR_SHM_ASET_ID].stats = ShmAllocSetStats,
+#ifdef MEMORY_CONTEXT_CHECKING
+	[MCTX_POLAR_SHM_ASET_ID].check = ShmAllocSetCheck,
+#endif
 
 	/*
 	 * Reserved and unused IDs should have dummy entries here.  This allows us
@@ -131,7 +147,6 @@ static const MemoryContextMethods mcxt_methods[] = {
 	BOGUS_MCTX(MCTX_11_UNUSED_ID),
 	BOGUS_MCTX(MCTX_12_UNUSED_ID),
 	BOGUS_MCTX(MCTX_13_UNUSED_ID),
-	BOGUS_MCTX(MCTX_14_UNUSED_ID),
 	BOGUS_MCTX(MCTX_0_RESERVED_UNUSEDMEM_ID),
 	BOGUS_MCTX(MCTX_15_RESERVED_WIPEDMEM_ID)
 };
@@ -687,6 +702,29 @@ MemoryContextSetParent(MemoryContext context, MemoryContext new_parent)
 }
 
 /*
+ * POLAR: Native Pooler
+ * MemoryContextSetParentWithFallback
+ *		Set parent with fallback info for shared session contexts.
+ *
+ * A fallback already made is kept: chunks of the context may be in it.
+ */
+void
+MemoryContextSetParentWithFallback(MemoryContext context,
+								   MemoryContext new_parent, bool is_shared)
+{
+	if (!is_shared)
+		MemoryContextSetParent(context, new_parent);
+	else
+	{
+		MemoryContextSetParent(context, polar_session()->memory_context);
+		context->fallback.parent_name = new_parent->name;
+		context->fallback.parent_ident = new_parent->ident;
+	}
+}
+
+/* POLAR end */
+
+/*
  * MemoryContextAllowInCriticalSection
  *		Allow/disallow allocations in this memory context within a critical
  *		section.
@@ -1124,6 +1162,8 @@ MemoryContextCreate(MemoryContext node,
 	node->name = name;
 	node->ident = NULL;
 	node->reset_cbs = NULL;
+	/* MemoryContextDelete() reads it */
+	memset(&node->fallback, 0, sizeof(node->fallback));
 
 	/* OK to link node into context tree */
 	if (parent)
