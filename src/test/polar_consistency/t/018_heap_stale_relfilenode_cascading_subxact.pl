@@ -84,6 +84,13 @@ $node_replica2->append_conf('postgresql.conf',
 	"shared_buffers = 256kB\nwal_receiver_status_interval = '100ms'\n");
 
 $node_standby1->polar_create_slot($node_replica2->name);
+
+# Standby1 writes its logindex meta to shared storage only when its redo
+# starts, after pg_ctl has returned. A replica started before that fails with
+# "Failed to read logindex meta from shared storage".
+$node_primary->wait_for_catchup($node_standby1, 'replay',
+	$node_primary->lsn('write'));
+
 $node_replica2->start;
 
 # heap_race is the victim table. 5000 rows is ~80 pages, several times the
