@@ -46,7 +46,8 @@ my $pg_bulkload = $node_primary->installed_command('pg_bulkload');
 # Create test database and extension
 $node_primary->safe_psql('postgres', "CREATE DATABASE test_bulkload;");
 $node_primary->safe_psql('test_bulkload', "CREATE EXTENSION pg_bulkload;");
-$node_primary->safe_psql('test_bulkload',
+$node_primary->safe_psql(
+	'test_bulkload',
 	q{CREATE TABLE binout1 (
 		val1 smallint NOT NULL,
 		val2 integer NOT NULL,
@@ -65,7 +66,8 @@ open my $fh, '>', $csv or die "Cannot create $csv: $!";
 print $fh join("\n",
 	"11,12,13,14,15,1.1,1.2,test1",
 	"21,22,23,24,25,2.1,2.2,test2",
-	"31,32,33,34,35,3.1,3.2,test3") . "\n";
+	"31,32,33,34,35,3.1,3.2,test3")
+  . "\n";
 close $fh;
 
 # Control file for the BINARY output step (mirrors data/binout1.ctl).
@@ -92,20 +94,18 @@ my $prsfile = "$tempdir/binout1.prs";
 
 # Step 1: produce the BINARY output files.
 $node_primary->command_ok(
-	[ $pg_bulkload, '-d', 'test_bulkload', $ctl,
-	  '-i', $csv,
-	  '-o', 'TYPE=CSV',
-	  '-O', $out_bin,
-	  '-l', $logfile,
-	  '-P', $prsfile ],
+	[
+		$pg_bulkload, '-d', 'test_bulkload', $ctl,
+		'-i', $csv, '-o', 'TYPE=CSV',
+		'-O', $out_bin, '-l', $logfile,
+		'-P', $prsfile
+	],
 	'pg_bulkload writes the BINARY output files');
 
 # The regression: the output files must be non-empty.  With the VFS bug
 # they were 0 bytes despite the "successfully loaded" notice.
-ok(-e $out_bin && -s $out_bin > 0,
-	'binary output file is non-empty');
-ok(-e $out_ctl && -s $out_ctl > 0,
-	'sample control file is non-empty');
+ok(-e $out_bin && -s $out_bin > 0, 'binary output file is non-empty');
+ok(-e $out_ctl && -s $out_ctl > 0, 'sample control file is non-empty');
 
 # Step 2: reload the generated control file back into the table.
 $node_primary->command_ok(
@@ -113,13 +113,14 @@ $node_primary->command_ok(
 	'pg_bulkload reloads the BINARY output into the table');
 
 # The table must hold all three rows.  With the VFS bug it held zero.
-my $count = $node_primary->safe_psql('test_bulkload',
-	'SELECT COUNT(*) FROM binout1');
+my $count =
+  $node_primary->safe_psql('test_bulkload', 'SELECT COUNT(*) FROM binout1');
 is($count, '3', 'table holds all 3 rows after BINARY reload');
 
 my $rows = $node_primary->safe_psql('test_bulkload',
 	'SELECT val1, val2, val3, val8 FROM binout1 ORDER BY val1');
-is($rows, "11|12|13|test1\n21|22|23|test2\n31|32|33|test3",
+is( $rows,
+	"11|12|13|test1\n21|22|23|test2\n31|32|33|test3",
 	'BINARY reload preserves the row values');
 
 $node_primary->stop;

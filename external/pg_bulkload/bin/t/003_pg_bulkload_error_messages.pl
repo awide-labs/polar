@@ -105,8 +105,7 @@ $node_primary->command_fails_like(
 
 my ($stdout, $stderr) = $node_primary->run_command(
 	[ $pg_bulkload, '-d', 'postgres', $ctl_no_equals ]);
-like($stderr, qr/ERROR: invalid input/,
-	'stderr carries the error text');
+like($stderr, qr/ERROR: invalid input/, 'stderr carries the error text');
 unlike($stderr, qr/^ERROR:\s*$/m,
 	'stderr does not contain a bare ERROR: line');
 
