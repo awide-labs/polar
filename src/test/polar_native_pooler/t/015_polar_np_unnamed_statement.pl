@@ -78,7 +78,7 @@ sub on_both_backends
 # 1. Executed again after the move.
 on_both_backends('again');
 my $res = wire_exchange($ca,
-	    wire_parse("SELECT \$1::int + 1, $backend_pid_sql")
+		wire_parse("SELECT \$1::int + 1, $backend_pid_sql")
 	  . wire_bind('41')
 	  . wire_execute()
 	  . wire_sync());
@@ -135,7 +135,7 @@ on_both_backends('scanned as parsed');
 my $scs_on = 'SET standard_conforming_strings = on';
 wire_exchange($ca, wire_query('SET standard_conforming_strings = off'));
 wire_exchange($ca,
-	    wire_parse(q{SELECT 'a\'; SELECT 2 --'})
+		wire_parse(q{SELECT 'a\'; SELECT 2 --'})
 	  . wire_msg('P', "scs\0$scs_on\0" . pack('n', 0))
 	  . wire_msg('B', "\0scs\0" . pack('n n n', 0, 0, 0))
 	  . wire_execute()
@@ -171,7 +171,7 @@ sub set_by_named
 	my $name = 'set' . ++$named;
 
 	my $res = wire_exchange($ca,
-		    wire_msg('P', "$name\0$sql\0" . pack('n', 0))
+			wire_msg('P', "$name\0$sql\0" . pack('n', 0))
 		  . wire_msg('B', "\0$name\0" . pack('n n n', 0, 0, 0))
 		  . wire_execute()
 		  . wire_sync());
@@ -213,7 +213,7 @@ $np->reload_setting('DateStyle', 'ISO, MDY');
 # A literal takes its value at the Parse, a 'now' the Parse's time.
 on_both_backends('now');
 $res = wire_exchange($ca,
-	    wire_parse(q{SELECT timestamptz 'now'})
+		wire_parse(q{SELECT timestamptz 'now'})
 	  . wire_bind()
 	  . wire_execute()
 	  . wire_sync());

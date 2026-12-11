@@ -81,15 +81,17 @@ sub preload_dedicates
 
 	my $first = $np->psql_session(dbname => $dbname);
 	my $first_pid = backend_pid($first);
-	is($np->wait_log_count($loaded_re, $before + 1),
-		$before + 1, "$name: the first client's backend escalated");
+	is( $np->wait_log_count($loaded_re, $before + 1),
+		$before + 1,
+		"$name: the first client's backend escalated");
 
 	my $second = $np->psql_session(dbname => $dbname);
 	my $second_pid = backend_pid($second);
 	isnt($second_pid, $first_pid,
 		"$name: the second client landed on a different backend");
-	is($np->wait_log_count($loaded_re, $before + 2),
-		$before + 2, "$name: and its backend escalated too");
+	is( $np->wait_log_count($loaded_re, $before + 2),
+		$before + 2,
+		"$name: and its backend escalated too");
 
 	$first->quit;
 	$second->quit;
@@ -129,7 +131,8 @@ SKIP:
 #    backend that preloads the same file finds it on file_list and never
 #    reaches _PG_init() at all.
 #
-$node->append_conf('postgresql.conf', q{shared_preload_libraries = 'plpgsql'});
+$node->append_conf('postgresql.conf',
+	q{shared_preload_libraries = 'plpgsql'});
 $node->restart;
 
 my $any_re = qr/polar native pooler set dedicated from internal_load_library/;
@@ -150,8 +153,8 @@ is(backend_pid($shared2), $shared_pid,
 	'shared_preload_libraries: consecutive clients still share one backend');
 $shared2->quit;
 
-is($np->log_count($any_re), $before_shared,
-	'shared_preload_libraries: no escalation logged');
+is($np->log_count($any_re),
+	$before_shared, 'shared_preload_libraries: no escalation logged');
 
 # The same file named in session_preload_libraries is now a no-op load, so it
 # must not dedicate either.
@@ -166,8 +169,7 @@ is(backend_pid($again2), $again_pid,
 );
 $again2->quit;
 
-is($np->log_count($any_re), $before_shared,
-	'and logs no escalation either');
+is($np->log_count($any_re), $before_shared, 'and logs no escalation either');
 
 #
 # 4. Nothing crashed along the way.

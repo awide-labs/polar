@@ -54,7 +54,8 @@ my $np = PolarNativePooler->new($node);
 
 # 'disposable' hands the session to another backend after every statement,
 # which forces the handover with one client and no timing games.
-$node->append_conf('postgresql.conf',
+$node->append_conf(
+	'postgresql.conf',
 	np_conf(
 		backend_max_count => 8,
 		extra => q{polar_np_session_schedule_policy = 'disposable'}));
@@ -102,7 +103,8 @@ my $control = set_then_move("SELECT 'control'", 'SHOW search_path');
 ok(defined $control->{shown}, 'control: the session answered')
   or diag("session did not answer: $control->{error}");
 isnt($control->{after}, $control->{before},
-	'control: consecutive statements of one session run on different backends');
+	'control: consecutive statements of one session run on different backends'
+);
 
 #
 # 2 and 3.  Settings that have an extra; timezone_abbreviations is checked
@@ -195,7 +197,8 @@ foreach my $case (@without_extra)
 	my ($name, $set, $show, $want) = @$case;
 	my $r = set_then_move($set, "SHOW $show");
 
-	is($r->{shown}, $want, "$name: a setting with no extra still moves intact");
+	is($r->{shown}, $want,
+		"$name: a setting with no extra still moves intact");
 }
 
 #
@@ -272,7 +275,8 @@ my $set_win1251 = "SET client_encoding = 'WIN1251'; SELECT $backend_pid_sql";
 # it as WIN1251.
 my $ca = wire_connect($node, $user, database => $koi8u);
 my $set_pid = wire_exchange($ca, wire_query($set_win1251))->{rows}[0];
-my $moved = wire_exchange($ca,
+my $moved = wire_exchange(
+	$ca,
 	wire_query(
 		"INSERT INTO probe VALUES (1, '$a_win1251') RETURNING $backend_pid_sql"
 	));
@@ -325,7 +329,7 @@ is(backend_of($cd), $one_pid,
 
 $node->safe_psql($koi8u, 'DROP FUNCTION win1251_to_koi8u CASCADE');
 my $pipeline =
-    wire_parse("INSERT INTO probe VALUES (4, '$a_win1251')")
+	wire_parse("INSERT INTO probe VALUES (4, '$a_win1251')")
   . wire_bind()
   . wire_execute()
   . wire_sync();
@@ -524,7 +528,7 @@ my $fifo = eval {
 };
 my $fifo_error = $@;
 
-ok(defined $fifo && $fifo->{alive} eq 'alive',
+ok( defined $fifo && $fifo->{alive} eq 'alive',
 	'fifo: a session that set TimeZone survives giving the backend up and taking it back'
 ) or diag("session did not answer: $fifo_error");
 

@@ -35,7 +35,7 @@ use PostgreSQL::Test::Utils;
 use Test::More;
 use IO::Select;
 use IO::Socket::UNIX;
-use Socket qw(SOCK_STREAM);
+use Socket      qw(SOCK_STREAM);
 use Time::HiRes qw(time);
 
 use FindBin;
@@ -181,11 +181,13 @@ sub raw_connect
 	my ($name, $dbname) = @_;
 	my $sock = IO::Socket::UNIX->new(
 		Type => SOCK_STREAM,
-		Peer => $node->host . '/.s.PGSQL.' . $node->port)
-	  or die "could not connect to the node: $!";
+		Peer => $node->host . '/.s.PGSQL.' . $node->port
+	) or die "could not connect to the node: $!";
 	$dbname //= 'postgres';
 	my $startup = pack('N', 3 << 16) . "user\0$user\0database\0$dbname\0\0";
-	my $res = pump($sock, pack('N', length($startup) + 4) . $startup,
+	my $res = pump(
+		$sock,
+		pack('N', length($startup) + 4) . $startup,
 		want => [ 'Z', 1 ]);
 
 	is($res->{count}{Z}, 1, "$name: connected");
@@ -224,7 +226,7 @@ sub temp_function_count
 	my ($name) = @_;
 
 	return
-	    q{SELECT count(*) FROM pg_proc p JOIN pg_namespace n }
+		q{SELECT count(*) FROM pg_proc p JOIN pg_namespace n }
 	  . q{ON n.oid = p.pronamespace }
 	  . qq{WHERE n.nspname LIKE 'pg\\_temp%' AND p.proname = '$name'};
 }
@@ -290,7 +292,8 @@ my $res = pump($sock, $batch, want => [ 'Z', $queries + 1 ]);
 
 is($res->{written}, length($batch),
 	'pipelined batch: the dispatcher took all of it from the client');
-is($res->{count}{Z}, $queries + 1,
+is( $res->{count}{Z},
+	$queries + 1,
 	'pipelined batch: every query was answered');
 is($res->{errors}, '', 'pipelined batch: no query failed');
 
@@ -331,9 +334,11 @@ $sock = raw_connect('slow reader');
 
 my $slow_rows = 20000;
 
-syswrite($sock,
-	fe_query("SELECT i, repeat('r', 1000) FROM generate_series(1, $slow_rows) i"))
-  or die "could not send the query: $!";
+syswrite(
+	$sock,
+	fe_query(
+		"SELECT i, repeat('r', 1000) FROM generate_series(1, $slow_rows) i")
+) or die "could not send the query: $!";
 sleep(3);
 $res = pump($sock, '', want => [ 'Z', 1 ]);
 
@@ -364,7 +369,9 @@ close($sock);
 $node->safe_psql('postgres', 'CREATE TABLE hc_rows (i int)');
 
 $sock = raw_session_with_temp('hc_inflight');
-$res = pump($sock, fe_query('INSERT INTO hc_rows SELECT 1 FROM pg_sleep(1)'),
+$res = pump(
+	$sock,
+	fe_query('INSERT INTO hc_rows SELECT 1 FROM pg_sleep(1)'),
 	half_close => 1);
 
 is($res->{count}{C} // 0, 1, 'hc_inflight: the INSERT was answered');
@@ -394,7 +401,8 @@ $res = pump($sock, $batch, half_close => 1);
 
 is($res->{written}, length($batch),
 	'hc_pending: the dispatcher took the whole batch');
-is($res->{count}{Z} // 0, $pending + 1,
+is( $res->{count}{Z} // 0,
+	$pending + 1,
 	'hc_pending: every query was answered');
 ok($res->{closed}, 'hc_pending: then the server closed the connection');
 is($np->wait_for(temp_function_count('hc_pending'), '0'),
@@ -412,7 +420,8 @@ $res = pump($sock, $batch, half_close => 1);
 
 is($res->{written}, length($batch),
 	'hc_pending_pooled: the dispatcher took the whole batch');
-is($res->{count}{Z} // 0, $pending + 1,
+is( $res->{count}{Z} // 0,
+	$pending + 1,
 	'hc_pending_pooled: every query was answered');
 ok($res->{closed},
 	'hc_pending_pooled: then the server closed the connection');
@@ -428,7 +437,9 @@ $sock = raw_session_with_temp('hc_copy');
 $res = pump($sock, fe_query('COPY hc_copy FROM STDIN'), want => [ 'G', 1 ]);
 is($res->{count}{G}, 1, 'hc_copy: the server is in COPY IN');
 
-$res = pump($sock, fe_message('d', "1\n") . fe_message('d', "2\n"),
+$res = pump(
+	$sock,
+	fe_message('d', "1\n") . fe_message('d', "2\n"),
 	half_close => 1);
 
 ok($res->{closed}, 'hc_copy: the server closed the connection');

@@ -39,8 +39,9 @@ $node->start;
 
 $node->safe_psql('postgres', 'CREATE SEQUENCE sq');
 
-my $not_defined = qr/currval of sequence "sq" is not yet defined in this session/;
-my $no_lastval  = qr/lastval is not yet defined in this session/;
+my $not_defined =
+  qr/currval of sequence "sq" is not yet defined in this session/;
+my $no_lastval = qr/lastval is not yet defined in this session/;
 
 #
 # 1. A client must not inherit the sequence state of the client that used the
@@ -61,18 +62,16 @@ query_fails(
 	$second,
 	"SELECT currval('sq')",
 	'currval() fails in a session that never called nextval()',
-	$not_defined,
-	'currval() reports the right error');
+	$not_defined, 'currval() reports the right error');
 
 query_fails(
 	$second,
 	'SELECT lastval()',
 	'lastval() fails in a session that never called nextval()',
-	$no_lastval,
-	'lastval() reports the right error');
+	$no_lastval, 'lastval() reports the right error');
 
-is($node->safe_psql('postgres', 'SELECT 1'), '1',
-	'backend survived currval() on a sequence a previous client used');
+is($node->safe_psql('postgres', 'SELECT 1'),
+	'1', 'backend survived currval() on a sequence a previous client used');
 $second->quit;
 
 #
@@ -109,8 +108,7 @@ query_fails(
 	$a,
 	"SELECT currval('sq')",
 	'DISCARD SEQUENCES cleared session A',
-	$not_defined,
-	'session A reports the right error');
+	$not_defined, 'session A reports the right error');
 
 is($b->query_safe("SELECT currval('sq')"),
 	$val_b, 'DISCARD SEQUENCES in session A left session B untouched');
@@ -120,7 +118,9 @@ $b->query_safe("SELECT setval('sq', 1000)");
 is($b->query_safe("SELECT currval('sq')"),
 	'1000', 'setval() sets currval in the calling session');
 
-query_fails($a, "SELECT currval('sq')",
+query_fails(
+	$a,
+	"SELECT currval('sq')",
 	"session A did not pick up session B's setval()");
 
 $a->quit;
@@ -157,7 +157,8 @@ for my $i (1 .. $sessions)
 	$clean++ if $stderr =~ $not_defined;
 }
 
-is($reused, $sessions, "all $sessions clients were served by the same backend");
+is($reused, $sessions,
+	"all $sessions clients were served by the same backend");
 is($clean, $sessions,
 	"all $sessions clients started without the previous client's currval");
 

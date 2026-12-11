@@ -68,7 +68,7 @@ sub make_temp_function
 {
 	my ($session, $name, $body) = @_;
 	$session->query_safe(
-		"CREATE FUNCTION pg_temp.$name() RETURNS text AS "
+			"CREATE FUNCTION pg_temp.$name() RETURNS text AS "
 		  . "\$\$ SELECT '$body'::text \$\$ LANGUAGE sql");
 	return;
 }
@@ -107,7 +107,7 @@ $b->query_safe('BEGIN');
 $b->query_safe('CREATE TEMP TABLE oc(i int) ON COMMIT DROP');
 $b->query_safe('COMMIT');
 
-is( $a->query_safe('SELECT pg_temp.secret()'),
+is($a->query_safe('SELECT pg_temp.secret()'),
 	'session-A-private-data',
 	'session A still has its own temporary function');
 is(temp_schema($a), $a_schema, 'session A still owns the same schema');
@@ -123,8 +123,7 @@ is(backend_pid($c), backend_pid($b),
 
 # C is a fresh client on a backend that has served a temporary schema.  It must
 # have none of its own, and pg_temp must resolve to nothing for it.
-is(temp_schema($c), '0',
-	'a fresh client did not inherit a temporary schema');
+is(temp_schema($c), '0', 'a fresh client did not inherit a temporary schema');
 
 query_fails(
 	$c,
@@ -172,7 +171,9 @@ is( $tb->query_safe(
 	'an unqualified CREATE under search_path = pg_temp lands in the own schema'
 );
 
-query_fails($tb, 'SELECT * FROM atmp',
+query_fails(
+	$tb,
+	'SELECT * FROM atmp',
 	"the second client cannot see the first client's temp table");
 
 # Large values follow the same path: each temporary table's toast table has to
@@ -181,17 +182,18 @@ is( $ta->query_safe(
 		q{SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace}
 		  . q{ WHERE c.oid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'atmp'::regclass)}
 	),
-	'pg_toast_temp_' . $ta->query_safe(
+	'pg_toast_temp_'
+	  . $ta->query_safe(
 		q{SELECT substring(nspname from 'pg_temp_(.*)') FROM pg_namespace WHERE oid = pg_my_temp_schema()}
-	),
+	  ),
 	'the first client toasts into its own temp toast schema');
 isnt(
 	$tb->query_safe(
-		q{SELECT (SELECT relnamespace FROM pg_class}
+			q{SELECT (SELECT relnamespace FROM pg_class}
 		  . q{ WHERE oid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'probe2'::regclass))::text}
 	),
 	$ta->query_safe(
-		q{SELECT (SELECT relnamespace FROM pg_class}
+			q{SELECT (SELECT relnamespace FROM pg_class}
 		  . q{ WHERE oid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'atmp'::regclass))::text}
 	),
 	'the two clients toast into different temp toast schemas');
@@ -249,7 +251,7 @@ is($np->wait_for(temp_function_count('f_kill'), '0'),
 # 4. The search path resolves per session, not per backend.
 #
 $node->safe_psql('postgres',
-	'CREATE SCHEMA sa; CREATE TABLE sa.t(i int); '
+		'CREATE SCHEMA sa; CREATE TABLE sa.t(i int); '
 	  . 'CREATE SCHEMA sb; CREATE TABLE sb.t(i int)');
 
 my $pa = $np->psql_session();
@@ -262,7 +264,8 @@ $pb->query_safe('SET search_path = sb');
 
 # regclass output omits the schema when the schema is on the search path, so
 # ask the catalog which schema the name actually resolved in.
-my $resolve = q{SELECT coalesce((SELECT n.nspname FROM pg_class c }
+my $resolve =
+	q{SELECT coalesce((SELECT n.nspname FROM pg_class c }
   . q{JOIN pg_namespace n ON n.oid = c.relnamespace }
   . q{WHERE c.oid = to_regclass('t')), 'none')};
 
@@ -286,7 +289,8 @@ is($pa->query_safe($resolve), 'none', 'the schema does not exist yet');
 
 # Keep session B busy on the backend so that A is the parked one.
 $pb->query_safe('SELECT 1');
-$node->safe_psql('postgres', 'CREATE SCHEMA news; CREATE TABLE news.t(i int)');
+$node->safe_psql('postgres',
+	'CREATE SCHEMA news; CREATE TABLE news.t(i int)');
 $pb->query_safe('SELECT 1');
 
 is($pa->query_safe($resolve),
@@ -328,7 +332,8 @@ foreach my $i (1 .. $sessions)
 	$reused++ if $stdout eq $pooled_pid;
 }
 
-is($reused, $sessions, "all $sessions clients were served by the same backend");
+is($reused, $sessions,
+	"all $sessions clients were served by the same backend");
 is($node->safe_psql('postgres', 'SELECT 1'),
 	'1', 'the pooled backend survived them');
 
@@ -378,8 +383,7 @@ my $plan_pid = backend_pid($planner);
 my @planned = run_per_path_generation($planner, 'b', $functions,
 	sub { "SELECT public.f$_[0]()" });
 
-is(scalar(grep { $_ eq 'b' } @planned),
-	$functions, 'the plans read b.t');
+is(scalar(grep { $_ eq 'b' } @planned), $functions, 'the plans read b.t');
 
 # S sets path a on the other backend and bumps its generation into the
 # range.
@@ -404,16 +408,14 @@ is(backend_pid($s), $plan_pid, 'S moved to the backend with the plans');
 my @results = split(
 	/\n/,
 	$s->query_safe(
-		join(";\n", map { "SELECT public.f$_()" } (1 .. $functions)) . ';'
-	));
+		join(";\n", map { "SELECT public.f$_()" } (1 .. $functions)) . ';'));
 
 is(scalar(@results), $functions, 'every function returned a row');
 
 my @stale = grep { $results[ $_ - 1 ] ne 'a' } (1 .. $functions);
 is_deeply(\@stale, [],
 	"no function ran a plan built for another session's search path")
-  or diag('functions still reading b.t: '
-	  . join(', ', map { "f$_" } @stale));
+  or diag('functions still reading b.t: ' . join(', ', map { "f$_" } @stale));
 
 $s->query_safe('COMMIT');
 

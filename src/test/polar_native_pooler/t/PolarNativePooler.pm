@@ -164,7 +164,8 @@ sub log_count
 	my $node = $self->{node};
 	my $n = 0;
 
-	foreach my $file ($node->logfile, sort glob($node->data_dir . '/log/*.log'))
+	foreach
+	  my $file ($node->logfile, sort glob($node->data_dir . '/log/*.log'))
 	{
 		next unless -f $file;
 		my $text = PostgreSQL::Test::Utils::slurp_file($file);
@@ -350,7 +351,7 @@ sub create_path_tables
 		join(
 			'',
 			map {
-				"CREATE SCHEMA $_; CREATE TABLE $_.t(v text); "
+					"CREATE SCHEMA $_; CREATE TABLE $_.t(v text); "
 				  . "INSERT INTO $_.t VALUES ('$_');\n"
 			} @schemas));
 	return;
@@ -507,7 +508,7 @@ sub wire_bind
 	my (@params) = @_;
 
 	return wire_msg('B',
-		    "\0\0"
+			"\0\0"
 		  . pack('n n', 0, scalar @params)
 		  . join('', map { pack('N/a', $_) } @params)
 		  . pack('n', 0));
@@ -543,7 +544,7 @@ sub wire_login
 
 	$startup{database} //= 'postgres';
 	my $packet =
-	    pack('N', 3 << 16)
+		pack('N', 3 << 16)
 	  . "user\0$user\0"
 	  . join('', map { "$_\0$startup{$_}\0" } sort keys %startup) . "\0";
 	my $res = wire_exchange($sock, pack('N', length($packet) + 4) . $packet);

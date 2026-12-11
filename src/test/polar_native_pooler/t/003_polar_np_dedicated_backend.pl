@@ -65,7 +65,8 @@ $node->polar_init_primary;
 
 my $np = PolarNativePooler->new($node);
 
-$node->append_conf('postgresql.conf',
+$node->append_conf(
+	'postgresql.conf',
 	np_conf(
 		backend_max_count => 8,
 		extra => q{shared_preload_libraries = 'polar_monitor'}));
@@ -150,10 +151,12 @@ sub dedicates
 
 	my $doer = $np->psql_session();
 	my $doer_pid = backend_pid($doer);
-	is($doer_pid, $pooled_pid, "$name: the client started on the pooled backend");
+	is($doer_pid, $pooled_pid,
+		"$name: the client started on the pooled backend");
 
 	$doer->query_safe($action);
-	is($np->wait_log_count($log_re, $before + 1), $before + 1,
+	is( $np->wait_log_count($log_re, $before + 1),
+		$before + 1,
 		"$name: escalation logged exactly once");
 	$doer->quit;
 	settle();
@@ -179,8 +182,7 @@ sub must_fail
 	return sub {
 		my ($next, $name) = @_;
 
-		query_fails(
-			$next, $probe,
+		query_fails($next, $probe,
 			"$name: the next client cannot reach the state",
 			$probe_re, "$name: and fails for the right reason");
 	};
@@ -196,8 +198,7 @@ my $temp_re =
 $pooled_pid = dedicates(
 	'CREATE TEMP TABLE',
 	'CREATE TEMP TABLE atmp(i int)',
-	$temp_re,
-	must_fail('SELECT * FROM pg_temp.atmp', qr/does not exist/));
+	$temp_re, must_fail('SELECT * FROM pg_temp.atmp', qr/does not exist/));
 
 #
 # 2. The same table, created through search_path, without the word TEMP.
@@ -226,14 +227,14 @@ is(backend_pid($oncommit), $pooled_pid,
 $oncommit->query_safe(
 	'BEGIN; CREATE TEMP TABLE dropme(i int) ON COMMIT DROP; COMMIT');
 $np->log_barrier($oncommit);
-is($np->log_count($temp_re), $before_oncommit,
-	'ON COMMIT DROP temp table did not escalate');
+is($np->log_count($temp_re),
+	$before_oncommit, 'ON COMMIT DROP temp table did not escalate');
 $oncommit->quit;
 settle();
 
 my $after_oncommit = $np->psql_session();
-is(backend_pid($after_oncommit), $pooled_pid,
-	'ON COMMIT DROP left the backend in the pool');
+is(backend_pid($after_oncommit),
+	$pooled_pid, 'ON COMMIT DROP left the backend in the pool');
 $after_oncommit->quit;
 settle();
 
@@ -245,17 +246,20 @@ my $before_listen = $np->log_count($listen_re);
 
 my $listen = $np->psql_session();
 my $listen_pid = backend_pid($listen);
-is($listen_pid, $pooled_pid, 'LISTEN: the client started on the pooled backend');
+is($listen_pid, $pooled_pid,
+	'LISTEN: the client started on the pooled backend');
 
 $listen->query_safe('LISTEN leaked_channel');
-is($np->wait_log_count($listen_re, $before_listen + 1), $before_listen + 1,
+is( $np->wait_log_count($listen_re, $before_listen + 1),
+	$before_listen + 1,
 	'LISTEN: escalation logged exactly once');
 
 # Still once after a second LISTEN: POLAR_NP_NOT_DEDICATED() keeps the flag,
 # and the log line, from repeating.
 $listen->query_safe('LISTEN another_channel');
 $np->log_barrier($listen);
-is($np->log_count($listen_re), $before_listen + 1,
+is( $np->log_count($listen_re),
+	$before_listen + 1,
 	'LISTEN: the second LISTEN did not log again');
 $listen->quit;
 settle();
@@ -264,7 +268,7 @@ my $after_listen = $np->psql_session();
 $pooled_pid = backend_pid($after_listen);
 isnt($pooled_pid, $listen_pid,
 	'LISTEN: the next client landed on a different backend');
-is($after_listen->query_safe('SELECT count(*) FROM pg_listening_channels()'),
+is( $after_listen->query_safe('SELECT count(*) FROM pg_listening_channels()'),
 	'0', 'LISTEN: the next client is subscribed to nothing');
 $after_listen->quit;
 settle();
@@ -283,7 +287,8 @@ is($lock_pid, $pooled_pid,
 	'session advisory lock: the client started on the pooled backend');
 
 $lock->query_safe('SELECT pg_advisory_lock(4242)');
-is($np->wait_log_count($adv_re, $before_lock + 1), $before_lock + 1,
+is( $np->wait_log_count($adv_re, $before_lock + 1),
+	$before_lock + 1,
 	'session advisory lock: escalation logged exactly once');
 $lock->quit;
 settle();
@@ -302,13 +307,14 @@ is( $after_lock->query_safe(
 my $before_xact = $np->log_count($adv_re);
 $after_lock->query_safe('BEGIN; SELECT pg_advisory_xact_lock(4243); COMMIT');
 $np->log_barrier($after_lock);
-is($np->log_count($adv_re), $before_xact, 'xact advisory lock did not escalate');
+is($np->log_count($adv_re),
+	$before_xact, 'xact advisory lock did not escalate');
 $after_lock->quit;
 settle();
 
 my $after_xact = $np->psql_session();
-is(backend_pid($after_xact), $pooled_pid,
-	'xact advisory lock left the backend in the pool');
+is(backend_pid($after_xact),
+	$pooled_pid, 'xact advisory lock left the backend in the pool');
 $after_xact->quit;
 settle();
 
@@ -327,8 +333,8 @@ $vacuum->quit;
 settle();
 
 my $after_vacuum = $np->psql_session();
-is(backend_pid($after_vacuum), $pooled_pid,
-	'VACUUM left the backend in the pool');
+is(backend_pid($after_vacuum),
+	$pooled_pid, 'VACUUM left the backend in the pool');
 $after_vacuum->quit;
 settle();
 
@@ -344,7 +350,8 @@ is($hold_pid, $pooled_pid,
 	'WITH HOLD cursor: the client started on the pooled backend');
 
 $hold->query_safe('BEGIN; DECLARE c CURSOR WITH HOLD FOR SELECT 1; COMMIT');
-is($np->wait_log_count($hold_re, $before_hold + 1), $before_hold + 1,
+is( $np->wait_log_count($hold_re, $before_hold + 1),
+	$before_hold + 1,
 	'WITH HOLD cursor: escalation logged exactly once');
 $hold->quit;
 settle();
@@ -371,8 +378,8 @@ $nohold->quit;
 settle();
 
 my $after_nohold = $np->psql_session();
-is(backend_pid($after_nohold), $pooled_pid,
-	'plain cursor left the backend in the pool');
+is(backend_pid($after_nohold),
+	$pooled_pid, 'plain cursor left the backend in the pool');
 $after_nohold->quit;
 settle();
 
@@ -418,7 +425,8 @@ $pooled_pid = dedicates(
 $pooled_pid = dedicates(
 	'session private guc',
 	"SET temp_tablespaces = ''",
-	qr/polar native pooler set dedicated from session private guc 'temp_tablespaces'/);
+	qr/polar native pooler set dedicated from session private guc 'temp_tablespaces'/
+);
 
 #
 # 10. Turning polar_enable_native_pooler off inside a session.  The client has
@@ -427,7 +435,8 @@ $pooled_pid = dedicates(
 $pooled_pid = dedicates(
 	'polar_enable_native_pooler = off',
 	'SET polar_enable_native_pooler = off',
-	qr/polar native pooler set dedicated from disable 'polar_enable_native_pooler'/);
+	qr/polar native pooler set dedicated from disable 'polar_enable_native_pooler'/
+);
 
 #
 # The last three are driven by SIGHUP settings that change what the whole
@@ -445,7 +454,8 @@ settle();
 $pooled_pid = dedicates(
 	'guc in polar_np_dedicated_guc_names',
 	"SET statement_timeout = '5s'",
-	qr/polar native pooler set dedicated from dedicated guc 'statement_timeout'/);
+	qr/polar native pooler set dedicated from dedicated guc 'statement_timeout'/
+);
 
 #
 # 12. A function from a library named in polar_np_dedicated_extension_names.
@@ -469,7 +479,8 @@ is(backend_pid($ext_w), $pooled_pid,
 
 $ext_w->query_safe('SELECT polar_node_type()');
 $np->log_barrier($ext_w);
-is($np->log_count($ext_re), $before_warm,
+is($np->log_count($ext_re),
+	$before_warm,
 	'dedicated extension: nothing escalates while the list is empty');
 my $ext_w_pid = backend_pid($ext_w);
 $ext_w->quit;
@@ -487,7 +498,8 @@ $np->reload_setting('polar_np_dedicated_extension_names',
 	q{"$libdir/polar_monitor"});
 
 $ext_a->query_safe('SELECT 1');
-is($np->wait_log_count($ext_re, $before_hit + 1), $before_hit + 1,
+is( $np->wait_log_count($ext_re, $before_hit + 1),
+	$before_hit + 1,
 	'dedicated extension: escalation logged before the next command');
 $ext_a->query_safe('ROLLBACK');
 $_->quit foreach ($ext_a, @ext_a_others);
@@ -503,7 +515,8 @@ isnt($ext_b_pid, $ext_w_pid,
 # 12c. Cold backend: first resolution.
 my $before_miss = $np->log_count($ext_re);
 $ext_b->query_safe('SELECT polar_node_type()');
-is($np->wait_log_count($ext_re, $before_miss + 1), $before_miss + 1,
+is( $np->wait_log_count($ext_re, $before_miss + 1),
+	$before_miss + 1,
 	'dedicated extension: escalation logged on first resolution');
 $ext_b->query_safe('COMMIT');
 $ext_b->quit;
@@ -533,8 +546,8 @@ is(backend_pid($ext_e), $ext_d_pid,
 	'dedicated extension: an empty list leaves the backend in the pool');
 $ext_e->query_safe('SELECT polar_node_type()');
 $np->log_barrier($ext_e);
-is($np->log_count($ext_re), $before_off,
-	'dedicated extension: and escalates on neither');
+is($np->log_count($ext_re),
+	$before_off, 'dedicated extension: and escalates on neither');
 $ext_e->quit;
 settle();
 
@@ -564,7 +577,8 @@ $np->reload_setting('polar_np_dedicated_extension_names',
 	q{"$libdir/hstore"});
 
 $hs_a->query_safe('SELECT a = b FROM hs_probe');
-is($np->wait_log_count($hs_re, $before_hs + 1), $before_hs + 1,
+is( $np->wait_log_count($hs_re, $before_hs + 1),
+	$before_hs + 1,
 	'dedicated extension, type cache: escalation logged');
 $hs_a->query_safe('ROLLBACK');
 $_->quit foreach ($hs_a, @hs_a_others);
@@ -595,13 +609,15 @@ $pol_barrier->quit;
 my $before_policy = $np->log_count($policy_re);
 my $pol_a = $np->psql_session();
 my $pol_a_pid = backend_pid($pol_a);
-is($np->wait_log_count($policy_re, $before_policy + 1), $before_policy + 1,
+is( $np->wait_log_count($policy_re, $before_policy + 1),
+	$before_policy + 1,
 	'schedule policy dedicated: escalation logged');
 $pol_a->quit;
 
 my $pol_b = $np->psql_session();
 isnt(backend_pid($pol_b), $pol_a_pid,
-	'schedule policy dedicated: the next client landed on a different backend');
+	'schedule policy dedicated: the next client landed on a different backend'
+);
 $pol_b->quit;
 
 #
@@ -625,7 +641,8 @@ my $before_dbuser = $np->log_count($dbuser_re);
 
 my $dbu_a = $np->psql_session();
 my $dbu_a_pid = backend_pid($dbu_a);
-is($np->wait_log_count($dbuser_re, $before_dbuser + 1), $before_dbuser + 1,
+is( $np->wait_log_count($dbuser_re, $before_dbuser + 1),
+	$before_dbuser + 1,
 	'dedicated dbuser: the dispatcher logged the match');
 $dbu_a->quit;
 
