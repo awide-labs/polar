@@ -42,8 +42,9 @@
 #	                 slots end up inactive with stale (different) apply
 #	                 LSNs; the fix must drop both.
 #	    - Variant 4: paused walreceiver instead of a stopped replica. The
-#	                 replica process is alive but its walreceiver has been
-#	                 SIGSTOPped, so its apply_lsn is frozen and the slot
+#	                 replica process is alive but its startup process and
+#	                 walreceiver have been SIGSTOPped, so replay and its
+#	                 apply_lsn are frozen and the slot
 #	                 becomes inactive only when the primary's walsender
 #	                 hits wal_sender_timeout during shutdown. Once the
 #	                 primary is down, a SELECT on the replica must read
@@ -275,20 +276,24 @@ sub assert_no_checkpoint_blocked
 		"[$tag] no \"Checkpoint blocked\" warning emitted during shutdown");
 }
 
-# v5-specific companion to assert_no_checkpoint_blocked. Variant 5
-# deliberately keeps the slot ACTIVE until the shutdown flush-wait loop is
-# already spinning, then kills the walsender mid-loop. So, unlike v1-v4,
-# the loop may log "Checkpoint blocked. ... oldest apply lsn = L_seed"
-# (non-zero) before our SIGTERM lands -- it warns only while
-# consistent_lsn > oldest_apply_lsn -- so assert_no_checkpoint_blocked
-# (which flags any such warning) does not apply to this variant.
+# Companion to assert_no_checkpoint_blocked for variants 4 and 5, which
+# keep the slot ACTIVE into the shutdown checkpoint until the walsender
+# exits (v4: wal_sender_timeout, v5: our SIGTERM mid-loop). So, unlike
+# v1-v3, the flush-wait loop may log "Checkpoint blocked. ... oldest
+# apply lsn = L_seed" (non-zero) before the walsender exits -- it warns
+# only while consistent_lsn > oldest_apply_lsn -- so
+# assert_no_checkpoint_blocked (which flags any such warning) does not
+# apply to these variants.
 #
 # The release is read from the line the shutdown checkpoint logs when its
 # recompute releases oldest_apply_lsn to 0/0. Only the log past
 # $log_offset is scanned, so nothing from before the shutdown counts.
+# $walsender_exit is the message the walsender logs as it exits.
 sub assert_checkpoint_apply_lsn_released
 {
-	my ($primary, $tag, $log_offset, $walsender_pid, $apply_lsn_seed) = @_;
+	my ($primary, $tag, $log_offset, $walsender_pid, $walsender_exit,
+		$apply_lsn_seed)
+	  = @_;
 
 	defined $log_offset or die "[$tag] log offset is required";
 
@@ -297,9 +302,8 @@ sub assert_checkpoint_apply_lsn_released
 
 	my $exit_pos;
 	$exit_pos = $-[0]
-	  if $logtext =~
-	  /\[$walsender_pid\] [^\n]*FATAL:  terminating connection due to administrator command/;
-	ok(defined $exit_pos, "[$tag] walsender exited on our SIGTERM");
+	  if $logtext =~ /\[$walsender_pid\] [^\n]*\Q$walsender_exit\E/;
+	ok(defined $exit_pos, "[$tag] walsender exited: $walsender_exit");
 
 	# Log position and released value of every release.
 	my @releases;
@@ -508,9 +512,9 @@ subtest 'fast shutdown with two replicas, mixed pre/post-shutdown stops' => sub 
 };
 
 # -----------------------------------------------------------------------------
-# Variant 4: replica process is alive but its walreceiver is SIGSTOPped
-# (`stop_child('walreceiver')`), not the whole replica. The slot only
-# becomes inactive when the primary's walsender gives up on the frozen
+# Variant 4: replica process is alive but its startup process and
+# walreceiver are SIGSTOPped (`stop_child`), not the whole replica. The
+# slot only becomes inactive when the primary's walsender gives up on the frozen
 # receiver; once it does, the fix lets the shutdown checkpoint flush
 # future pages to shared storage without producing fullpage entries.
 # After the primary is down we deliberately read those future pages
@@ -550,6 +554,13 @@ subtest 'paused walreceiver: replica refuses to serve future pages after primary
 
 	seed_and_record_apply_lsn($primary, $replica, $tag);
 
+	# Freeze replay first. Pausing the walreceiver alone does not: until
+	# the startup process switches its WAL source from file to the
+	# walreceiver's queue it reads WAL straight from shared storage, and
+	# it would then replay the future pages (and even the primary's
+	# shutdown checkpoint) and serve them without error.
+	$replica->stop_child('startup');
+
 	# Pause the replica's walreceiver. The replica process keeps
 	# running and the slot stays active_pid != 0 (walsender is alive)
 	# until the primary's shutdown forces the walsender to give up.
@@ -563,14 +574,31 @@ subtest 'paused walreceiver: replica refuses to serve future pages after primary
 	is($slot_active_now, 't',
 		"[$tag] slot remains active while walreceiver is only paused");
 
+	# No feedback arrives any more, so this is the value the slot pins
+	# on oldest_apply_lsn until the walsender exits.
+	my $apply_lsn_frozen = $primary->safe_psql($regress_db,
+		q[SELECT polar_oldest_apply_lsn()]);
+	my $walsender_pid = $primary->safe_psql(
+		$regress_db,
+		qq[SELECT pid FROM pg_stat_replication
+		   WHERE application_name = '${\ $replica->name }']);
+	isnt($walsender_pid, '',
+		"[$tag] located primary walsender pid=$walsender_pid");
+
 	produce_future_pages($primary);
 
 	# Fast shutdown. With a paused walreceiver the walsender blocks on
 	# send, hits wal_sender_timeout, then exits -- only THEN does the
 	# slot become inactive and only then can the fix's skip_inactive
 	# branch kick in. Shutdown still completes well within our budget.
+	# Until then the flush-wait loop may log "Checkpoint blocked" with
+	# the frozen apply lsn, as in v5.
+	my $log_offset = -s $primary->logfile;
 	shutdown_primary_ok($primary, 'fast', $tag);
-	assert_no_checkpoint_blocked($primary, $tag);
+	assert_checkpoint_apply_lsn_released($primary, $tag, $log_offset,
+		$walsender_pid,
+		'LOG:  terminating walsender process due to replication timeout',
+		$apply_lsn_frozen);
 
 	# Primary is down; replica is still up with a frozen apply_lsn and
 	# pages on shared storage whose LSN is past it. A heap scan must
@@ -604,10 +632,11 @@ subtest 'paused walreceiver: replica refuses to serve future pages after primary
 		"[$tag] replica reported \"Read a future page due to timeout\" -- no silent wrong data"
 	);
 
-	# Resume the walreceiver so the replica can be torn down cleanly.
-	# The primary is gone so the walreceiver will just fail to
+	# Resume the walreceiver and startup so the replica can be torn down
+	# cleanly. The primary is gone so the walreceiver will just fail to
 	# reconnect, but the replica postmaster will then exit normally.
 	$replica->resume_child('walreceiver');
+	$replica->resume_child('startup');
 	$replica->stop('immediate', fail_ok => 1);
 };
 
@@ -762,10 +791,12 @@ subtest 'walsender exits mid-checkpoint exposes residual race' => sub {
 	# The shutdown checkpoint enters polar_flush_buffer_for_shutdown while
 	# the slot is still ACTIVE, so its flush-wait loop may log non-zero
 	# "Checkpoint blocked ... oldest apply lsn = L_seed" warnings before our
-	# SIGTERM lands -- expected for v5, unlike v1-v4.
+	# SIGTERM lands -- expected for v4 and v5, unlike v1-v3.
 	shutdown_primary_ok($primary, 'fast', $tag);
 	assert_checkpoint_apply_lsn_released($primary, $tag, $log_offset,
-		$walsender_pid, $apply_lsn_seed);
+		$walsender_pid,
+		'FATAL:  terminating connection due to administrator command',
+		$apply_lsn_seed);
 
 	# Reap the helper so it doesn't outlive the subtest.
 	waitpid($kill_pid, 0);
