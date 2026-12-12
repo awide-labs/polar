@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   owned by resource owner TopTransaction` when other sessions changed the
   catalog while the slot was being created (XCOM-281)
 
+### Performance
+
+- Compute page checksums with AVX2 on x86-64 CPUs that support it, chosen at run
+  time. (XCOM-282)
+
 ## [17.12.4] - 2026-12-11
 
 ### Added
