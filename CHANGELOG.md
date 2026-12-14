@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a proxy connection being able to register a session id already
+  held by a live backend (XCOM-281)
 - Fixed `pg_create_logical_replication_slot()` called from a PL/pgSQL
   function or procedure failing with `ERROR: snapshot reference ... is not
   owned by resource owner TopTransaction` when other sessions changed the

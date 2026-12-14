@@ -464,6 +464,17 @@ ok( proxy_safe_psql($node_primary, $display_sql . 'force_proxy;' . $pid_sql,
 is( proxy_psql($node_primary, $pid_sql, @client_addr, 200000000, $cancel_key),
 	0,
 	'set large proxy sid');
+
+# Regression test for a stale session id left in a recycled pg_stat_activity
+# slot by an exited backend: cycle the SID through all backend slots while
+# no backend holds it.
+my $max_conns = direct_safe_psql($node_primary, 'show max_connections');
+for (1 .. 2 * $max_conns)
+{
+	proxy_psql($node_primary, undef, @client_addr, $proxy_session_id,
+		$cancel_key);
+}
+
 ## fault injection
 # "set same proxy sid" asserts that the server rejects a connection that
 # tries to register an SID already held by another live backend. The SID
@@ -475,6 +486,17 @@ start_proxy_backend($node_primary);
 is( proxy_psql($node_primary, undef, @client_addr, $proxy_session_id, $cancel_key),
 	2,
 	'set same proxy sid');
+
+# Every probe must be rejected: a stale SID in a recycled backend slot
+# must not bypass the duplicate-SID check and steal the live backend's SID.
+my $sid_steals = 0;
+for (1 .. $max_conns)
+{
+	$sid_steals++
+	  if proxy_psql($node_primary, undef, @client_addr,
+		$proxy_session_id, $cancel_key) == 0;
+}
+is($sid_steals, 0, 'set same proxy sid from a recycled backend slot');
 is( proxy_psql($node_primary, undef, @client_addr, 10000000, $cancel_key),
 	2,
 	'set proxy sid too small 1');

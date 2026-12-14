@@ -427,6 +427,9 @@ pgstat_bestart(void)
 	{
 		lbeentry.polar_proxy = true;
 		lbeentry.polar_proxy_client_raddr = MyProcPort->polar_proxy_client_raddr;
+		lbeentry.polar_proxy_session_id = 0;
+		lbeentry.polar_proxy_cancel_key = 0;
+
 		if (MyProcPort->polar_proxy_session_id != 0)
 		{
 			polar_proxy_set_sid(MyProcPort->polar_proxy_session_id, &lbeentry);
