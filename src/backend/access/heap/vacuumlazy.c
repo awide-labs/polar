@@ -845,6 +845,8 @@ lazy_scan_heap(LVRelState *vacrel)
 	vacrel->next_unskippable_vmbuffer = InvalidBuffer;
 
 	/* Set up the read stream for vacuum's first pass through the heap */
+	update_vacuum_error_info(vacrel, NULL, VACUUM_ERRCB_PHASE_SCAN_HEAP,
+							 InvalidBlockNumber, InvalidOffsetNumber);
 	stream = read_stream_begin_relation(READ_STREAM_MAINTENANCE,
 										vacrel->bstrategy,
 										vacrel->rel,
@@ -863,6 +865,9 @@ lazy_scan_heap(LVRelState *vacrel)
 		void	   *per_buffer_data = NULL;
 		bool		got_cleanup_lock = false;
 
+		/* A stream read can fail on any block in the next batch. */
+		vacrel->blkno = InvalidBlockNumber;
+		vacrel->offnum = InvalidOffsetNumber;
 		vacuum_delay_point();
 
 		/*
@@ -938,17 +943,15 @@ lazy_scan_heap(LVRelState *vacrel)
 		if (!BufferIsValid(buf))
 			break;
 
+		vacrel->blkno = blkno = BufferGetBlockNumber(buf);
 		all_visible_according_to_vm = *((bool *) per_buffer_data);
 		CheckBufferIsPinnedOnce(buf);
 		page = BufferGetPage(buf);
-		blkno = BufferGetBlockNumber(buf);
 
 		vacrel->scanned_pages++;
 
-		/* Report as block scanned, update error traceback information */
+		/* Report the block being scanned */
 		pgstat_progress_update_param(PROGRESS_VACUUM_HEAP_BLKS_SCANNED, blkno);
-		update_vacuum_error_info(vacrel, NULL, VACUUM_ERRCB_PHASE_SCAN_HEAP,
-								 blkno, InvalidOffsetNumber);
 
 		/*
 		 * Pin the visibility map page in case we need to mark the page
@@ -1061,7 +1064,6 @@ lazy_scan_heap(LVRelState *vacrel)
 			UnlockReleaseBuffer(buf);
 	}
 
-	vacrel->blkno = InvalidBlockNumber;
 	if (BufferIsValid(vmbuffer))
 		ReleaseBuffer(vmbuffer);
 
@@ -2223,6 +2225,9 @@ lazy_vacuum_heap_rel(LVRelState *vacrel)
 		OffsetNumber offsets[MaxOffsetNumber];
 		int			num_offsets;
 
+		/* As in the first pass, the next read has no single current block. */
+		vacrel->blkno = InvalidBlockNumber;
+		vacrel->offnum = InvalidOffsetNumber;
 		vacuum_delay_point();
 
 		buf = read_stream_next_buffer(stream, (void **) &block);
@@ -2261,7 +2266,6 @@ lazy_vacuum_heap_rel(LVRelState *vacrel)
 	read_stream_end(stream);
 	TidStoreEndIterate(iter);
 
-	vacrel->blkno = InvalidBlockNumber;
 	if (BufferIsValid(vmbuffer))
 		ReleaseBuffer(vmbuffer);
 
