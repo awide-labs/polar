@@ -137,6 +137,15 @@ PolarDispatcherSISeg *polar_my_dispatcher_siseg_buffer = NULL;
 static char terminate_message[5] = {'X', 0, 0, 0, 4};
 #define terminate_message_len (5)
 
+/*
+ * Goes before our own Terminate once the client has logged in.  Inside COPY
+ * FROM STDIN, which a Terminate breaks, the backend fails the COPY on it; at
+ * top level it ignores it.
+ */
+static const char copy_fail_message[] = "f\0\0\0\x18" "client disconnected";
+StaticAssertDecl(sizeof(copy_fail_message) == 1 + 0x18,
+				 "CopyFail length does not match");
+
 /* die()'s ErrorResponse fields; the string's own NUL ends the list */
 static const char termination_fields[] = "SFATAL\0VFATAL\0C57P01\0"
 	"Mterminating connection due to administrator command\0";
@@ -256,9 +265,9 @@ backend_proc_take_base(BackendChannel *backend)
 }
 
 /*
- * Read what the backend saved before its last ReadyForQuery: the number of
- * that ReadyForQuery and its read count, both counted from the values saved
- * by backend_proc_take_base().  Returns false if the backend has exited.
+ * Read the numbers the backend saved last: the number of its last
+ * ReadyForQuery and its read count, both counted from the values saved by
+ * backend_proc_take_base().  Returns false if the backend has exited.
  */
 static bool
 backend_proc_get_mark(BackendChannel *backend, uint32 *ready, uint32 *read)
@@ -276,23 +285,26 @@ backend_proc_get_mark(BackendChannel *backend, uint32 *ready, uint32 *read)
 }
 
 /*
- * True if the backend had read all of the client's messages before its last
- * ReadyForQuery.
+ * True if the backend had read all of the client's messages when it saved its
+ * numbers last.  It reads the epilogue's CopyFail, which we do not count,
+ * without an answer.
  */
 static bool
 backend_proc_answered(BackendChannel *backend, ClientChannel *client)
 {
 	uint32		ready;
 	uint32		read;
+	uint32		received = (uint32) client->received_command_count;
 
 	return backend_proc_get_mark(backend, &ready, &read) &&
-		read == (uint32) client->received_command_count;
+		(read == received ||
+		 (client->is_copy_fail_sent && read == received + 1));
 }
 
 /*
- * True if the ReadyForQuery we just parsed is the backend's last one, and the
- * backend had read all of the client's messages before it.  If it is not the
- * last one, more answers are still on the way.
+ * True if no answer is on the way: the backend saved its numbers last for a
+ * ReadyForQuery that we have parsed, and had read all of the client's
+ * messages by then.
  */
 static bool
 backend_proc_ready(BackendChannel *backend, ClientChannel *client)
@@ -589,6 +601,40 @@ parse_auth_command_request(char* command)
 	return req;
 }
 
+/*
+ * With no backend and nothing queued, no COPY is going on: COPY data now is
+ * left from one that has ended, and a backend would ignore it.  Drop all the
+ * complete messages of it at the head of the buffer with one move, since a
+ * client can send many small ones.
+ */
+static void
+client_drop_stray_copy_data(ClientChannel *client)
+{
+	int32		len = 0;
+
+	if (client->backend != NULL || client->tx_size != 0)
+		return;
+
+	while (client->rx_pos - len >= 5 &&
+		   (client->buf[len] == 'd' || client->buf[len] == 'c' ||
+			client->buf[len] == 'f'))
+	{
+		int32		msg_len;
+
+		memcpy(&msg_len, client->buf + len + 1, sizeof(msg_len));
+		msg_len = pg_ntoh32(msg_len) + 1;
+		if (client->rx_pos - len < msg_len)
+			break;
+		len += msg_len;
+	}
+
+	if (len > 0)
+	{
+		client->rx_pos -= len;
+		memmove(client->buf, client->buf + len, client->rx_pos);
+	}
+}
+
 /* client main fiber */
 static
 PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_source))
@@ -762,6 +808,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	 * 2. main loop, async read/write of client and backend
 	 *----------------------------------------------------------------
 	 */
+	client->is_logged_in = true;
 	client->received_command_count = 0;
 	schedule_source = CLIENT_READABLE;
 	while(true)
@@ -784,6 +831,8 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 
 			if (unlikely(client->is_terminating))
 				goto wait_next_schedule;
+
+			client_drop_stray_copy_data(client);
 
 			/* parse client request */
 			{
@@ -809,10 +858,11 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 					{
 						if (unlikely(client->buf[msg_start] == 'X'))  /* session terminate */
 						{
+							/*
+							 * Drop it and what follows.  The epilogue sends our
+							 * own, after a CopyFail for a backend inside a COPY.
+							 */
 							client->is_terminating = true;
-							msg_start += msg_len;
-							command_count += 1;
-							/* drop command after 'X' command */
 							client->rx_pos = msg_start;
 							client->tx_size = msg_start;
 							client->received_command_count += command_count;
@@ -886,8 +936,9 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 							if (backend->buf[msg_start + 5] == 'I')	/* idle */
 							{
 								backend->dispatcher->proc->n_transactions += 1;
-								/* last message, and all answered */
+								/* last message, all answered, and not killed */
 								if (backend->rx_pos - msg_start == msg_len &&
+									!backend->is_killed &&
 									backend_proc_ready(backend, client))
 									backend->backend_is_ready = true;
 							}
@@ -937,11 +988,15 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 				goto error;
 		} /* if (schedule_source == BACKEND_ATTACHED || schedule_source == BACKEND_WRITEABLE) */
 		/*----------------------------------------------------------------
-		 * 2.4 CLIENT_WRITEABLE
+		 * 2.4 CLIENT_WRITEABLE or BACKEND_ANSWERED
 		 *----------------------------------------------------------------
 		 */
-		else if (schedule_source == CLIENT_WRITEABLE)
+		else if (schedule_source == CLIENT_WRITEABLE ||
+				 schedule_source == BACKEND_ANSWERED)
 		{
+			/* free_answered_backends() saw no ReadyForQuery is coming */
+			if (schedule_source == BACKEND_ANSWERED)
+				client->backend->backend_is_ready = true;
 			pt_result = client_channel_write(client);
 			if (unlikely(PT_EXITED_ERROR == pt_result))
 				goto error;
@@ -1017,6 +1072,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 		Assert(NULL == client->backend);
 		/* drop all remaining client input */
 		client->rx_pos = client->tx_pos = client->tx_size = 0;
+		client->received_command_count = 0;
 	}
 
 	/*
@@ -1047,21 +1103,29 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 
 	if (client->backend != NULL)
 	{
-		/* get here, backend must be ok */
-		if (!client->is_terminating)
+		/*
+		 * Get here, backend must be ok.  Our CopyFail and Terminate follow the
+		 * last complete message, so a partial one is dropped.  The login runs
+		 * no COPY, so a backend still logging the client in gets the
+		 * Terminate alone.
+		 */
+		if (client->tx_size + sizeof(copy_fail_message) +
+			terminate_message_len > client->buf_size)
 		{
-			ELOG_PNP(DEBUG5, "%p arrive !is_terminating  %d",
-				client, client->session ? client->session->id : -1);
-			/* make a 'X' command manually */
-			if (client->tx_size + terminate_message_len > client->buf_size)
-			{
-				client->buf_size = client->tx_size + terminate_message_len;
-				client->buf = repalloc(client->buf, client->buf_size);
-			}
-			memcpy(client->buf + client->tx_size, terminate_message, terminate_message_len);
-			client->tx_size += terminate_message_len;
-			client->rx_pos = client->tx_size;
+			client->buf_size = client->tx_size + sizeof(copy_fail_message) +
+				terminate_message_len;
+			client->buf = repalloc(client->buf, client->buf_size);
 		}
+		if (client->is_logged_in)
+		{
+			memcpy(client->buf + client->tx_size, copy_fail_message,
+				   sizeof(copy_fail_message));
+			client->tx_size += sizeof(copy_fail_message);
+			client->is_copy_fail_sent = true;
+		}
+		memcpy(client->buf + client->tx_size, terminate_message, terminate_message_len);
+		client->tx_size += terminate_message_len;
+		client->rx_pos = client->tx_size;
 
 		/*
 		 * Send the queued input and the Terminate, and pass the backend's
@@ -2711,7 +2775,9 @@ check_session_signal()
 				 * the session, but backend_is_ready is set only when we read
 				 * its ReadyForQuery.  Here we take the backend's lock while
 				 * we hold the session's lock.  No code takes them in the
-				 * other order.
+				 * other order.  A killed backend stays bound until it exits:
+				 * it can still read COPY data and save numbers that show
+				 * everything answered.
 				 */
 				if (backend != NULL &&
 					!backend_proc_answered(backend, client) &&
@@ -2725,6 +2791,8 @@ check_session_signal()
 						ereport(WARNING,
 								(errmsg("could not send signal to process %d: %m",
 										backend->backend_pid)));
+					else
+						backend->is_killed = true;
 					continue;
 				}
 				SpinLockRelease(&session->holding_lock);
@@ -2752,6 +2820,86 @@ check_session_signal()
 		pfree(signalling_sessions);
 		Assert(n_signalling_clients == 0);
 	}
+}
+
+/*
+ * True if the backend owes its client nothing though no ReadyForQuery says
+ * so, as after a failed COPY, whose leftover data it reads after its
+ * ReadyForQuery; see the PqMsg_CopyData case of PostgresMain().
+ */
+static bool
+backend_answered(BackendChannel *backend)
+{
+	ClientChannel *client = backend->client;
+	char		c;
+
+	/*
+	 * Bound, and not freed, dedicated or killed.  The client is not ending
+	 * and has sent messages since the bind; the login sends uncounted ones.
+	 * All the backend output that we have read is written.
+	 */
+	if (client == NULL || backend->backend_is_ready || backend->is_private ||
+		backend->is_killed || client->received_command_count == 0 ||
+		client->is_read_finished || client->is_terminating ||
+		client->is_signal_terminating ||
+		backend->rx_pos != 0 || backend->tx_size != 0)
+		return false;
+
+	/*
+	 * Its numbers show all of the client's messages read after a
+	 * ReadyForQuery that we have parsed.  The barrier pairs with the save's.
+	 */
+	if (pg_atomic_read_u32(&client->session->status) != PNPE_IDLE)
+		return false;
+	pg_read_barrier();
+	if (!backend_proc_ready(backend, client))
+		return false;
+
+	/* Nothing that it sent before it saved them is left unread. */
+	return recv(backend->backend_socket, &c, 1, MSG_PEEK) < 0 &&
+		(errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+/*
+ * Free the backends that backend_answered() finds, through their clients'
+ * fibers, as after a ReadyForQuery.  A free can move other backends between
+ * lists, so find them all first; nothing is deallocated until we return.
+ */
+static void
+free_answered_backends(void)
+{
+	HASH_SEQ_STATUS seq;
+	SessionPool *pool;
+	List	   *found = NIL;
+	ListCell   *lc;
+
+#ifdef FAULT_INJECTOR
+	/* tests count scans with it */
+	if (SIMPLE_FAULT_INJECTOR("polar_np_free_answered_backends") == FaultInjectorTypeSkip)
+		return;
+#endif
+
+	hash_seq_init(&seq, polar_my_dispatcher->pools);
+	while ((pool = hash_seq_search(&seq)) != NULL)
+	{
+		BackendChannel *backend;
+
+		list_for_each_entry(backend, &pool->live_backends_list, list_node)
+		{
+			if (backend_answered(backend))
+				found = lappend(found, backend);
+		}
+	}
+
+	foreach(lc, found)
+	{
+		BackendChannel *backend = lfirst(lc);
+
+		/* an earlier free may have changed it */
+		if (backend_answered(backend))
+			fiber_client_main(backend->client, BACKEND_ANSWERED);
+	}
+	list_free(found);
 }
 
 /*
@@ -2927,6 +3075,15 @@ dispatcher_loop()
 				list_del_init(&backend->list_node);
 				backend_channel_remove(backend);
 			}
+		}
+
+		/* about once a second, as such backends are rare, or when time goes back */
+		if (approximate_current_timestamp < polar_my_dispatcher->last_answered_check ||
+			approximate_current_timestamp >= polar_my_dispatcher->last_answered_check +
+			DISPATCHER_WAIT_TIMEOUT * USECS_PER_MSEC)
+		{
+			polar_my_dispatcher->last_answered_check = approximate_current_timestamp;
+			free_answered_backends();
 		}
 
 		check_session_signal();

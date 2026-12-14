@@ -380,8 +380,9 @@ struct PGPROC
 	pg_atomic_uint32 polar_np_read_count;
 
 	/*
-	 * Saved before each ReadyForQuery: its number in the high 32 bits and the
-	 * read count in the low 32 bits
+	 * Saved before each ReadyForQuery, and again after ignored COPY data: the
+	 * ReadyForQuery's number in the high 32 bits and the read count in the
+	 * low 32 bits
 	 */
 	pg_atomic_uint64 polar_np_ready_mark;
 	/* POLAR end */

@@ -210,6 +210,30 @@ static bool polar_init_checkinterrupts = false;
 /* How many ReadyForQuery messages this backend has sent to the client */
 static uint32 polar_np_ready_count = 0;
 
+/*
+ * Save, for the dispatcher, the number of a ReadyForQuery and how many client
+ * messages we have read.
+ */
+static inline void
+polar_np_save_ready_mark(uint32 ready)
+{
+	pg_atomic_write_membarrier_u64(&MyProc->polar_np_ready_mark,
+								   ((uint64) ready << 32) |
+								   pg_atomic_read_u32(&MyProc->polar_np_read_count));
+}
+
+/*
+ * COPY messages that reach the main loop, which ignores them without an
+ * answer.  A pooled backend does not enter the client's session for them.
+ */
+static inline bool
+polar_np_ignored_message(int firstchar)
+{
+	return firstchar == PqMsg_CopyData ||
+		firstchar == PqMsg_CopyDone ||
+		firstchar == PqMsg_CopyFail;
+}
+
 /* ----------------------------------------------------------------
  *		decls for routines only used in this file
  * ----------------------------------------------------------------
@@ -5137,9 +5161,7 @@ PostgresMain(const char *dbname, const char *username)
 			 * fails, we come back here and save the same numbers again.
 			 */
 			if (polar_np_pooled_backend)
-				pg_atomic_write_membarrier_u64(&MyProc->polar_np_ready_mark,
-											   ((uint64) (polar_np_ready_count + 1) << 32) |
-											   pg_atomic_read_u32(&MyProc->polar_np_read_count));
+				polar_np_save_ready_mark(polar_np_ready_count + 1);
 
 			if (polar_need_switch_session())
 			{
@@ -5176,7 +5198,8 @@ PostgresMain(const char *dbname, const char *username)
 		firstchar = ReadCommand(&input_message);
 
 		/* POLAR: Native Pooler - switch session after reading command */
-		if (polar_need_switch_session())
+		if (polar_need_switch_session() &&
+			!polar_np_ignored_message(firstchar))
 		{
 			/*
 			 * barrier keep order between ReadCommand and reading
@@ -5831,7 +5854,16 @@ PostgresMain(const char *dbname, const char *username)
 				 * Accept but ignore these messages, per protocol spec; we
 				 * probably got here because a COPY failed, and the frontend
 				 * is still sending data.
+				 *
+				 * No ReadyForQuery follows them, so out of the client's session
+				 * save the read count again with the last ReadyForQuery's
+				 * number: the dispatcher then sees them read and frees us.
 				 */
+				if (polar_np_pooled_backend && !IS_POLAR_SESSION_SHARED())
+				{
+					SIMPLE_FAULT_INJECTOR("polar_np_copy_data_ignored");
+					polar_np_save_ready_mark(polar_np_ready_count);
+				}
 				break;
 
 			default:

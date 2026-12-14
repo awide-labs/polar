@@ -35,6 +35,7 @@ our @EXPORT_OK = qw(
   wire_open
   wire_parse
   wire_query
+  wire_read_message
   wire_reply
   wire_sync
 );
@@ -419,6 +420,15 @@ sub _read_bytes
 	return $buf;
 }
 
+# Reads one message.  Returns its type and body.
+sub wire_read_message
+{
+	my ($sock) = @_;
+	my ($type, $len) = unpack('a N', _read_bytes($sock, 5));
+
+	return ($type, _read_bytes($sock, $len - 4));
+}
+
 # Reads up to ReadyForQuery, or to an error that closes the connection
 # instead.  Returns the error and the last notice message, the rows with their
 # columns joined by '|' and a NULL as an empty one, the command tag, the
@@ -431,8 +441,7 @@ sub wire_reply
 
 	while (1)
 	{
-		my ($type, $len) = unpack('a N', _read_bytes($sock, 5));
-		my $body = _read_bytes($sock, $len - 4);
+		my ($type, $body) = wire_read_message($sock);
 
 		if ($type eq 'E' || $type eq 'N')
 		{

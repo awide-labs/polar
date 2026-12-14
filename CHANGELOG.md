@@ -17,6 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed Native Pooler keeping a client's backend after a failed
+  `COPY ... FROM STDIN` until the client's next statement finished. A
+  client that disconnected in the middle of `COPY ... FROM STDIN` also
+  made its backend exit (XCOM-281)
 - Fixed an issue in Native Pooler where a client's backend could be
   handed over to another client while responses to the first client's
   pipelined queries were still pending. The client could wait forever
