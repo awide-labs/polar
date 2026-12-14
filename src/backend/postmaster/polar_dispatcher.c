@@ -1141,6 +1141,15 @@ PT_THREAD(fiber_backend_main(BackendChannel* backend, ScheduleSource schedule_so
 
 	closesocket(backend->pipes[0]);
 
+	SIMPLE_FAULT_INJECTOR("polar_np_backend_launched");
+
+	/*
+	 * This call may come from the waiting client's fiber.  Return, and read
+	 * the handshake on the next call, so that backend_reschedule() does not
+	 * call that fiber while it is running.
+	 */
+	PT_YIELD(&backend->pt);
+
 	PT_WAIT_THREAD_HANDLE_ERROR(
 		&backend->pt,
 		((

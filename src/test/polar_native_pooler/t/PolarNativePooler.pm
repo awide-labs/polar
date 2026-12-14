@@ -438,7 +438,11 @@ sub wire_reply
 			my %field = $body =~ /(.)([^\0]*)\0/g;
 
 			$res{ $type eq 'E' ? 'error' : 'notice' } = $field{M};
-			return \%res if $type eq 'E' && $field{V} =~ /^(?:FATAL|PANIC)$/;
+
+			# A dispatcher's own refusal has no severity, and closes too.
+			return \%res
+			  if $type eq 'E'
+			  && (!defined $field{V} || $field{V} =~ /^(?:FATAL|PANIC)$/);
 		}
 		elsif ($type eq 'D')
 		{

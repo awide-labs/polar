@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed the Native Pooler sometimes refusing a valid connection with
+  `invalid length of startup packet` on a busy server, when the connection
+  had to wait for a new pooled backend to start (XCOM-281)
 - Fixed a proxy connection being able to register a session id already
   held by a live backend (XCOM-281)
 - Fixed `pg_create_logical_replication_slot()` called from a PL/pgSQL
