@@ -40,9 +40,12 @@ $node_subscriber->start;
 $node_publisher->safe_psql('postgres', 'CREATE EXTENSION polar_monitor;');
 $node_publisher->safe_psql('postgres', 'CHECKPOINT;');
 
-# Setup logical replication
-$node_publisher->pgbench_init(dbname => 'postgres', scale => 10);
-$node_subscriber->pgbench_init(dbname => 'postgres', scale => 10);
+# Setup logical replication. Only the schema is needed here: the bulk-read
+# check below is driven by generate_wal() into pgbench_history, not by the
+# initial copy. Skip copy_data and keep scale small so tablesync of
+# pgbench_accounts cannot OOM-kill the subscriber under prove -jN.
+$node_publisher->pgbench_init(dbname => 'postgres', scale => 1);
+$node_subscriber->pgbench_init(dbname => 'postgres', scale => 1);
 $node_subscriber->safe_psql('postgres',
 	"truncate table pgbench_accounts, pgbench_branches, pgbench_history, pgbench_tellers"
 );
@@ -52,9 +55,9 @@ my $publisher_connstr = $node_publisher->connstr . ' dbname=postgres';
 $node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION $pub_name FOR ALL TABLES");
 $node_subscriber->safe_psql('postgres',
-	"CREATE SUBSCRIPTION $sub_name CONNECTION '$publisher_connstr application_name=$sub_name' PUBLICATION $pub_name"
+	"CREATE SUBSCRIPTION $sub_name CONNECTION '$publisher_connstr application_name=$sub_name' PUBLICATION $pub_name WITH (copy_data = false)"
 );
-$node_publisher->wait_for_catchup($sub_name);
+$node_subscriber->wait_for_subscription_sync($node_publisher, $sub_name);
 
 # Stop logical replication temporarily to accumulate WALs.
 $node_subscriber->safe_psql('postgres',
