@@ -160,8 +160,8 @@ sub start_proxy_backend
 	wait_for_proxy_sids_gone($node);
 
 	Task::start_new_task('proxy sleep', [$node], \&proxy_psql,
-		[ 'select pg_sleep(3);', @client_addr, $proxy_session_id, $cancel_key ],
-		Task::EXEC_ONCE, -3);
+		[ 'select pg_sleep(60);', @client_addr, $proxy_session_id, $cancel_key ],
+		Task::EXEC_ONCE, -60);
 	while (
 		direct_safe_psql($node,
 			$display_sql . 'force_proxy;' . $wait_proxy_sql) < 1)
@@ -444,6 +444,9 @@ is( proxy_safe_psql(
 	2,
 	'display method force_proxy from direct connection');
 
+direct_safe_psql($node_primary,
+	'select pg_terminate_backend(' . $proxy_session_id . ')');
+
 # Check proxy sid and cancel key
 is( proxy_safe_psql(
 		$node_primary, $display_sql . 'force_proxy;' . $pid_sql,
@@ -463,10 +466,10 @@ is( proxy_psql($node_primary, $pid_sql, @client_addr, 200000000, $cancel_key),
 	'set large proxy sid');
 ## fault injection
 # "set same proxy sid" asserts that the server rejects a connection that
-# tries to register an SID already held by another live backend.  The SID
-# used here ($proxy_session_id) was last held by the async pg_sleep(3) task
+# tries to register an SID already held by another live backend. The SID
+# used here ($proxy_session_id) was last held by the async pg_sleep(60) task
 # started in start_proxy_backend() above, but by the time we get here that
-# task has finished and the slot has been released.  Spawn a fresh async
+# task has been terminated and the slot has been released. Spawn a fresh async
 # backend so the SID is guaranteed to be in use when we probe it.
 start_proxy_backend($node_primary);
 is( proxy_psql($node_primary, undef, @client_addr, $proxy_session_id, $cancel_key),
