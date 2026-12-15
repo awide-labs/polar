@@ -61,13 +61,14 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 use Time::HiRes qw(time usleep);
-use POSIX ();
+use POSIX       ();
 
 my $db = 'postgres';
 my $shutdown_timeout = 30;
 $ENV{PGCTLTIMEOUT} = $shutdown_timeout;
 
 my @nodes_for_cleanup;
+
 END
 {
 	for my $n (@nodes_for_cleanup)
@@ -164,8 +165,7 @@ sub start_blocked_checkpoint
 	# 1. Freeze the replica's apply lsn so the online checkpoint below
 	#    blocks with a "Checkpoint blocked" warning we can wait for.
 	$replica->stop_child('startup');
-	my $frozen =
-	  $replica->safe_psql($db, q[SELECT pg_last_wal_replay_lsn()]);
+	my $frozen = $replica->safe_psql($db, q[SELECT pg_last_wal_replay_lsn()]);
 	$primary->poll_query_until($db,
 		qq[SELECT polar_oldest_apply_lsn() >= '$frozen'::pg_lsn])
 	  or die "[$tag] apply lsn never reached $frozen";
@@ -299,7 +299,7 @@ sub run_case
 	# The case only means something if the online checkpoint was
 	# redirected.
 	my $redirected = check_redirected($tag, $log);
-	SKIP:
+  SKIP:
 	{
 		# The control's only change can get flushed before the stop (seen
 		# once); then the checkpoint finishes on its own.
@@ -309,7 +309,8 @@ sub run_case
 			"[$tag] the online checkpoint was still waiting at shutdown");
 	}
 
-	ok($stop_ok, "[$tag] fast shutdown completed within ${shutdown_timeout}s");
+	ok($stop_ok,
+		"[$tag] fast shutdown completed within ${shutdown_timeout}s");
 
 	if (!$stop_ok)
 	{
@@ -318,10 +319,12 @@ sub run_case
 		# replayed past the old redo but not to the end of the WAL.
 		my $replayed =
 		  $replica->safe_psql($db, q[SELECT pg_last_wal_replay_lsn()]);
-		diag("[$tag] hang: replica replayed to $replayed, "
+		diag(   "[$tag] hang: replica replayed to $replayed, "
 			  . "WAL before redo ended at $before_redo, "
 			  . "unflushed tail ends at $tail");
-		unlike($log, qr/checkpoint starting: shutdown/,
+		unlike(
+			$log,
+			qr/checkpoint starting: shutdown/,
 			"[$tag] hang: the shutdown checkpoint never started");
 		ok( !lsn_lt($replica, $replayed, $before_redo),
 			"[$tag] hang: replica replayed up to the old redo");
@@ -386,8 +389,8 @@ sub run_walsender_case
 		"[$tag] walsender change stayed on block $blk_before");
 	note "[$tag] during the flush loop: flushed before the change "
 	  . "$flushed, change ends at $tail";
-	ok( $wsnd->query_safe(qq[SELECT '$flushed'::pg_lsn < '$tail'::pg_lsn])
-		  =~ /^t/,
+	ok( $wsnd->query_safe(qq[SELECT '$flushed'::pg_lsn < '$tail'::pg_lsn]) =~
+		  /^t/,
 		"[$tag] precondition: the walsender change was written after "
 		  . "the entry flush");
 
@@ -396,13 +399,17 @@ sub run_walsender_case
 
 	usleep(100_000) while -e $pidfile && time() < $t0 + $shutdown_timeout;
 	my $stop_ok = !-e $pidfile;
-	note sprintf("[%s] fast stop %s after %.1fs",
-		$tag, $stop_ok ? 'completed' : 'still running', time() - $t0);
+	note sprintf(
+		"[%s] fast stop %s after %.1fs",
+		$tag,
+		$stop_ok ? 'completed' : 'still running',
+		time() - $t0);
 
 	my $log = slurp_file($primary->logfile, $log_offset);
 	ok(check_redirected($tag, $log),
 		"[$tag] the online checkpoint was still waiting at shutdown");
-	ok($stop_ok, "[$tag] fast shutdown completed within ${shutdown_timeout}s");
+	ok($stop_ok,
+		"[$tag] fast shutdown completed within ${shutdown_timeout}s");
 
 	if ($stop_ok)
 	{
@@ -412,9 +419,11 @@ sub run_walsender_case
 	{
 		my $replayed =
 		  $replica->safe_psql($db, q[SELECT pg_last_wal_replay_lsn()]);
-		diag("[$tag] hang: replica replayed to $replayed, "
+		diag(   "[$tag] hang: replica replayed to $replayed, "
 			  . "walsender change ends at $tail");
-		unlike($log, qr/checkpoint starting: shutdown/,
+		unlike(
+			$log,
+			qr/checkpoint starting: shutdown/,
 			"[$tag] hang: the shutdown checkpoint never started");
 		ok(lsn_lt($replica, $replayed, $tail),
 			"[$tag] hang: replica is stuck before the walsender change");

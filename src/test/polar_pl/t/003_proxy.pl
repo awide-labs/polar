@@ -55,7 +55,7 @@ my $pid_sql = 'select pg_backend_pid()';
 my $count_proxy_sql =
   " select count(*) from pg_stat_activity where pid > $session_id_base";
 my $wait_proxy_sql =
-  " select count(*) from pg_stat_activity where pid = $proxy_session_id"
+	" select count(*) from pg_stat_activity where pid = $proxy_session_id"
   . " and state = 'active'";
 my $display_sql = 'set polar_session_id_display_method=';
 
@@ -97,7 +97,7 @@ sub direct_safe_psql
 	# primary.  A polling backend doing that would be counted as a proxy
 	# connection and could also hit "already in use" on the poll itself.
 	# The environment is restored when this function returns.
-	delete local @ENV{grep { /^_polar_proxy_/ } keys %ENV};
+	delete local @ENV{ grep { /^_polar_proxy_/ } keys %ENV };
 	return $node->safe_psql($dbname, $sql);
 }
 
@@ -110,11 +110,10 @@ sub wait_for_sid_gone
 	# before the process fully cleans up BackendStatusArray.  Poll
 	# pg_stat_activity until the slot is released so the next connection
 	# with the same SID does not get "already in use".
-	my $wait_sql =
-	  "select count(*) from pg_stat_activity where pid = $sid";
+	my $wait_sql = "select count(*) from pg_stat_activity where pid = $sid";
 	while (
-		direct_safe_psql($node,
-			$display_sql . 'force_proxy;' . $wait_sql) > 0)
+		direct_safe_psql($node, $display_sql . 'force_proxy;' . $wait_sql) >
+		0)
 	{
 		sleep(0.1);
 	}
@@ -131,8 +130,8 @@ sub wait_for_proxy_sids_gone
 	my $wait_sql =
 	  "select count(*) from pg_stat_activity where pid > $session_id_base";
 	while (
-		direct_safe_psql($node,
-			$display_sql . 'force_proxy;' . $wait_sql) > 0)
+		direct_safe_psql($node, $display_sql . 'force_proxy;' . $wait_sql) >
+		0)
 	{
 		sleep(0.1);
 	}
@@ -159,9 +158,16 @@ sub start_proxy_backend
 
 	wait_for_proxy_sids_gone($node);
 
-	Task::start_new_task('proxy sleep', [$node], \&proxy_psql,
-		[ 'select pg_sleep(60);', @client_addr, $proxy_session_id, $cancel_key ],
-		Task::EXEC_ONCE, -60);
+	Task::start_new_task(
+		'proxy sleep',
+		[$node],
+		\&proxy_psql,
+		[
+			'select pg_sleep(60);', @client_addr,
+			$proxy_session_id, $cancel_key
+		],
+		Task::EXEC_ONCE,
+		-60);
 	while (
 		direct_safe_psql($node,
 			$display_sql . 'force_proxy;' . $wait_proxy_sql) < 1)
@@ -349,13 +355,11 @@ if ($with_ssl)
 		@ssl_conn_prefix, @ssl_info, 'ssl_extension_info');
 
 	## fault injection
+	is(proxy_psql($node_primary, undef, undef, undef, @session_info, 0, 1),
+		2, 'primary direction connection enable ssl');
 	is( proxy_psql(
-			$node_primary, undef, undef, undef, @session_info, 0, 1),
-		2,
-		'primary direction connection enable ssl');
-	is( proxy_psql(
-			$node_primary, undef, @client_addr,
-			@session_info, @ssl_info, undef),
+			$node_primary, undef, @client_addr, @session_info,
+			@ssl_info, undef),
 		2,
 		'primary direction connection enable ssl missing cipher');
 	is( proxy_psql(
@@ -483,7 +487,8 @@ for (1 .. 2 * $max_conns)
 # task has been terminated and the slot has been released. Spawn a fresh async
 # backend so the SID is guaranteed to be in use when we probe it.
 start_proxy_backend($node_primary);
-is( proxy_psql($node_primary, undef, @client_addr, $proxy_session_id, $cancel_key),
+is( proxy_psql(
+		$node_primary, undef, @client_addr, $proxy_session_id, $cancel_key),
 	2,
 	'set same proxy sid');
 
@@ -497,9 +502,8 @@ for (1 .. $max_conns)
 		$proxy_session_id, $cancel_key) == 0;
 }
 is($sid_steals, 0, 'set same proxy sid from a recycled backend slot');
-is( proxy_psql($node_primary, undef, @client_addr, 10000000, $cancel_key),
-	2,
-	'set proxy sid too small 1');
+is(proxy_psql($node_primary, undef, @client_addr, 10000000, $cancel_key),
+	2, 'set proxy sid too small 1');
 is(proxy_psql($node_primary, undef, @client_addr, 0, $cancel_key),
 	2, 'set proxy sid too small 2');
 is(proxy_psql($node_primary, undef, @client_addr, $session_id, undef),
@@ -523,8 +527,7 @@ is( proxy_psql(
 	'proxy cancel self by pid with cancel key set');
 ## Cancel another backend
 proxy_safe_psql($node_primary,
-	'select pg_terminate_backend(' . $proxy_session_id . ')',
-	@client_addr);
+	'select pg_terminate_backend(' . $proxy_session_id . ')', @client_addr);
 start_proxy_backend($node_primary);
 is( proxy_safe_psql(
 		$node_primary,
@@ -535,21 +538,27 @@ is( proxy_safe_psql(
 start_proxy_backend($node_primary);
 is( proxy_safe_psql(
 		$node_primary,
-		$display_sql . 'local; select pg_cancel_backend(' . $proxy_session_id . ')',
+		$display_sql
+		  . 'local; select pg_cancel_backend('
+		  . $proxy_session_id . ')',
 		@client_addr),
 	't',
 	'proxy cancel another display method local');
 start_proxy_backend($node_primary);
 is( proxy_safe_psql(
 		$node_primary,
-		$display_sql . 'proxy; select pg_cancel_backend(' . $proxy_session_id . ')',
+		$display_sql
+		  . 'proxy; select pg_cancel_backend('
+		  . $proxy_session_id . ')',
 		@client_addr),
 	't',
 	'proxy cancel another display method proxy');
 start_proxy_backend($node_primary);
 is( proxy_safe_psql(
 		$node_primary,
-		$display_sql . 'force_proxy; select pg_cancel_backend(' . $proxy_session_id . ')',
+		$display_sql
+		  . 'force_proxy; select pg_cancel_backend('
+		  . $proxy_session_id . ')',
 		@client_addr),
 	't',
 	'proxy cancel another display method force_proxy');

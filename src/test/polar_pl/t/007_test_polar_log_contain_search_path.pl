@@ -50,7 +50,9 @@ $node_primary->start;
 
 # simple query to audit log
 $node_primary->safe_psql('postgres', "CREATE TABLE log_contain1(i int);");
-my $result = $node_primary->wait_for_log_entry("CREATE TABLE log_contain1(i int);", "audit");
+my $result =
+  $node_primary->wait_for_log_entry("CREATE TABLE log_contain1(i int);",
+	"audit");
 print("simple query to audit log result: " . $result);
 ok( index($result, "CREATE TABLE log_contain1(i int);") > 0
 	  && index($result, "\/*\"\$user\", public*\/") > 0,
@@ -89,7 +91,8 @@ $node_primary->pgbench(
 	});
 
 # execute query to slow log
-$result = $node_primary->wait_for_log_entry("select pg_sleep(1.5);", "slow", 2);
+$result =
+  $node_primary->wait_for_log_entry("select pg_sleep(1.5);", "slow", 2);
 print("execute query to slow log result: " . $result);
 ok( index($result, "select pg_sleep(1.5);") > 0
 	  && index($result, "\/*\"\$user\", public*\/") > 0,
@@ -112,7 +115,9 @@ $node_primary->pgbench(
 	});
 
 # execute query to audit log
-$result = $node_primary->wait_for_log_entry("CREATE TABLE log_contain2(i int);", "audit", 2);
+$result =
+  $node_primary->wait_for_log_entry("CREATE TABLE log_contain2(i int);",
+	"audit", 2);
 print("execute query to audit log result: " . $result);
 ok( index($result, "CREATE TABLE log_contain2(i int);") > 0
 	  && index($result, "\/*\"\$user\", public*\/") > 0,

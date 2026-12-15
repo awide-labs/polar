@@ -55,8 +55,9 @@ $node_primary->wait_for_catchup($node_replica);
 #    microsecond sleep. Use a small but measurable value so the test
 #    stays stable on slow CI machines.
 # ---------------------------------------------------------------------
-my $delay_us = 500_000;  # 0.5s
-my $tolerance_s = 0.450; # split point: delay-applied >= 450ms; no-delay < 450ms
+my $delay_us = 500_000;    # 0.5s
+my $tolerance_s =
+  0.450;    # split point: delay-applied >= 450ms; no-delay < 450ms
 
 my $timed_select_num = 0;
 
@@ -82,24 +83,28 @@ sub timed_select
 my $with_delay = timed_select($node_primary,
 	"SET polar_query_delay_us = $delay_us; SELECT 1;");
 cmp_ok($with_delay, '>=', $tolerance_s,
-	"polar_query_delay_us slows primary SELECT (>= ${tolerance_s}s, got $with_delay)");
+	"polar_query_delay_us slows primary SELECT (>= ${tolerance_s}s, got $with_delay)"
+);
 
-my $no_delay = timed_select($node_primary,
-	"SET polar_query_delay_us = 0; SELECT 1;");
+my $no_delay =
+  timed_select($node_primary, "SET polar_query_delay_us = 0; SELECT 1;");
 cmp_ok($no_delay, '<', $tolerance_s,
-	"polar_query_delay_us = 0 removes the delay (< ${tolerance_s}s, got $no_delay)");
+	"polar_query_delay_us = 0 removes the delay (< ${tolerance_s}s, got $no_delay)"
+);
 
 # Replica: same GUC value must NOT delay (RecoveryInProgress() gates).
 my $replica_delay = timed_select($node_replica,
 	"SET polar_query_delay_us = $delay_us; SELECT 1;");
 cmp_ok($replica_delay, '<', $tolerance_s,
-	"polar_query_delay_us is a no-op on replicas (< ${tolerance_s}s, got $replica_delay)");
+	"polar_query_delay_us is a no-op on replicas (< ${tolerance_s}s, got $replica_delay)"
+);
 
 # Non-SELECT on primary: must NOT delay (gate skips non-SelectStmt).
 my $non_select = timed_select($node_primary,
 	"SET polar_query_delay_us = $delay_us; INSERT INTO t VALUES (1);");
 cmp_ok($non_select, '<', $tolerance_s,
-	"polar_query_delay_us skips non-SELECT (< ${tolerance_s}s, got $non_select)");
+	"polar_query_delay_us skips non-SELECT (< ${tolerance_s}s, got $non_select)"
+);
 
 # ---------------------------------------------------------------------
 # 2. polar_startup_replay_delay_size - unit acceptance.
@@ -148,17 +153,16 @@ $node_primary->safe_psql('postgres',
 my $observed_gap = 0;
 for (1 .. 30)
 {
-	my $row = $node_replica->safe_psql(
-		'postgres',
+	my $row = $node_replica->safe_psql('postgres',
 		q(SELECT (pg_last_wal_receive_lsn() - pg_last_wal_replay_lsn())::text;)
 	);
 	chomp $row;
 	$observed_gap = $row + 0;
-	last if $observed_gap >= $min_lag_bytes / 2;    # half floor = clearly active
+	last if $observed_gap >= $min_lag_bytes / 2; # half floor = clearly active
 	sleep 1;
 }
 cmp_ok($observed_gap, '>=', $min_lag_bytes / 2,
-	"polar_startup_replay_delay_size enforces receive-vs-replay gap (>= "
+		"polar_startup_replay_delay_size enforces receive-vs-replay gap (>= "
 	  . ($min_lag_bytes / 2)
 	  . " bytes, observed $observed_gap)");
 
