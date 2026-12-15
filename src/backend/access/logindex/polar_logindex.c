@@ -2333,39 +2333,104 @@ polar_get_logindex_snapshot_storage_min_lsn(log_index_snapshot logindex_snapshot
 	return min_lsn;
 }
 
+/*
+ * The primary can reset the shared logindex on restart while the replica
+ * keeps running.  FLUSHED then no longer implies that the table is on disk.
+ * Requeue every such table before allowing writes, or the writer will keep
+ * looking for the same next table and the inserter could reuse its slot.
+ *
+ * Startup can still insert WAL and switch tables during promotion.  Snapshot
+ * the upper bound, then recheck each slot under its table lock.  New tables
+ * beyond that bound cannot have been flushed before the reset.  Once a slot
+ * is INACTIVE, startup cannot reuse it without first saving the table.
+ * Take table locks without the I/O lock, as in the flush path.
+ */
+static void
+log_index_requeue_unsaved_tables(log_index_snapshot logindex_snapshot,
+								 log_idx_table_id_t max_saved_tid)
+{
+	log_idx_table_id_t active_tid;
+
+	SpinLockAcquire(LOG_INDEX_SNAPSHOT_LOCK);
+	active_tid = LOG_INDEX_MEM_TBL_TID(LOG_INDEX_MEM_TBL_ACTIVE());
+	SpinLockRelease(LOG_INDEX_SNAPSHOT_LOCK);
+
+	for (log_idx_table_id_t tid = max_saved_tid + 1; tid <= active_tid; tid++)
+	{
+		int			mid = (tid - 1) % logindex_snapshot->mem_tbl_size;
+		log_index_mem_table table = LOG_INDEX_MEM_TBL(mid);
+		LWLock	   *lock = LOG_INDEX_MEM_TBL_LOCK(table);
+		uint32		state;
+		XLogRecPtr	min_lsn;
+
+		LWLockAcquire(lock, LW_EXCLUSIVE);
+		state = LOG_INDEX_MEM_TBL_STATE(table);
+
+		/* The sampled active table may already have become inactive. */
+		if (LOG_INDEX_MEM_TBL_TID(table) != tid ||
+			(state != LOG_INDEX_MEM_TBL_STATE_FLUSHED &&
+			 state != LOG_INDEX_MEM_TBL_STATE_INACTIVE &&
+			 !(tid == active_tid && state == LOG_INDEX_MEM_TBL_STATE_ACTIVE)))
+			ereport(FATAL,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot promote logindex \"%s\": table %llu is missing from memory and shared storage",
+							logindex_snapshot->dir, (unsigned long long) tid),
+					 errhint("Stop and start the postmaster to reset the storage mount and promotion state before requesting promotion again.")));
+
+		/* Inserts update the active table's LSNs under the snapshot lock. */
+		SpinLockAcquire(LOG_INDEX_SNAPSHOT_LOCK);
+		min_lsn = table->data.min_lsn;
+		SpinLockRelease(LOG_INDEX_SNAPSHOT_LOCK);
+
+		/* The primary may already have reused table IDs after the reset. */
+		if (min_lsn < logindex_snapshot->promoted_info.old_primary_saved_max_lsn)
+			ereport(FATAL,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot promote logindex \"%s\": table %llu overlaps the saved logindex",
+							logindex_snapshot->dir, (unsigned long long) tid),
+					 errhint("Stop and start the postmaster to reset the storage mount and promotion state before requesting promotion again.")));
+
+		if (state == LOG_INDEX_MEM_TBL_STATE_FLUSHED)
+			LOG_INDEX_MEM_TBL_SET_STATE(table, LOG_INDEX_MEM_TBL_STATE_INACTIVE);
+
+		LWLockRelease(lock);
+	}
+}
+
 void
 polar_replica_promote_logindex(log_index_snapshot logindex_snapshot, bool missing_ok)
 {
 	log_index_meta_t *meta = &logindex_snapshot->meta;
 	SlruShared	shared = logindex_snapshot->bloom_ctl.shared;
 	log_index_promoted_info_t *promoted_info = &logindex_snapshot->promoted_info;
-	log_idx_table_id_t max_saved_tid = LOG_INDEX_TABLE_INVALID_ID;
+	log_idx_table_id_t max_saved_tid;
 
 	LWLockAcquire(LOG_INDEX_IO_LOCK, LW_EXCLUSIVE);
 
-	if (log_index_get_meta(logindex_snapshot, meta))
+	if (!log_index_get_meta(logindex_snapshot, meta))
 	{
-		promoted_info->old_primary_saved_max_lsn = meta->max_lsn;
-		promoted_info->old_primary_saved_max_tid = meta->max_idx_table_id;
-		promoted_info->old_primary_max_tid = meta->max_idx_table_id;
+		if (!missing_ok)
+			elog(FATAL, "Failed to read logindex meta from shared storage");
 
-		max_saved_tid = meta->max_idx_table_id;
-	}
-	else if (missing_ok)
-	{
+		/* An absent fullpage index has no saved tables or LSN boundary. */
 		elog(WARNING, "Failed to get logindex meta from storage");
 		polar_logindex_snapshot_remove_data(logindex_snapshot);
 		MemSet(meta, 0, sizeof(log_index_meta_t));
 	}
-	else
-		elog(FATAL, "Failed to read logindex meta from shared storage");
+
+	max_saved_tid = meta->max_idx_table_id;
+	promoted_info->old_primary_saved_max_lsn = meta->max_lsn;
+	promoted_info->old_primary_saved_max_tid = max_saved_tid;
+	promoted_info->old_primary_max_tid = max_saved_tid;
+
+	LWLockRelease(LOG_INDEX_IO_LOCK);
+
+	/* Reconcile both sides of the saved table boundary before going writable. */
+	log_index_requeue_unsaved_tables(logindex_snapshot, max_saved_tid);
+	log_index_update_replica_table_state(logindex_snapshot, max_saved_tid);
 
 	shared->polar_replica_promoting = true;
 	pg_atomic_fetch_or_u32(&logindex_snapshot->state, POLAR_LOGINDEX_STATE_WRITABLE);
-	LWLockRelease(LOG_INDEX_IO_LOCK);
-
-	/* Force to update logindex table which is inactive to be flushed */
-	log_index_update_replica_table_state(logindex_snapshot, max_saved_tid);
 
 	elog(LOG, "Logindex %s is promoted", logindex_snapshot->dir);
 	POLAR_LOG_LOGINDEX_META_INFO(meta);

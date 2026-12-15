@@ -19,6 +19,10 @@ CREATE FUNCTION test_logindex()
 RETURNS int4 STRICT
 AS 'MODULE_PATHNAME' LANGUAGE C;
 
+CREATE FUNCTION test_logindex_promote(inactive boolean, overlap boolean)
+RETURNS boolean STRICT
+AS 'MODULE_PATHNAME' LANGUAGE C;
+
 CREATE FUNCTION test_fullpage()
 RETURNS int4 STRICT
 AS 'MODULE_PATHNAME' LANGUAGE C;

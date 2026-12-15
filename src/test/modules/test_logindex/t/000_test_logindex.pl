@@ -47,6 +47,25 @@ $node_primary->safe_psql($regress_db, 'CREATE EXTENSION test_logindex;');
 my $ret = $node_primary->safe_psql($regress_db, 'select test_logindex();');
 is($ret, '0', 'succ to execute test_logindex()!');
 
+# A reset can move the saved max LSN past a table still held by the replica.
+# Each rejected promotion raises FATAL, so use a separate connection per case.
+for my $state (qw(active inactive))
+{
+	my $inactive = $state eq 'inactive' ? 'true' : 'false';
+	my ($rc, $out, $err) = $node_primary->psql($regress_db,
+		"SELECT test_logindex_promote($inactive, true)");
+	isnt($rc, 0, "promotion rejects an overlapping $state table");
+	like(
+		$err,
+		qr/FATAL: .*table \d+ overlaps the saved logindex/,
+		"reported the overlap in the $state table");
+
+	is( $node_primary->safe_psql(
+			$regress_db, "SELECT test_logindex_promote($inactive, false)"),
+		't',
+		"equal LSN at the $state table boundary preserves the active table");
+}
+
 $ret = $node_primary->safe_psql($regress_db, 'select test_bitpos();');
 is($ret, '0', 'succ to execute test_bitpos()!');
 

@@ -17,6 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a shutdown hang after promoting a shared-storage replica that
+  stayed online while the previous primary restarted and reset the
+  shared logindex. If the previous primary has written new logindex
+  data that overlaps the replica’s retained logindex tables, promotion
+  fails with an error. Restart the replica before retrying promotion
+  (XCOM-289)
 - Fixed a replica failing with "could not read blocks ... read only 0 of
   8192 bytes" after a restart when reading a relation that vacuum on the
   primary had truncated (XCOM-289)
