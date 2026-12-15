@@ -29,6 +29,10 @@ my ($node_primary, $node_standby1, $node_replica2);
 
 END
 {
+	# The commands below reset $?, which Cluster.pm's END reads to decide
+	# whether to remove the node directories, server logs included.
+	local $?;
+
 	return unless defined $node_primary;
 
 	# Resume replay so standby1 is not left blocked in the cascading barrier

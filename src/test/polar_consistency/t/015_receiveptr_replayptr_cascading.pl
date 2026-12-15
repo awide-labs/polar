@@ -46,6 +46,10 @@ $node_replica2->start;
 # shutdown checkpoint can complete and pg_checksums post-check passes.
 END
 {
+	# The commands below reset $?, which Cluster.pm's END reads to decide
+	# whether to remove the node directories, server logs included.
+	local $?;
+
 	return unless defined $node_primary;
 	$node_replica2->stop('immediate', fail_ok => 1) if defined $node_replica2;
 	if (defined $node_standby1)
