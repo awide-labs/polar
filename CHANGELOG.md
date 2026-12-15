@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a replica failing with "could not read blocks ... read only 0 of
+  8192 bytes" after a restart when reading a relation that vacuum on the
+  primary had truncated (XCOM-289)
 - Fixed a replica sometimes failing to start under heavy system load with
   `FATAL: async lock replay: startup@polar_alr_launch_worker:
   launch worker failed` (XCOM-289)
