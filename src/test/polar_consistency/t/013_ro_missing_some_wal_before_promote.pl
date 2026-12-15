@@ -105,7 +105,9 @@ $node_primary->stop('i');
 $node_replica->promote_async;
 
 # wait for replica to shutdown
-for ($time = 0; $time < $PostgreSQL::Test::Utils::timeout_default;
+for (
+	$time = 0;
+	$time < $PostgreSQL::Test::Utils::timeout_default;
 	$time = $time + 1)
 {
 	if (kill(0, $node_replica->{_pid}) != 0)

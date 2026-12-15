@@ -94,8 +94,7 @@ print "startup suspended in the parse/publish window: $result\n";
 # re-arm OUTDATE instead of losing it. The value is still 'old' here either
 # way, because the record is not replayable yet.
 $result = $node_replica->safe_psql($db, 'select val from test where id = 1;');
-is($result, 'old',
-	'read during the window sees the pre-update value');
+is($result, 'old', 'read during the window sees the pre-update value');
 
 # Step 4: let the startup publish the record and catch up.
 $result = $node_replica->safe_psql($db,

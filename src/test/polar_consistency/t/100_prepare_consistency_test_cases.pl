@@ -26,9 +26,9 @@ use PolarDB::DCRegression;
 use POSIX ();
 use IO::Pipe;
 use IPC::Run;
-use Cwd qw(abs_path);
+use Cwd            qw(abs_path);
 use File::Basename qw(dirname fileparse);
-use List::Util qw(sum0);
+use List::Util     qw(sum0);
 
 # No need to use pgbench while preparing sql files
 $ENV{with_pgbench} = 0;
@@ -213,8 +213,10 @@ sub replay_schedule
 						$psql, '-XAtq', '--set=SORT_RESULT=on',
 						'-d', $connstr, '-f', $sql
 					],
-					'<', \undef,
-					'>', "$out_dir/$test.out",
+					'<',
+					\undef,
+					'>',
+					"$out_dir/$test.out",
 					'2>&1',
 					IPC::Run::timeout(
 						10 * $PostgreSQL::Test::Utils::timeout_default));
@@ -248,9 +250,8 @@ PostgreSQL::Test::Utils::system_or_bail("cp", "-frp", "$regress_sql_dir",
 # Parse schedule files directly to build the test list. This replaces
 # the old handle_prepare_check_result() which parsed pg_regress log output.
 my @source_schedules = (
-	["$regress_dir/parallel_schedule", "parallel_schedule", "pg"],
-	["$regress_dir/polar_check_schedule", "polar_check_schedule", "pg"],
-);
+	[ "$regress_dir/parallel_schedule", "parallel_schedule", "pg" ],
+	[ "$regress_dir/polar_check_schedule", "polar_check_schedule", "pg" ],);
 
 my @prepare_results = ();
 foreach my $sched (@source_schedules)
@@ -320,7 +321,8 @@ foreach my $res (@prepare_results)
 	{
 		next unless $it->{type} eq 'test';
 		my ($tests) = $it->{line} =~ /^test:\s*(.+)/;
-		push @sizes, sum0(map { -s "$sql_dir/$_.sql" // 0 } split(' ', $tests));
+		push @sizes,
+		  sum0(map { -s "$sql_dir/$_.sql" // 0 } split(' ', $tests));
 	}
 	my $total_size = sum0(@sizes);
 	my @chunk_ends;
@@ -360,9 +362,9 @@ foreach my $res (@prepare_results)
 		# preamble (latest value per key wins) and emitted once before the
 		# first in-range test. polar_guc lines WITHIN the chunk are emitted
 		# in place to preserve ordering with subsequent tests.
-		my %preamble;            # key -> latest guc line
-		my @preamble_order;      # keys in order of first appearance
-		my $seen = 0;            # number of test: lines processed so far
+		my %preamble;          # key -> latest guc line
+		my @preamble_order;    # keys in order of first appearance
+		my $seen = 0;          # number of test: lines processed so far
 		my $preamble_emitted = 0;
 
 		foreach my $it (@items)
@@ -390,8 +392,8 @@ foreach my $res (@prepare_results)
 				if ($seen <= $start_test)
 				{
 					push @preamble_order, $it->{key}
-					  unless exists $preamble{$it->{key}};
-					$preamble{$it->{key}} = $it->{line};
+					  unless exists $preamble{ $it->{key} };
+					$preamble{ $it->{key} } = $it->{line};
 				}
 				else
 				{
@@ -433,7 +435,8 @@ sub dump_cores
 sub prepare_work_item
 {
 	my ($wi) = @_;
-	my ($schedule_file, $sql_dir, $mode, $prefix_file) = @{ $work_items[$wi] };
+	my ($schedule_file, $sql_dir, $mode, $prefix_file) =
+	  @{ $work_items[$wi] };
 	my $replay_dir =
 	  "$PostgreSQL::Test::Utils::tmp_check/dccheck_replay_w${wi}";
 
@@ -477,8 +480,7 @@ sub prepare_work_item
 				"${replay_dir}_p1")
 			  if defined $prefix_file;
 
-			my $failed =
-			  $regress->test($schedule_file, $sql_dir, \@replicas);
+			my $failed = $regress->test($schedule_file, $sql_dir, \@replicas);
 
 			$node_p1->stop;
 			$node_p1->clean_node();
@@ -505,8 +507,7 @@ sub prepare_work_item
 	## Phase 2: primary + synchronous replica
 	print "Worker $wi: phase 2 for $schedule_file\n";
 
-	my $failed =
-	  $regress_p2->test($schedule_file, $sql_dir, \@replicas_p2);
+	my $failed = $regress_p2->test($schedule_file, $sql_dir, \@replicas_p2);
 	dump_cores() if $failed;
 
 	my @nodes = ($node_p2, $node_r1);
@@ -517,7 +518,8 @@ sub prepare_work_item
 	return $failed;
 }
 
-note "Spawning " . scalar(@work_items)
+note "Spawning "
+  . scalar(@work_items)
   . " workers, at most $num_workers at a time"
   . " (max_live_children=$DCRegression::max_live_children)";
 
@@ -530,7 +532,7 @@ my $next_wi = 0;
 
 while (%running or ($next_wi < @work_items and !$any_failed))
 {
-	while ($next_wi < @work_items
+	while ( $next_wi < @work_items
 		and keys %running < $num_workers
 		and !$any_failed)
 	{
@@ -584,8 +586,9 @@ while (%running or ($next_wi < @work_items and !$any_failed))
 	my $worker_ok = ($exit_code == 0 && $result eq "OK");
 
 	ok($worker_ok,
-		"Worker $w->{idx}: prepare test cases for $sched in "
-		  . (time() - $w->{start}) . "s");
+			"Worker $w->{idx}: prepare test cases for $sched in "
+		  . (time() - $w->{start})
+		  . "s");
 
 	if (!$worker_ok)
 	{
@@ -635,11 +638,11 @@ foreach my $res (@prepare_results)
 # ran without the state they depend on.
 my $max_undefined_table = $ENV{DCCHECK_MAX_UNDEFINED_TABLE} // 36;
 my $undefined_table_total = sum0(values %undefined_table);
-ok($undefined_table_total <= $max_undefined_table,
+ok( $undefined_table_total <= $max_undefined_table,
 	"blocks failing with undefined_table: $undefined_table_total"
 	  . " (at most $max_undefined_table)")
   or diag join("\n",
-	map { "$_: $undefined_table{$_}" }
+	map    { "$_: $undefined_table{$_}" }
 	  sort { $undefined_table{$b} <=> $undefined_table{$a} }
 	  keys %undefined_table);
 

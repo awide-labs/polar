@@ -42,9 +42,10 @@ END
 
 	# Resume replay so standby1 is not left blocked in the cascading barrier
 	# (it waits for replica2 to acknowledge the DDL lock LSN before truncating).
-	$node_replica2->safe_psql($db, 'SELECT pg_wal_replay_resume()',
-		on_error_die => 0)
-	  if defined $node_replica2;
+	$node_replica2->safe_psql(
+		$db,
+		'SELECT pg_wal_replay_resume()',
+		on_error_die => 0) if defined $node_replica2;
 
 	$node_replica2->stop('fast', fail_ok => 1)
 	  if defined $node_replica2;
@@ -109,8 +110,7 @@ $node_primary->wait_for_catchup($node_standby1, 'replay',
 $node_standby1->wait_for_catchup($node_replica2, 'replay',
 	$node_standby1->lsn('replay'));
 
-$result =
-  $node_replica2->safe_psql($db, 'SELECT count(*) FROM pg_database');
+$result = $node_replica2->safe_psql($db, 'SELECT count(*) FROM pg_database');
 ok($result > 0, 'replica2 reads pg_database after VACUUM FULL #1');
 
 # Phase 2: pause replay on replica2, then VACUUM FULL on primary.
@@ -153,7 +153,8 @@ my $commit_lsn = $node_primary->lsn('flush');
 # barrier, so it has already truncated R1). Either branch resolves in
 # milliseconds, so the read below exercises the real, user-visible outcome
 # quickly whether or not the fix is present.
-$node_standby1->poll_query_until($db, qq{
+$node_standby1->poll_query_until(
+	$db, qq{
 	SELECT pg_last_wal_replay_lsn() >= '$commit_lsn'::pg_lsn
 		OR EXISTS (SELECT 1 FROM pg_stat_activity
 				   WHERE backend_type = 'startup'
@@ -164,27 +165,31 @@ $node_standby1->poll_query_until($db, qq{
 # Evict pg_database and its indexes (R1 and its index files, which replica2
 # still maps them to) from replica2's buffer pool, so phase 3 reads them from
 # shared storage.
-$node_replica2->poll_query_until($db, q{
+$node_replica2->poll_query_until(
+	$db, q{
 	SELECT bool_and(e.buffers_skipped = 0)
 	FROM unnest(ARRAY['pg_catalog.pg_database',
 					  'pg_catalog.pg_database_datname_index',
 					  'pg_catalog.pg_database_oid_index']::regclass[]) AS r,
-		 pg_buffercache_evict_relation(r) AS e})
-  or die 'could not evict pg_database on replica2';
+		 pg_buffercache_evict_relation(r) AS e}
+) or die 'could not evict pg_database on replica2';
 
 # Phase 3: new connection on replica2 — the local relmap cache was
 # seeded before VACUUM FULL #2.  The system must resolve pg_database
 # to the current relfilenode despite the stale cache.
 my ($stdout, $stderr);
 my $timed_out = 0;
-my $rc = $node_replica2->psql($db,
+my $rc = $node_replica2->psql(
+	$db,
 	'SELECT count(*) FROM pg_catalog.pg_database',
-	stdout    => \$stdout,
-	stderr    => \$stderr,
-	timeout   => $PostgreSQL::Test::Utils::timeout_default,
+	stdout => \$stdout,
+	stderr => \$stderr,
+	timeout => $PostgreSQL::Test::Utils::timeout_default,
 	timed_out => \$timed_out);
 
-note('psql rc=' . ($rc // 'undef') . "  timed_out=$timed_out  stderr=[$stderr]")
+note(   'psql rc='
+	  . ($rc // 'undef')
+	  . "  timed_out=$timed_out  stderr=[$stderr]")
   if $timed_out || $rc != 0;
 
 ok(!$timed_out && $rc == 0,
@@ -198,7 +203,8 @@ $node_standby1->wait_for_catchup($node_replica2, 'replay',
 	$node_standby1->lsn('replay'));
 
 $result =
-  $node_replica2->safe_psql($db, 'SELECT count(*) FROM pg_catalog.pg_database');
+  $node_replica2->safe_psql($db,
+	'SELECT count(*) FROM pg_catalog.pg_database');
 ok($result > 0, 'replica2 reads pg_database after cascade catch-up');
 
 done_testing();

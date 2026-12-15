@@ -55,7 +55,8 @@ my $node_standby = PostgreSQL::Test::Cluster->new('standby1');
 $node_standby->polar_init_standby($node_primary);
 $node_standby->append_conf('postgresql.conf', 'logging_collector=off');
 $node_standby->append_conf('postgresql.conf', 'autovacuum=off');
-$node_standby->append_conf('postgresql.conf', 'polar_parallel_replay_proc_num=1');
+$node_standby->append_conf('postgresql.conf',
+	'polar_parallel_replay_proc_num=1');
 
 $node_primary->start;
 $node_primary->polar_create_slot($node_standby->name);

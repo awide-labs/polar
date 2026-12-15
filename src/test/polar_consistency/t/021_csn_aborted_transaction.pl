@@ -43,7 +43,9 @@ my ($ret, $stdout, $stderr) = $node->psql(
 	],
 	on_error_die => 0);
 ok($ret != 0, 'faulty_notify fails');
-like($stderr, qr/fault triggered.*polar_notify_after_enqueue/,
+like(
+	$stderr,
+	qr/fault triggered.*polar_notify_after_enqueue/,
 	'error matches expected');
 
 # Reset the fault so subsequent NOTIFYs work.
@@ -53,8 +55,8 @@ ok(1, 'unset_fault succeeded');
 
 # Send a clean NOTIFY -- this would hang forever if the aborted
 # transaction had blocked the queue.
-($ret, $stdout, $stderr) = $node->psql('postgres',
-	"NOTIFY c1;", on_error_die => 0);
+($ret, $stdout, $stderr) =
+  $node->psql('postgres', "NOTIFY c1;", on_error_die => 0);
 ok($ret == 0, 'notify1 succeeds after reset');
 
 # Verify the listener actually received the notification.
@@ -62,7 +64,7 @@ ok($ret == 0, 'notify1 succeeds after reset');
 # call alongside the query result.  We check for the channel name to
 # confirm delivery.
 my $out = $bg->query_safe('SELECT 1');
-ok($out =~ qr/Asynchronous notification "c1"/,
+ok( $out =~ qr/Asynchronous notification "c1"/,
 	'notification delivered after abort');
 
 $bg->quit;

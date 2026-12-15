@@ -33,9 +33,10 @@ $node_replica->promote;
 
 is($node_replica->safe_psql('postgres', 'SELECT pg_is_in_recovery()'),
 	'f', 'replica is not in recovery immediately after pg_ctl promote');
-is($node_replica->safe_psql('postgres',
-		'SELECT id FROM pg_ctl_promote_restart_check'),
-	'1', 'promoted replica sees the row written before promotion');
+is( $node_replica->safe_psql(
+		'postgres', 'SELECT id FROM pg_ctl_promote_restart_check'),
+	'1',
+	'promoted replica sees the row written before promotion');
 
 # Check that a replica stopped after promotion can be started as a replica
 # again. First restore the original roles: attach the stopped primary to the
@@ -61,9 +62,10 @@ $node_primary->wait_for_catchup($node_replica);
 # recovery and still sees the row written before the role swap.
 is($node_replica->safe_psql('postgres', 'SELECT pg_is_in_recovery()'),
 	't', 'data directory is in recovery after starting as a replica again');
-is($node_replica->safe_psql('postgres',
-		'SELECT id FROM pg_ctl_promote_restart_check'),
-	'1', 'replica reads the row after restart');
+is( $node_replica->safe_psql(
+		'postgres', 'SELECT id FROM pg_ctl_promote_restart_check'),
+	'1',
+	'replica reads the row after restart');
 
 $node_replica->stop;
 $node_primary->polar_drop_all_slots;

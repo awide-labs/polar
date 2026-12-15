@@ -147,7 +147,9 @@ $reader->quit;
 $result = $node_replica->safe_psql($db,
 	"select inject_fault('polar_in_flight_buffer_arm', 'status');");
 print "arm fault status: $result\n";
-like($result, qr/num times hit:'[1-9]/,
+like(
+	$result,
+	qr/num times hit:'[1-9]/,
 	'the watermark was armed by the concurrent fault-in');
 
 $result = $node_replica->safe_psql($db,

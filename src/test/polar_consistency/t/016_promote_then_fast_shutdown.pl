@@ -41,7 +41,7 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 use Time::HiRes qw(time);
-use POSIX ();
+use POSIX       ();
 
 # The whole point of this test is the injection-point-driven, deterministic
 # handshake.
@@ -104,8 +104,7 @@ $node_primary->wait_for_catchup($node_standby, 'replay', $insert_lsn);
 # Arm the hold: from now on, when the standby is promoted the logindex bg
 # worker parks in POLAR_BG_ONLINE_PROMOTE instead of completing the promote.
 $node_standby->safe_psql('postgres',
-	"SELECT injection_points_attach('polar_hold_online_promote', 'notice');"
-);
+	"SELECT injection_points_attach('polar_hold_online_promote', 'notice');");
 
 # Promote the standby. pg_ctl promote returns once recovery is declared done,
 # i.e. while the bg worker is still (now: parked) in ONLINE_PROMOTE.
@@ -135,8 +134,9 @@ ok($stop_ok,
 	"[$tag] freshly-promoted node completed its fast shutdown checkpoint")
   or $node_standby->stop('immediate', fail_ok => 1);
 
-ok($elapsed < $shutdown_timeout,
-	sprintf("[%s] fast shutdown finished within %ds (took %.2fs)",
+ok( $elapsed < $shutdown_timeout,
+	sprintf(
+		"[%s] fast shutdown finished within %ds (took %.2fs)",
 		$tag, $shutdown_timeout, $elapsed));
 
 $node_primary->stop('fast', fail_ok => 1);

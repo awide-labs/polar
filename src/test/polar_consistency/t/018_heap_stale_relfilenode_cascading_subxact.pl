@@ -49,9 +49,10 @@ END
 
 	# Resume replay so standby1 is not left blocked in the cascading barrier
 	# at shutdown (relevant once the barrier is honoured for the sub-xact).
-	$node_replica2->safe_psql($db, 'SELECT pg_wal_replay_resume()',
-		on_error_die => 0)
-	  if defined $node_replica2;
+	$node_replica2->safe_psql(
+		$db,
+		'SELECT pg_wal_replay_resume()',
+		on_error_die => 0) if defined $node_replica2;
 
 	$node_replica2->stop('fast', fail_ok => 1)
 	  if defined $node_replica2;
@@ -99,7 +100,8 @@ $node_replica2->start;
 
 # heap_race is the victim table. 5000 rows is ~80 pages, several times the
 # 32-page (256kB) buffer pool, so reads always touch storage.
-$node_primary->safe_psql($db, q{
+$node_primary->safe_psql(
+	$db, q{
 	CREATE TABLE heap_race AS
 		SELECT i, repeat(chr(65 + (i % 26)), 100) AS pad
 		FROM generate_series(1, 5000) AS g(i)
@@ -112,8 +114,7 @@ $node_standby1->wait_for_catchup($node_replica2, 'replay',
 	$node_standby1->lsn('replay'));
 
 # Sanity check: replica2 can read the regular table.
-my $result =
-  $node_replica2->safe_psql($db, 'SELECT count(*) FROM heap_race');
+my $result = $node_replica2->safe_psql($db, 'SELECT count(*) FROM heap_race');
 is($result, 5000, 'replica2 reads regular table');
 
 # Phase 1: pause replay on replica2, then run the destructive DDL on primary.
@@ -140,7 +141,8 @@ BAIL_OUT('could not pause replay on replica2') unless $paused;
 # TRUNCATE inside a SAVEPOINT: the AccessExclusiveLock (and therefore the
 # XLOG_STANDBY_LOCK record) is taken under the sub-transaction xid, while the
 # old relfilenode is dropped by DropRelationFiles() at the top-level commit.
-$node_primary->safe_psql($db, q{
+$node_primary->safe_psql(
+	$db, q{
 	BEGIN;
 	SAVEPOINT sp1;
 	TRUNCATE heap_race;
@@ -158,7 +160,8 @@ my $commit_lsn = $node_primary->lsn('flush');
 # already deleted the relfilenode). Either branch resolves in milliseconds, so
 # the read below exercises the real, user-visible outcome quickly whether or not
 # the fix is present.
-$node_standby1->poll_query_until($db, qq{
+$node_standby1->poll_query_until(
+	$db, qq{
 	SELECT pg_last_wal_replay_lsn() >= '$commit_lsn'::pg_lsn
 		OR EXISTS (SELECT 1 FROM pg_stat_activity
 				   WHERE backend_type = 'startup'
@@ -168,10 +171,11 @@ $node_standby1->poll_query_until($db, qq{
 # relfilenode. Reading the table must not fail: with the sub-xact barrier in
 # place standby1 has not (yet) removed that relfilenode from shared storage.
 my ($stdout, $stderr);
-my $rc = $node_replica2->psql($db,
+my $rc = $node_replica2->psql(
+	$db,
 	'SELECT count(*) FROM heap_race',
-	stdout  => \$stdout,
-	stderr  => \$stderr,
+	stdout => \$stdout,
+	stderr => \$stderr,
 	timeout => 10);
 
 note("psql rc=$rc stdout=[$stdout] stderr=[$stderr]") if $rc != 0;

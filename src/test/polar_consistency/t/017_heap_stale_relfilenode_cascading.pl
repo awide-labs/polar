@@ -37,9 +37,10 @@ END
 
 	# Resume replay so standby1 is not left blocked in the cascading barrier
 	# (it waits for replica2 to acknowledge the DDL lock LSN before deleting).
-	$node_replica2->safe_psql($db, 'SELECT pg_wal_replay_resume()',
-		on_error_die => 0)
-	  if defined $node_replica2;
+	$node_replica2->safe_psql(
+		$db,
+		'SELECT pg_wal_replay_resume()',
+		on_error_die => 0) if defined $node_replica2;
 
 	$node_replica2->stop('fast', fail_ok => 1)
 	  if defined $node_replica2;
@@ -87,7 +88,8 @@ $node_replica2->start;
 
 # heap_race is the victim table. 5000 rows is ~80 pages, several times the
 # 32-page (256kB) buffer pool, so reads always touch storage.
-$node_primary->safe_psql($db, q{
+$node_primary->safe_psql(
+	$db, q{
 	CREATE TABLE heap_race AS
 		SELECT i, repeat(chr(65 + (i % 26)), 100) AS pad
 		FROM generate_series(1, 5000) AS g(i)
@@ -100,8 +102,7 @@ $node_standby1->wait_for_catchup($node_replica2, 'replay',
 	$node_standby1->lsn('replay'));
 
 # Sanity check: replica2 can read regular table.
-my $result =
-  $node_replica2->safe_psql($db, 'SELECT count(*) FROM heap_race');
+my $result = $node_replica2->safe_psql($db, 'SELECT count(*) FROM heap_race');
 ok($result > 0, 'replica2 reads regular table');
 
 # Pause replay on replica2, then VACUUM FULL on primary.
@@ -136,7 +137,8 @@ my $commit_lsn = $node_primary->lsn('flush');
 # (buggy: no barrier, so it has already deleted the relfilenode). Either branch
 # resolves in milliseconds, so the read below exercises the real, user-visible
 # outcome quickly whether or not the fix is present.
-$node_standby1->poll_query_until($db, qq{
+$node_standby1->poll_query_until(
+	$db, qq{
 	SELECT pg_last_wal_replay_lsn() >= '$commit_lsn'::pg_lsn
 		OR EXISTS (SELECT 1 FROM pg_stat_activity
 				   WHERE backend_type = 'startup'
@@ -145,10 +147,11 @@ $node_standby1->poll_query_until($db, qq{
 # New backend on replica2 should still read heap_race correctly while replay is
 # paused and its catalog still points at the old relfilenode.
 my ($stdout, $stderr);
-my $rc = $node_replica2->psql($db,
+my $rc = $node_replica2->psql(
+	$db,
 	'SELECT count(*) FROM heap_race',
-	stdout  => \$stdout,
-	stderr  => \$stderr,
+	stdout => \$stdout,
+	stderr => \$stderr,
 	timeout => 10);
 
 note("psql rc=$rc  stderr=[$stderr]") if $rc != 0;

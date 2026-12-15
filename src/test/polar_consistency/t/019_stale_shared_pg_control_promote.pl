@@ -51,17 +51,23 @@ my $session = $node_replica->background_psql(
 	replication => 'database',
 	on_error_stop => 0);
 
-$node_replica->safe_psql('postgres', "SELECT injection_points_attach('$point', 'wait')");
+$node_replica->safe_psql('postgres',
+	"SELECT injection_points_attach('$point', 'wait')");
 $node_primary->kill9;
 
-my $pg_ctl = IPC::Run::start([
-	'pg_ctl', '-D', $node_replica->data_dir,
-	'-l', $node_replica->logfile, 'promote']);
+my $pg_ctl = IPC::Run::start(
+	[
+		'pg_ctl', '-D',
+		$node_replica->data_dir, '-l',
+		$node_replica->logfile, 'promote'
+	]);
 
 my $seen;
 for (1 .. 30)
 {
-	$seen = $session->query_safe("SELECT wait_event FROM pg_stat_activity WHERE backend_type = 'startup'");
+	$seen = $session->query_safe(
+		"SELECT wait_event FROM pg_stat_activity WHERE backend_type = 'startup'"
+	);
 	last if $seen eq $point;
 	sleep 1;
 }
@@ -75,14 +81,18 @@ die "timed out waiting for $point" unless $seen eq $point;
 sleep 1;
 
 eval { $pg_ctl->pump_nb };
-ok($pg_ctl->pumpable, 'pg_ctl promote is still waiting while startup is parked');
+ok($pg_ctl->pumpable,
+	'pg_ctl promote is still waiting while startup is parked');
 
 $session->query_safe("SELECT injection_points_wakeup('$point')");
 $pg_ctl->finish;
 
 is($pg_ctl->result(0), 0, 'pg_ctl promote succeeded');
-is($node_replica->safe_psql('postgres', 'SELECT pg_is_in_recovery()'), 'f', 'replica is not in recovery after pg_ctl promote');
-is($node_replica->psql('postgres', 'CREATE TABLE pg_ctl_promote_write_check()'), 0,
+is($node_replica->safe_psql('postgres', 'SELECT pg_is_in_recovery()'),
+	'f', 'replica is not in recovery after pg_ctl promote');
+is( $node_replica->psql(
+		'postgres', 'CREATE TABLE pg_ctl_promote_write_check()'),
+	0,
 	'promoted replica accepts writes after pg_ctl promote');
 
 $session->quit;

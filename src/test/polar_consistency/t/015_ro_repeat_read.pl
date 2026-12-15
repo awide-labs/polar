@@ -89,7 +89,8 @@ print "succ to corrupt the target relation file.\n";
 # access the target block in ro, it keeps repeat reading the corrupted block
 my $log_offset = -s $node_replica->logfile;
 my $ro_session = $node_replica->background_psql('postgres');
-$ro_session->query_until(qr/start/, "\\echo start\nselect count(*) from t1;\n");
+$ro_session->query_until(qr/start/,
+	"\\echo start\nselect count(*) from t1;\n");
 
 # one WARNING is logged per 100 repeat reads, wait for the second one
 $node_replica->wait_for_log(qr/100 times to repeat read blocks of relation/,

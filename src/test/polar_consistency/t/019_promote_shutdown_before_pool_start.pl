@@ -60,13 +60,17 @@ $node_primary->safe_psql('postgres', 'CREATE EXTENSION injection_points;');
 
 # A little activity
 $node_primary->safe_psql('postgres', 'CREATE TABLE t (id int);');
-$node_primary->safe_psql('postgres', 'INSERT INTO t SELECT generate_series(1, 1000);');
-$node_primary->wait_for_catchup($node_replica, 'replay', $node_primary->lsn('insert'));
+$node_primary->safe_psql('postgres',
+	'INSERT INTO t SELECT generate_series(1, 1000);');
+$node_primary->wait_for_catchup($node_replica, 'replay',
+	$node_primary->lsn('insert'));
 
 # Kill old master
 $node_primary->stop('immediate');
 
-$node_replica->safe_psql('postgres', "SELECT injection_points_attach('polar_hold_start_proc_pool', 'notice');");
+$node_replica->safe_psql('postgres',
+	"SELECT injection_points_attach('polar_hold_start_proc_pool', 'notice');"
+);
 
 # Promote the replica.
 $node_replica->promote;
@@ -79,10 +83,12 @@ $node_replica->wait_for_log(
 my $t0 = time();
 my $stop_ok = $node_replica->stop('fast', fail_ok => 1);
 my $elapsed = time() - $t0;
-ok($stop_ok, "node completed its fast shutdown before the replay pool was forked");
+ok($stop_ok,
+	"node completed its fast shutdown before the replay pool was forked");
 
-ok($elapsed < $timeout,
-	sprintf("fast shutdown finished within %ds (took %.2fs)",
+ok( $elapsed < $timeout,
+	sprintf(
+		"fast shutdown finished within %ds (took %.2fs)",
 		$timeout, $elapsed));
 
 $node_replica->wait_for_log(qr/Exit logindex background worker/);
@@ -96,11 +102,10 @@ ok($node_replica->log_contains(qr/PolarDB proc pool start subprocess/),
 
 ok($node_replica->start(fail_ok => 1),
 	"promoted node restarted after the promote replay");
-ok($node_replica->polar_wait_for_startup($timeout),
+ok( $node_replica->polar_wait_for_startup($timeout),
 	"restarted node finished recovery as a primary");
 
 my $count = $node_replica->safe_psql('postgres', 'SELECT count(*) FROM t;');
-is($count, '1000',
-	"restarted node recovered all 1000 committed rows");
+is($count, '1000', "restarted node recovered all 1000 committed rows");
 
 done_testing();
