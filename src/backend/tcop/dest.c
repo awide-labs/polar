@@ -306,7 +306,7 @@ ReadyForQuery(CommandDest dest)
  *   POLAR_RFQ_UNSPLITTABLE_WAL ('w')  xids follow; the proxy should keep
  *                                     the next statement on the primary
  *                                     for now and cache the xids. The
- *                                     transaction's own WAL is not yet
+ *                                     required WAL is not yet
  *                                     flushed to shared storage, so the
  *                                     walsender has not shipped it and
  *                                     the replica cannot replay it. The
@@ -321,11 +321,10 @@ ReadyForQuery(CommandDest dest)
  *
  * The 'w' tier is the back-pressure signal that prevents handing the proxy
  * an LSN target the replica cannot possibly reach yet. Without it the
- * primary would still send 'x' when this session's own LSN (see
- * polar_rfq_session_lsn) is ahead of GetFlushRecPtr(), the proxy would set
- * polar_xact_split_wait_lsn on the replica, and the snapshot wait would
- * either time out or return stale data while walsender is still waiting
- * for the flush.
+ * primary would still send 'x' when the replay target (see polar_rfq_lsn)
+ * is ahead of GetFlushRecPtr(), the proxy would set polar_xact_split_wait_lsn
+ * on the replica, and the snapshot wait would either time out or return stale
+ * data while walsender is still waiting for the flush.
  *----------
  */
 typedef enum
@@ -336,18 +335,18 @@ typedef enum
 } PolarRfqSplitState;
 
 /*
- * The LSN this session most recently produced: XactLastRecEnd while a
- * write xact is still in flight, else XactLastCommitEnd left behind by
- * the xact that just committed. Invalid if this session hasn't written
- * anything yet.
+ * Cover in-flight writes made by our transaction, as well as commits that
+ * could be observed throughout the statement. This includes commits, created
+ * after our snapshot, because they could affect our output in case of row-row
+ * conflict.
  */
 static inline XLogRecPtr
-polar_rfq_session_lsn(void)
+polar_rfq_lsn(void)
 {
-	XLogRecPtr	lsn = XactLastRecEnd;
+	XLogRecPtr	lsn = polar_get_global_data_lsn();
 
-	if (XLogRecPtrIsInvalid(lsn))
-		lsn = XactLastCommitEnd;
+	if (FullTransactionIdIsValid(GetTopFullTransactionIdIfAny()))
+		lsn = Max(lsn, XactLastRecEnd);
 
 	return lsn;
 }
@@ -358,19 +357,14 @@ polar_rfq_session_lsn(void)
  * (no xids harvested).
  */
 static inline PolarRfqSplitState
-polar_rfq_split_state(const char *xids)
+polar_rfq_split_state(const char *xids, XLogRecPtr lsn)
 {
-	XLogRecPtr	session_lsn;
-
-	if (xids == NULL)
+	if (!xids)
 		return POLAR_RFQ_UNSPLITTABLE_HARD;
 
-	session_lsn = polar_rfq_session_lsn();
+	Assert(!XLogRecPtrIsInvalid(lsn));
 
-	if (XLogRecPtrIsInvalid(session_lsn))
-		return POLAR_RFQ_SPLITTABLE;
-
-	if (GetFlushRecPtr(NULL) < session_lsn)
+	if (GetFlushRecPtr(NULL) < lsn)
 		return POLAR_RFQ_UNSPLITTABLE_WAL;
 
 	return POLAR_RFQ_SPLITTABLE;
@@ -380,33 +374,13 @@ polar_rfq_split_state(const char *xids)
 static void
 polar_send_proxy_info(StringInfo buf)
 {
-	/*
-	 * POLAR: send a per-session LSN to the proxy, not the global WAL tip.
-	 *
-	 * On primary, XactLastRecEnd is non-zero during an in-flight write xact
-	 * and is the proxy's correct wait target; after COMMIT it falls back to
-	 * XactLastCommitEnd (set in CommitTransaction()). For sessions that did
-	 * write, this avoids forcing the replica to replay unrelated WAL from
-	 * other backends, which is what GetXLogInsertRecPtr() would have made it
-	 * do.
-	 *
-	 * For a session that has done no writes yet, neither is set; fall back to
-	 * the global WAL tip so the proxy still receives a well-formed
-	 * cluster-state value rather than 0/0.
-	 */
-	if (MyProcPort->polar_proxy_send_lsn)
-	{
-		if (RecoveryInProgress())
-			pq_sendint64(buf, (uint64) GetXLogReplayRecPtr(NULL));
-		else
-		{
-			XLogRecPtr	session_lsn = polar_rfq_session_lsn();
+	XLogRecPtr	lsn = InvalidXLogRecPtr;
 
-			if (XLogRecPtrIsInvalid(session_lsn))
-				session_lsn = GetXLogInsertRecPtr();
-			pq_sendint64(buf, (uint64) session_lsn);
-		}
-	}
+	if (MyProcPort->polar_proxy_send_lsn || MyProcPort->polar_proxy_send_xact)
+		lsn = polar_rfq_lsn();
+
+	if (MyProcPort->polar_proxy_send_lsn)
+		pq_sendint64(buf, lsn);
 
 	if (unlikely(polar_enable_xact_split_debug) && !RecoveryInProgress())
 	{
@@ -427,7 +401,7 @@ polar_send_proxy_info(StringInfo buf)
 		!RecoveryInProgress())
 	{
 		char	   *xids = polar_xact_split_xact_info();
-		PolarRfqSplitState split_state = polar_rfq_split_state(xids);
+		PolarRfqSplitState split_state = polar_rfq_split_state(xids, lsn);
 
 		if (split_state != POLAR_RFQ_UNSPLITTABLE_HARD)
 		{

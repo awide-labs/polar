@@ -1916,6 +1916,8 @@ PerformWalRecovery(void)
 	XLogRecoveryCtl->recoveryPauseState = RECOVERY_NOT_PAUSED;
 	SpinLockRelease(&XLogRecoveryCtl->info_lck);
 
+	polar_advance_global_data_lsn(GetXLogReplayRecPtr(NULL));
+
 	/* Also ensure XLogReceiptTime has a sane value */
 	XLogReceiptTime = GetCurrentTimestamp();
 

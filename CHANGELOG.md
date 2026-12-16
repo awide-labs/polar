@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed cases where reads routed through a proxy returned older data
+  than earlier queries in the same session (XCOM-281)
 - Fixed `pg_ctl promote` returning while a replica promotion was still
   finishing, so a connection or query issued immediately after it could be
   rejected (XCOM-281)

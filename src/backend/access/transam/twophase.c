@@ -2448,6 +2448,8 @@ RecordTransactionCommitPrepared(TransactionId xid,
 	 */
 	SyncRepWaitForLSN(recptr, true, false);
 
+	polar_advance_global_data_lsn(recptr);
+
 	/* See notes in RecordTransactionCommit */
 	if (polar_csn_enable)
 	{

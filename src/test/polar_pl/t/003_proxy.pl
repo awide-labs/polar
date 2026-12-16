@@ -283,21 +283,17 @@ is(proxy_psql($node_primary, undef, 'a:b:c:d', $client_port),
 is( proxy_safe_psql($node_primary, '\lsn', @client_addr, @session_info, 0),
 	'no LSN infomation',
 	'primary no ready for query lsn');
-is( proxy_safe_psql($node_primary, '\lsn', @client_addr, @session_info, 1),
+my $fresh_lsn = (
+	split /\n/,
 	proxy_safe_psql(
-		$node_primary, 'select pg_current_wal_lsn()',
-		@client_addr, @session_info,
-		1),
-	'primary ready for query lsn');
-is( proxy_safe_psql($node_primary, '\lsn', @client_addr, @session_info, 0),
-	'no LSN infomation',
-	'standby no ready for query lsn');
-is( proxy_safe_psql($node_primary, '\lsn', @client_addr, @session_info, 1),
-	proxy_safe_psql(
-		$node_standby, 'select pg_last_wal_replay_lsn()',
-		@client_addr, @session_info,
-		1),
-	'standby ready for query lsn');
+		$node_primary, "SELECT 1;\n\\lsn",
+		@client_addr, @session_info, 1))[-1];
+is( direct_safe_psql(
+		$node_primary,
+		"SELECT '$fresh_lsn'::pg_lsn > '0/0'::pg_lsn
+		   AND '$fresh_lsn'::pg_lsn <= pg_current_wal_insert_lsn()"),
+	't',
+	'fresh primary session reports a valid committed-data WAL target');
 
 ## fault injection
 is(proxy_psql($node_primary, undef, undef, undef, undef, undef, 1),
