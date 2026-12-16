@@ -86,6 +86,9 @@
 /* POLAR */
 #include "access/polar_logindex_redo.h"
 #include "postmaster/polar_async_lock_replay.h"
+#ifdef USE_PX
+#include "replication/polar_cluster_info.h"
+#endif
 #include "storage/polar_fd.h"
 
 
@@ -341,6 +344,11 @@ WalReceiverMain(char *startup_data, size_t startup_data_len)
 	/* POLAR: notify startup to read wal file instead of logindex queue */
 	before_shmem_exit(polar_notify_read_wal_file, 0);
 
+#ifdef USE_PX
+	/* POLAR: mark this node offline in cluster info on exit */
+	before_shmem_exit(polar_cluster_info_offline, 0);
+#endif
+
 	/* Arrange to clean up at walreceiver exit */
 	on_shmem_exit(WalRcvDie, PointerGetDatum(&startpointTLI));
 
@@ -403,6 +411,10 @@ WalReceiverMain(char *startup_data, size_t startup_data_len)
 
 	walrcv->sender_port = sender_port;
 	walrcv->ready_to_display = true;
+#ifdef USE_PX
+	/* POLAR: force the first node info message to be sent */
+	walrcv->polar_hot_standby_state = -1;
+#endif
 	SpinLockRelease(&walrcv->mutex);
 
 	if (tmp_conninfo)
@@ -760,6 +772,36 @@ WalReceiverMain(char *startup_data, size_t startup_data_len)
 					 */
 					polar_handle_wakeup_recovery_req(1);
 				}
+
+#ifdef USE_PX
+
+				/*
+				 * POLAR: encode local <available_state, hot_standby_state>
+				 * and send node info to primary when it changes.
+				 */
+				{
+					int			hot_standby_state;
+
+					hot_standby_state = polar_get_hot_standby_state() +
+						polar_get_available_state() * 10;
+
+					/*
+					 * Only send when the message was actually built:
+					 * reply_message may still hold an older reply, and
+					 * resending it would confuse the primary walsender.
+					 * Remember the state only after a successful build, so
+					 * that a change which happened while node info was not
+					 * being sent (PX or polar_enable_send_node_info off) is
+					 * still reported once sending becomes possible.
+					 */
+					if (walrcv->polar_hot_standby_state != hot_standby_state &&
+						polar_send_node_info(&reply_message))
+					{
+						walrcv->polar_hot_standby_state = hot_standby_state;
+						walrcv_send(wrconn, reply_message.data, reply_message.len);
+					}
+				}
+#endif
 
 				/* Check if we need to exit the streaming loop. */
 				if (endofwal)
@@ -1436,6 +1478,20 @@ XLogWalRcvProcessMsg(unsigned char type, char *buf, Size len, TimeLineID tli)
 				polar_process_walsender_reply(is_promote_allowed, end_lsn);
 				break;
 			}
+#ifdef USE_PX
+
+			/* POLAR: 'M' means cluster info */
+		case 'M':
+			{
+				StringInfoData incoming_message;
+
+				initStringInfo(&incoming_message);
+				appendBinaryStringInfo(&incoming_message, buf, len);
+				polar_process_cluster_info(&incoming_message);
+				pfree(incoming_message.data);
+				break;
+			}
+#endif
 			/* POLAR end */
 		default:
 			ereport(ERROR,

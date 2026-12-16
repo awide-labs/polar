@@ -166,6 +166,64 @@ _copyBitmapset(const Bitmapset *from)
 	return bms_copy(from);
 }
 
+static PlannedStmt *
+_copyPlannedStmt(const PlannedStmt *from)
+{
+	PlannedStmt *newnode = makeNode(PlannedStmt);
+	int			slice_index;
+
+	COPY_SCALAR_FIELD(commandType);
+	COPY_SCALAR_FIELD(queryId);
+	COPY_SCALAR_FIELD(hasReturning);
+	COPY_SCALAR_FIELD(hasModifyingCTE);
+	COPY_SCALAR_FIELD(canSetTag);
+	COPY_SCALAR_FIELD(transientPlan);
+	COPY_SCALAR_FIELD(dependsOnRole);
+	COPY_SCALAR_FIELD(parallelModeNeeded);
+	COPY_SCALAR_FIELD(jitFlags);
+	COPY_NODE_FIELD(planTree);
+	COPY_NODE_FIELD(rtable);
+	COPY_NODE_FIELD(permInfos);
+	COPY_NODE_FIELD(resultRelations);
+	COPY_NODE_FIELD(appendRelations);
+	COPY_NODE_FIELD(subplans);
+	COPY_BITMAPSET_FIELD(rewindPlanIDs);
+	COPY_NODE_FIELD(rowMarks);
+	COPY_NODE_FIELD(relationOids);
+	COPY_NODE_FIELD(invalItems);
+	COPY_NODE_FIELD(paramExecTypes);
+	COPY_NODE_FIELD(utilityStmt);
+	COPY_LOCATION_FIELD(stmt_location);
+	COPY_LOCATION_FIELD(stmt_len);
+
+	COPY_SCALAR_FIELD(planGen);
+	COPY_SCALAR_FIELD(nParamExec);
+	COPY_SCALAR_FIELD(numSlices);
+
+	if (from->numSlices > 0)
+	{
+		if (from->subplan_sliceIds != NULL)
+			COPY_POINTER_FIELD(subplan_sliceIds,
+							   list_length(from->subplans) * sizeof(int));
+
+		newnode->slices = palloc(from->numSlices * sizeof(PlanSlice));
+		for (slice_index = 0; slice_index < from->numSlices; slice_index++)
+		{
+			COPY_SCALAR_FIELD(slices[slice_index].sliceIndex);
+			COPY_SCALAR_FIELD(slices[slice_index].parentIndex);
+			COPY_SCALAR_FIELD(slices[slice_index].gangType);
+			COPY_SCALAR_FIELD(slices[slice_index].numsegments);
+			COPY_SCALAR_FIELD(slices[slice_index].worker_idx);
+			COPY_SCALAR_FIELD(slices[slice_index].directDispatch.isDirectDispatch);
+			COPY_NODE_FIELD(slices[slice_index].directDispatch.contentIds);
+		}
+	}
+
+	COPY_SCALAR_FIELD(query_mem);
+
+	return newnode;
+}
+
 
 /*
  * copyObjectImpl -- implementation of copyObject(); see nodes/nodes.h
@@ -186,6 +244,19 @@ copyObjectImpl(const void *from)
 
 	switch (nodeTag(from))
 	{
+			/* Flow is nodetag_only, so the generator skips it */
+		case T_Flow:
+			{
+				const Flow *flow = (const Flow *) from;
+				Flow	   *newflow = makeNode(Flow);
+
+				newflow->flotype = flow->flotype;
+				newflow->worker_idx = flow->worker_idx;
+				newflow->numsegments = flow->numsegments;
+				retval = newflow;
+			}
+			break;
+
 #include "copyfuncs.switch.c"
 
 		case T_List:

@@ -67,6 +67,9 @@
 #include "postmaster/polar_async_lock_replay.h"
 #include "postmaster/polar_dispatcher.h"
 #include "postmaster/polar_parallel_bgwriter.h"
+#ifdef USE_PX
+#include "replication/polar_cluster_info.h"
+#endif
 #include "storage/polar_io_stat.h"
 #include "storage/polar_memutils.h"
 #include "storage/polar_rsc.h"
@@ -210,6 +213,10 @@ CalculateShmemSize(int *num_semaphores)
 
 	/* POLAR: add async lock replay related share memory size */
 	size = add_size(size, polar_alr_shmem_size());
+#ifdef USE_PX
+	/* POLAR: add cluster info share memory size */
+	size = add_size(size, polar_cluster_info_shmem_size());
+#endif
 
 	/* POLAR: add PolarDB xlog buffer share memory size */
 	size = add_size(size, polar_xlog_buffer_shmem_size());
@@ -509,6 +516,11 @@ CreateOrAttachShmemStructs(void)
 
 	/* POLAR: init async lock replay share memory */
 	polar_alr_shmem_init();
+
+#ifdef USE_PX
+	/* POLAR: init cluster info share memory struct */
+	polar_cluster_info_shmem_init();
+#endif
 
 	/* POLAR: init xlog buffer share memory */
 	polar_init_xlog_buffer("XLog Page Buffer");

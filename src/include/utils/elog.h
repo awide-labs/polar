@@ -644,4 +644,34 @@ extern PGDLLIMPORT char *polar_ignore_coredump_function_list;
 extern PGDLLIMPORT int polar_ignore_coredump_level;
 extern PGDLLIMPORT bool polar_ignore_coredump_fuzzy_match;
 
+#ifdef USE_PX
+/* POLAR px */
+/*
+ * Insist(assertion)
+ *
+ * Returns true if assertion is true; else issues a generic internal
+ * error message and exits to the closest enclosing PG_TRY block via
+ * plain old ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), ...)).
+ *
+ * Use instead of Assert() for internal errors that should always be checked
+ * even in release builds, and instead of ExceptionalCondition() for internal
+ * errors that do not necessitate aborting the process.
+ */
+#define Insist(assertion) \
+	do { \
+		if (!(assertion)) \
+			px_elog_internalerror(__FILE__, __LINE__, PG_FUNCNAME_MACRO); \
+	} while (0)
+
+extern void px_elog_internalerror(const char *filename, int lineno,
+								  const char *funcname) pg_attribute_noreturn();
+extern ErrorData *px_errfinish_and_return(const char *filename, int lineno,
+										  const char *funcname);
+extern int	px_elog_geterrcode(void);
+extern int	px_sqlstate_to_errcode(const char *sqlstate);
+extern char *elog_message(void);
+
+/* POLAR end */
+#endif
+
 #endif							/* ELOG_H */

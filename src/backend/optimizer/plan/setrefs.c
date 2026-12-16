@@ -23,6 +23,7 @@
 #include "optimizer/pathnode.h"
 #include "optimizer/planmain.h"
 #include "optimizer/planner.h"
+#include "optimizer/px_walkers.h"
 #include "optimizer/subselect.h"
 #include "optimizer/tlist.h"
 #include "parser/parse_relation.h"
@@ -88,6 +89,15 @@ typedef struct
 	indexed_tlist *subplan_itlist;
 	int			newvarno;
 } fix_windowagg_cond_context;
+
+/* POLAR px */
+typedef struct
+{
+	PlannerInfo *root;
+	plan_tree_base_prefix base;
+} polar_extract_plan_dependencies_context;
+
+/* POLAR end */
 
 /* Context info for flatten_rtes_walker() */
 typedef struct
@@ -3651,3 +3661,47 @@ extract_query_dependencies_walker(Node *node, PlannerInfo *context)
 	return expression_tree_walker(node, extract_query_dependencies_walker,
 								  (void *) context);
 }
+
+/* POLAR px */
+static bool
+polar_extract_plan_dependencies_walker(Node *node, polar_extract_plan_dependencies_context *context)
+{
+	if (node == NULL)
+		return false;
+	/* Extract function dependencies and check for regclass Consts */
+	fix_expr_common(context->root, node);
+
+	return plan_tree_walker(node,
+							(bool (*) (Node *, void *)) polar_extract_plan_dependencies_walker,
+							(void *) context, true);
+}
+
+/*
+ * polar_extract_plan_dependencies()
+ *		Given a fully built Plan tree, extract their dependencies just as
+ *		set_plan_references_ would have done.
+ *
+ * This is used to extract dependencies from a plan that has been created
+ * by PXOPT (set_plan_references() does this usually, but PXOPT doesn't use
+ * it). This adds the new entries directly to PlannerGlobal.relationOids
+ * and invalItems.
+ *
+ * Note: This recurses into SubPlans. You better still call this for
+ * every subplan in a overall plan, to make sure you capture dependencies
+ * from subplans that are not referenced from the main plan, because
+ * changes to the relations in eliminated subplans might require
+ * re-planning, too. (XXX: it would be better to not recurse into SubPlans
+ * here, as that's a waste of time.)
+ */
+void
+polar_extract_plan_dependencies(PlannerInfo *root, Plan *plan)
+{
+	polar_extract_plan_dependencies_context context;
+
+	context.base.node = (Node *) (root->glob);
+	context.root = root;
+
+	(void) polar_extract_plan_dependencies_walker((Node *) plan, &context);
+}
+
+/* POLAR end */

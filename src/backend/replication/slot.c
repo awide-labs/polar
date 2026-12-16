@@ -51,6 +51,9 @@
 #include "postmaster/interrupt.h"
 #include "replication/slotsync.h"
 #include "replication/slot.h"
+#ifdef USE_PX
+#include "replication/polar_cluster_info.h"
+#endif
 #include "replication/walsender_private.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
@@ -475,6 +478,17 @@ ReplicationSlotCreate(const char *name, bool db_specific,
 	slot->inactive_since = 0;
 	slot->polar_slot_node_type = POLAR_UNKNOWN;
 	slot->polar_replica_lock_lsn = InvalidXLogRecPtr;
+#ifdef USE_PX
+	slot->node_name[0] = '\0';
+	slot->node_host[0] = '\0';
+	slot->node_port = 0;
+	slot->node_release_date[0] = '\0';
+	slot->node_version[0] = '\0';
+	slot->node_slot_name[0] = '\0';
+	slot->node_type = POLAR_UNKNOWN;
+	slot->node_state = POLAR_NODE_OFFLINE;
+	slot->polar_sent_cluster_info_generation = POLAR_CLUSTER_INFO_INVALID_GENERATION;
+#endif
 
 	/*
 	 * Create the slot on disk.  We haven't actually marked the slot allocated
@@ -720,8 +734,16 @@ ReplicationSlotRelease(void)
 	char	   *slotname = NULL;	/* keep compiler quiet */
 	bool		is_logical = false; /* keep compiler quiet */
 	TimestampTz now = 0;
+#ifdef USE_PX
+	bool		update_cluster_info;
+#endif
 
 	Assert(slot != NULL && slot->active_pid != 0);
+
+#ifdef USE_PX
+	/* POLAR: slot data will be reset, save it */
+	update_cluster_info = SlotIsPhysical(slot);
+#endif
 
 	if (am_walsender)
 	{
@@ -796,6 +818,19 @@ ReplicationSlotRelease(void)
 		ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
 		LWLockRelease(ProcArrayLock);
 	}
+
+#ifdef USE_PX
+	if (polar_enable_px && update_cluster_info)
+	{
+		/*
+		 * POLAR: slot is down, update cluster info generation.  Only needed
+		 * when PX is enabled; otherwise this is pure overhead on every
+		 * physical slot release.
+		 */
+		elog(DEBUG1, "release slot");
+		polar_update_cluster_info();
+	}
+#endif
 
 	if (am_walsender)
 	{
@@ -2686,6 +2721,17 @@ RestoreSlotFromDisk(const char *slotdir)
 		slot->candidate_restart_valid = InvalidXLogRecPtr;
 		slot->polar_slot_node_type = POLAR_UNKNOWN;
 		slot->polar_replica_lock_lsn = InvalidXLogRecPtr;
+#ifdef USE_PX
+		slot->node_name[0] = '\0';
+		slot->node_host[0] = '\0';
+		slot->node_port = 0;
+		slot->node_release_date[0] = '\0';
+		slot->node_version[0] = '\0';
+		slot->node_slot_name[0] = '\0';
+		slot->node_type = POLAR_UNKNOWN;
+		slot->node_state = POLAR_NODE_OFFLINE;
+		slot->polar_sent_cluster_info_generation = POLAR_CLUSTER_INFO_INVALID_GENERATION;
+#endif
 
 		slot->in_use = true;
 		slot->active_pid = 0;

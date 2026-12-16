@@ -1092,3 +1092,27 @@ ResourceOwnerForgetLock(ResourceOwner owner, LOCALLOCK *locallock)
 	elog(ERROR, "lock reference %p is not owned by resource owner %s",
 		 locallock, owner->name);
 }
+
+#ifdef USE_PX
+/* POLAR px */
+/*
+ * PxResourceOwnerWalker
+ *	  Walk through a resource owner and all of its children
+ */
+void
+PxResourceOwnerWalker(ResourceOwner owner, ResourceWalkerCallback callback)
+{
+	ResourceOwner child;
+
+	if (!owner)
+		return;
+
+	(*callback) (owner);
+
+	/* Recurse to handle descendants */
+	for (child = owner->firstchild; child != NULL; child = child->nextchild)
+		PxResourceOwnerWalker(child, callback);
+}
+
+/* POLAR end */
+#endif							/* USE_PX */

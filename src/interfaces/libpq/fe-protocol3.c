@@ -59,6 +59,12 @@ static void reportErrorPosition(PQExpBuffer msg, const char *query,
 static size_t build_startup_packet(PGconn *conn, char *packet,
 								   const PQEnvironmentOption *options);
 
+/* POLAR px */
+#ifdef USE_PX
+static void savePxStatMsg(PGresult *result, char *data, int len);
+#endif
+/* POLAR end */
+
 
 /*
  * parseInput: if appropriate, parse input data from backend
@@ -443,6 +449,28 @@ pqParseInput3(PGconn *conn)
 					 * the COPY command.
 					 */
 					break;
+
+					/* POLAR px */
+#ifdef USE_PX
+				case 'Y':
+					/* POLAR px: statistical response from PX to QC */
+
+					/*
+					 * for certain queries, the stats may arrive before the
+					 * completion status -- for this case we're responsible
+					 * for allocating the result struct
+					 */
+					if (conn->result == NULL)
+						conn->result = PQmakeEmptyPGresult(conn, PGRES_COMMAND_OK);
+					if (conn->result)
+						savePxStatMsg(conn->result,
+									  conn->inBuffer + conn->inCursor,
+									  msgLength);
+					conn->inCursor += msgLength;
+					break;
+#endif
+					/* POLAR end */
+
 				default:
 					libpq_append_conn_error(conn, "unexpected response from server; first received character was \"%c\"", id);
 					/* build an error result holding the error message */
@@ -2353,6 +2381,15 @@ build_startup_packet(PGconn *conn, char *packet,
 	if (conn->client_encoding_initial && conn->client_encoding_initial[0])
 		ADD_STARTUP_OPTION("client_encoding", conn->client_encoding_initial);
 
+	/* POLAR px: Add PX startup data */
+#ifdef USE_PX
+	if (conn->pxid && conn->pxid[0])
+		ADD_STARTUP_OPTION("pxid", conn->pxid);
+	if (conn->px_auth_cert && conn->px_auth_cert[0])
+		ADD_STARTUP_OPTION("px_auth_cert", conn->px_auth_cert);
+#endif
+	/* POLAR end */
+
 	/* Add any environment-driven GUC settings needed */
 	for (next_eo = options; next_eo->envName; next_eo++)
 	{
@@ -2378,3 +2415,35 @@ build_startup_packet(PGconn *conn, char *packet,
 
 	return packet_len;
 }
+
+/* POLAR px */
+#ifdef USE_PX
+/*
+ * savePxStatMsg - attach PX statistics message to PGresult
+ */
+static void
+savePxStatMsg(PGresult *result, char *data, int len)
+{
+	pgPxStatCell *cell;
+
+	/* Allocate list element. */
+	cell = pqResultAlloc(result, sizeof(*cell), true);
+	if (!cell)
+		return;
+
+	/* Allocate an aligned buffer from the PGresult's memory pool. */
+	cell->data = (char *) pqResultAlloc(result, len, true);
+	if (!cell->data)
+		return;
+
+	/* Copy the message data. */
+	cell->len = len;
+	memcpy(cell->data, data, len);
+
+	/* Add to head of list. */
+	cell->next = result->pxstats;
+	result->pxstats = cell;
+	return;
+}
+#endif							/* USE_PX */
+/* POLAR end */

@@ -53,6 +53,11 @@ extern PGDLLIMPORT int postmaster_alive_fds[2];
 #define POSTMASTER_FD_OWN		1	/* kept open by postmaster only */
 #endif
 
+/* POLAR px */
+#define POSTMASTER_IN_STARTUP_MSG "the database system is starting up"
+#define POSTMASTER_IN_RECOVERY_MSG "the database system is in recovery mode"
+/* POLAR end */
+
 extern PGDLLIMPORT const char *progname;
 
 extern PGDLLIMPORT bool LoadedSSL;

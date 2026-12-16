@@ -75,6 +75,13 @@ extern void *MemoryContextAllocExtended(MemoryContext context,
 extern void *MemoryContextAllocAligned(MemoryContext context,
 									   Size size, Size alignto, int flags);
 
+#ifdef USE_PX
+/* POLAR px */
+extern void *MemoryContextAllocZeroAligned(MemoryContext context, Size size);
+
+/* POLAR end */
+#endif
+
 extern void *palloc(Size size);
 extern void *palloc0(Size size);
 extern void *palloc_extended(Size size, int flags);

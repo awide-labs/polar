@@ -98,6 +98,17 @@ typedef uint64 AclMode;			/* a bitmask of privilege bits */
  *	Query Tree
  *****************************************************************************/
 
+/* POLAR px */
+typedef enum ParentStmtType
+{
+	PARENTSTMTTYPE_NONE = 0,
+	PARENTSTMTTYPE_CTAS,
+	PARENTSTMTTYPE_COPY,
+	PARENTSTMTTYPE_REFRESH_MATVIEW
+} ParentStmtType;
+
+/* POLAR end */
+
 /*
  * Query -
  *	  Parse analysis turns all statements into a Query tree
@@ -238,6 +249,12 @@ typedef struct Query
 	ParseLoc	stmt_location;
 	/* length in bytes; 0 means "rest of string" */
 	ParseLoc	stmt_len pg_node_attr(query_jumble_ignore);
+
+	/*
+	 * POLAR px Used to indicate this query is part of CTAS or COPY so that
+	 * its plan would always be dispatched in parallel.
+	 */
+	ParentStmtType parentStmtType pg_node_attr(query_jumble_ignore, read_write_ignore, read_as(PARENTSTMTTYPE_NONE));
 } Query;
 
 
@@ -1036,6 +1053,11 @@ typedef enum RTEKind
 	RTE_RESULT,					/* RTE represents an empty FROM clause; such
 								 * RTEs are added by the planner, they're not
 								 * present during parsing or rewriting */
+
+	/* POLAR px */
+	RTE_VOID,					/* PX: deleted RTE */
+	RTE_TABLEFUNCTION,			/* PX: Functions over multiset input */
+	/* POLAR end */
 } RTEKind;
 
 typedef struct RangeTblEntry
@@ -1251,6 +1273,13 @@ typedef struct RangeTblEntry
 	bool		inFromCl pg_node_attr(query_jumble_ignore);
 	/* security barrier quals to apply, if any */
 	List	   *securityQuals pg_node_attr(query_jumble_ignore);
+
+	/* POLAR px */
+	List	   *values_collations pg_node_attr(query_jumble_ignore);
+	List	   *ctecoltypes pg_node_attr(query_jumble_ignore);
+	List	   *ctecoltypmods pg_node_attr(query_jumble_ignore);
+	List	   *ctecolcollations pg_node_attr(query_jumble_ignore);
+	/* POLAR end */
 } RangeTblEntry;
 
 /*

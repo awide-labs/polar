@@ -83,6 +83,11 @@ int			polar_max_super_conns;
 
 /* POLAR end */
 
+#ifdef USE_PX
+extern void TerminatePXOPT(void);
+extern MemoryContext px_OptimizerMemoryContext;
+#endif
+
 static HeapTuple GetDatabaseTuple(const char *dbname);
 static HeapTuple GetDatabaseTupleByOid(Oid dboid);
 static void PerformAuthentication(Port *port);
@@ -1562,6 +1567,19 @@ ShutdownPostgres(int code, Datum arg)
 
 	/* Make sure we've killed any active transaction */
 	AbortOutOfAnyTransaction();
+
+#ifdef USE_PX
+
+	/*
+	 * The PXOPT libraries are initialized lazily on first use (see
+	 * px_optimize_query()), so only clean them up if that happened.
+	 */
+	if (px_OptimizerMemoryContext != NULL)
+	{
+		TerminatePXOPT();
+		MemoryContextDelete(px_OptimizerMemoryContext);
+	}
+#endif
 
 	/*
 	 * The dispatcher frees the session's memory once this process is gone,

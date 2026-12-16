@@ -32,3 +32,11 @@ src/include/snowball/libstemmer/*	-whitespace
 src/timezone/data/*			-whitespace
 src/tools/pg_bsd_indent/*		-whitespace
 src/tools/pg_bsd_indent/tests/*		-whitespace
+
+# GPORCA and its PostgreSQL adapter layer are imported from Greenplum
+# unmodified.  Their minidump data files (*.mdp) and sources keep the upstream
+# trailing whitespace verbatim, so that later imports and forward merges stay
+# diff-clean.
+src/backend/px_optimizer/**		-whitespace
+src/backend/px_optimizer_util/**	-whitespace
+src/include/px_optimizer_util/**	-whitespace

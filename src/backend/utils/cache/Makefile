@@ -18,6 +18,7 @@ OBJS = \
 	evtcache.o \
 	inval.o \
 	lsyscache.o \
+	lsyscache_px.o \
 	partcache.o \
 	plancache.o \
 	relcache.o \

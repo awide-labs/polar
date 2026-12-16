@@ -148,6 +148,7 @@ header_subdirs = [
   'parser',
   'partitioning',
   'postmaster',
+  'px',
   'regex',
   'replication',
   'rewrite',

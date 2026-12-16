@@ -23,6 +23,12 @@ SUBDIRS = access archive backup bootstrap catalog parser commands executor \
 	statistics storage tcop tsearch utils $(top_builddir)/src/timezone \
 	jit
 
+SUBDIRS += px
+
+ifeq ($(enable_polar_px),yes)
+SUBDIRS += px_optimizer_util px_optimizer
+endif
+
 include $(srcdir)/common.mk
 
 # As of 1/2010:
@@ -63,8 +69,60 @@ all: submake-libpgport submake-catalog-headers submake-utils-headers postgres $(
 ifneq ($(PORTNAME), cygwin)
 ifneq ($(PORTNAME), win32)
 
-postgres: $(OBJS)
-	$(CC) $(CFLAGS) $(call expand_subsys,$^) $(LDFLAGS) $(LIBS) -o $@
+# The backend links the frontend half of libpq so that the PX dispatcher can
+# open regular libpq connections to the segments.  That copies a number of
+# libpq entry points into postgres, while libpq.so keeps exporting them, and
+# any extension that loads libpq.so would resolve them to the postgres copy.
+# Some of these symbols are not safe to share: PQExpBuffer, for instance,
+# allocates with malloc() in the frontend and palloc() in the backend, so
+# mixing the two copies corrupts the heap.  Hide the libpq exports inside
+# postgres with a linker version script, keeping the server-side names that
+# extensions may legitimately need.
+#
+# Adapted from https://github.com/apache/cloudberry/commit/32cde27a.
+SAFELY_EXPORTED_SYMBOLS_PATTERN = "(pqsignal|^pg_)"
+
+# The PX dispatcher also calls three frontend libpq routines that libpq.so
+# keeps to itself, so they are absent from exports.txt and a list derived
+# from that file alone would leave them exported.  Nothing outside the
+# backend can legitimately resolve them, so they are hidden too, and on
+# Linux every PQ* name is hidden outright.
+PX_INTERNAL_LIBPQ_SYMBOLS = PQsendPxQuery_shared PQsendQueryContinue PQnfn
+
+# The filters below work on bare names: on darwin the underscore that the
+# linker prepends is added only afterwards, otherwise "^pg_" would never
+# match and the server-side pg_* helpers would end up hidden.  Every name
+# from exports.txt is listed there, including the PQ* ones, because
+# unexported_symbols_list does not take a glob and the whole point is to
+# keep the libpq copies out of the postgres namespace.
+SYMBOL_MAPPING_FLAGS =
+ifeq ($(PORTNAME), darwin)
+SYMBOL_MAP_FILE = hide_symbols.list
+$(SYMBOL_MAP_FILE): $(top_builddir)/src/interfaces/libpq/exports.txt
+	$(AWK) '/^[^#]/ {printf "%s\n",$$1}' $< | grep -v -E $(SAFELY_EXPORTED_SYMBOLS_PATTERN) | $(AWK) '{printf "_%s\n",$$0}' >$@
+	printf '_%s\n' $(PX_INTERNAL_LIBPQ_SYMBOLS) >>$@
+SYMBOL_MAPPING_FLAGS = -unexported_symbols_list $(SYMBOL_MAP_FILE)
+endif
+
+ifeq ($(PORTNAME), linux)
+SYMBOL_MAP_FILE = postgres_symbols.map
+$(SYMBOL_MAP_FILE): $(top_builddir)/src/interfaces/libpq/exports.txt
+	( echo '{ global: *; '; echo ' local:'; echo ' PQ*;'; $(AWK) '/^[^#]/ {printf "%s;\n",$$1}' $< | grep -v -E $(SAFELY_EXPORTED_SYMBOLS_PATTERN) | grep -v '^PQ'; echo '};' ) >$@
+SYMBOL_MAPPING_FLAGS = -Wl,--version-script=$(SYMBOL_MAP_FILE)
+endif
+
+# Makefile.global sets .SECONDARY, which would make the version script an
+# intermediate file: make would then silently skip regenerating it (and
+# relinking postgres) after it has been deleted, and the binary would keep
+# exporting the libpq symbols.  Treat it as an ordinary file instead.
+.NOTINTERMEDIATE: $(SYMBOL_MAP_FILE)
+
+postgres: $(OBJS) $(SYMBOL_MAP_FILE)
+ifeq ($(enable_polar_px),yes)
+	$(CXX) $(CXXFLAGS) $(call expand_subsys,$(OBJS)) $(LDFLAGS) $(LIBS) $(SYMBOL_MAPPING_FLAGS) -o $@
+else
+	$(CC) $(CFLAGS) $(call expand_subsys,$(OBJS)) $(LDFLAGS) $(LIBS) $(SYMBOL_MAPPING_FLAGS) -o $@
+endif
 
 endif
 endif
@@ -72,7 +130,11 @@ endif
 ifeq ($(PORTNAME), cygwin)
 
 postgres: $(OBJS)
+ifeq ($(enable_polar_px),yes)
+	$(CXX) $(CXXFLAGS) $(call expand_subsys,$^) $(LDFLAGS) -Wl,--stack,$(WIN32_STACK_RLIMIT) -Wl,--export-all-symbols -Wl,--out-implib=libpostgres.a $(LIBS) -o $@
+else
 	$(CC) $(CFLAGS) $(call expand_subsys,$^) $(LDFLAGS) -Wl,--stack,$(WIN32_STACK_RLIMIT) -Wl,--export-all-symbols -Wl,--out-implib=libpostgres.a $(LIBS) -o $@
+endif
 
 # libpostgres.a is actually built in the preceding rule, but we need this to
 # ensure it's newer than postgres; see notes in src/backend/parser/Makefile
@@ -85,7 +147,11 @@ ifeq ($(PORTNAME), win32)
 LIBS += -lsecur32
 
 postgres: $(OBJS) $(WIN32RES)
+ifeq ($(enable_polar_px),yes)
+	$(CXX) $(CXXFLAGS) $(call expand_subsys,$(OBJS)) $(WIN32RES) $(LDFLAGS) -Wl,--stack=$(WIN32_STACK_RLIMIT) -Wl,--export-all-symbols -Wl,--out-implib=libpostgres.a $(LIBS) -o $@$(X)
+else
 	$(CC) $(CFLAGS) $(call expand_subsys,$(OBJS)) $(WIN32RES) $(LDFLAGS) -Wl,--stack=$(WIN32_STACK_RLIMIT) -Wl,--export-all-symbols -Wl,--out-implib=libpostgres.a $(LIBS) -o $@$(X)
+endif
 
 # libpostgres.a is actually built in the preceding rule, but we need this to
 # ensure it's newer than postgres; see notes in src/backend/parser/Makefile
@@ -186,7 +252,12 @@ ifeq ($(with_llvm), yes)
 install-bin: install-postgres-bitcode
 
 install-postgres-bitcode: $(OBJS) all
+ifeq ($(enable_polar_px),yes)
+	$(call install_llvm_module,postgres,$(call expand_subsys, $(filter-out $(top_builddir)/src/timezone/objfiles.txt px_optimizer_util/objfiles.txt px_optimizer/objfiles.txt, $(SUBDIROBJS))))
+else
 	$(call install_llvm_module,postgres,$(call expand_subsys, $(filter-out $(top_builddir)/src/timezone/objfiles.txt, $(SUBDIROBJS))))
+endif
+
 endif
 
 install-bin: postgres $(POSTGRES_IMP) installdirs
@@ -257,6 +328,9 @@ endif
 ifeq ($(PORTNAME), win32)
 	rm -f postgres.dll libpostgres.a $(WIN32RES)
 endif
+ifeq (,$(filter cygwin win32,$(PORTNAME)))
+	rm -f postgres_symbols.map hide_symbols.list
+endif
 
 distclean: clean
 # generated by configure
@@ -271,4 +345,8 @@ distclean: clean
 # are up to date.  It saves the time of doing all the submakes.
 .PHONY: quick
 quick: $(OBJS)
-	$(CC) $(CFLAGS) $(call expand_subsys,$^) $(LDFLAGS) $(LIBS) -o postgres
+ifeq ($(enable_polar_px),yes)
+	$(CXX) $(CXXFLAGS) $(call expand_subsys,$^) $(LDFLAGS) $(LIBS) $(SYMBOL_MAPPING_FLAGS) -o postgres
+else
+	$(CC) $(CFLAGS) $(call expand_subsys,$^) $(LDFLAGS) $(LIBS) $(SYMBOL_MAPPING_FLAGS) -o postgres
+endif

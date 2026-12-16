@@ -1373,6 +1373,8 @@ pull_up_simple_subquery(PlannerInfo *root, Node *jtnode, RangeTblEntry *rte,
 				case RTE_CTE:
 				case RTE_NAMEDTUPLESTORE:
 				case RTE_RESULT:
+				case RTE_TABLEFUNCTION:
+				case RTE_VOID:
 					/* these can't contain any lateral references */
 					break;
 			}
@@ -2471,6 +2473,14 @@ replace_vars_in_jointree(Node *jtnode,
 					case RTE_NAMEDTUPLESTORE:
 					case RTE_RESULT:
 						/* these shouldn't be marked LATERAL */
+						Assert(false);
+						break;
+					case RTE_TABLEFUNCTION:
+						rte->functions = (List *)
+							pullup_replace_vars((Node *) rte->functions,
+												context);
+						break;
+					case RTE_VOID:
 						Assert(false);
 						break;
 				}

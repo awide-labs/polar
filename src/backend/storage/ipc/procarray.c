@@ -75,6 +75,7 @@
 
 /* POLAR */
 #include "access/polar_logindex_redo.h"
+#include "access/xlog.h"
 /* POLAR end */
 
 /* POLAR csn */
@@ -1348,6 +1349,9 @@ ProcArrayApplyRecoveryInfo(RunningTransactions running)
 			 */
 			KnownAssignedXidsReset();
 			standbyState = STANDBY_INITIALIZED;
+#ifdef USE_PX
+			polar_set_hot_standby_state(STANDBY_INITIALIZED);
+#endif
 		}
 		else
 		{
@@ -1355,6 +1359,9 @@ ProcArrayApplyRecoveryInfo(RunningTransactions running)
 									  running->oldestRunningXid))
 			{
 				standbyState = STANDBY_SNAPSHOT_READY;
+#ifdef USE_PX
+				polar_set_hot_standby_state(STANDBY_SNAPSHOT_READY);
+#endif
 				elog(DEBUG1,
 					 "recovery snapshots are now enabled");
 			}
@@ -1502,6 +1509,9 @@ ProcArrayApplyRecoveryInfo(RunningTransactions running)
 	if (running->subxid_status == SUBXIDS_MISSING)
 	{
 		standbyState = STANDBY_SNAPSHOT_PENDING;
+#ifdef USE_PX
+		polar_set_hot_standby_state(STANDBY_SNAPSHOT_PENDING);
+#endif
 
 		standbySnapshotPendingXmin = latestObservedXid;
 		procArray->lastOverflowedXid = latestObservedXid;
@@ -1509,6 +1519,9 @@ ProcArrayApplyRecoveryInfo(RunningTransactions running)
 	else
 	{
 		standbyState = STANDBY_SNAPSHOT_READY;
+#ifdef USE_PX
+		polar_set_hot_standby_state(STANDBY_SNAPSHOT_READY);
+#endif
 
 		standbySnapshotPendingXmin = InvalidTransactionId;
 

@@ -30,6 +30,25 @@ typedef enum NodeTag
 #include "nodes/nodetags.h"
 } NodeTag;
 
+#ifdef USE_PX
+/* POLAR px */
+/*
+ * TupleDescNode is defined in access/tupdesc.h.  It is not part of the
+ * gen_node_support.pl input list, so give it an explicit tag number.
+ */
+#define T_TupleDescNode 493
+
+/*
+ * These node types are likewise defined outside the gen_node_support.pl
+ * input list, so their tags have to be assigned by hand.  494-496 are used
+ * by executor/execdesc_px.h.
+ */
+#define T_PxPolicy 497
+#define T_PxProcess 498
+#define T_PxExplain_StatHdr 499
+/* POLAR end */
+#endif
+
 /*
  * pg_node_attr() - Used in node definitions to set extra information for
  * gen_node_support.pl
@@ -319,6 +338,15 @@ typedef enum JoinType
 	JOIN_UNIQUE_OUTER,			/* LHS path must be made unique */
 	JOIN_UNIQUE_INNER,			/* RHS path must be made unique */
 
+	/* POLAR px */
+
+	/*
+	 * If any NULL values are produced by inner side, return no join results.
+	 * Otherwise, same as LASJ
+	 */
+	JOIN_LASJ_NOTIN,			/* Left Anti Semi Join with Not-In semantic */
+	/* POLAR end */
+
 	/*
 	 * We might need additional join types someday.
 	 */
@@ -434,5 +462,31 @@ typedef enum LimitOption
 	LIMIT_OPTION_COUNT,			/* FETCH FIRST... ONLY */
 	LIMIT_OPTION_WITH_TIES,		/* FETCH FIRST... WITH TIES */
 } LimitOption;
+
+/* POLAR px */
+/*
+ * DispatchMethod - PX dispatch method.
+ *
+ * There are currently three possibilties, an initial value of undetermined,
+ * and a value for each of the ways the dispatch code implements.
+ */
+typedef enum DispatchMethod
+{
+	DISPATCH_UNDETERMINED = 0,	/* Used prior to determination. */
+	DISPATCH_SEQUENTIAL,		/* Dispatch on entry postgres process only. */
+	DISPATCH_PARALLEL			/* Dispatch on query executor and entry
+								 * processes. */
+
+} DispatchMethod;
+
+/*
+ * nodes/outfast.c. This special version of nodeToString is only used by
+ * serializeNode. It's a quick hack that allocates 8K buffer for StringInfo
+ * struct through initStringIinfoSizeOf
+ */
+extern char *nodeToBinaryStringFast(void *obj, int *length);
+extern Node *readNodeFromBinaryString(const char *str, int len);
+
+/* POLAR end */
 
 #endif							/* NODES_H */

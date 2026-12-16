@@ -285,6 +285,7 @@ typedef enum BuiltinTrancheIds
 	/* POLAR csn */
 	LWTRANCHE_CSNLOG_BUFFERS,
 	LWTRANCHE_POLAR_CSNLOG_LOCAL_CACHE,
+	LWTRANCHE_POLAR_CLUSTER_INFO,
 	/* POLAR end */
 
 	/* POLAR: Native Pooler */

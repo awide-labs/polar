@@ -1920,3 +1920,24 @@ seq_mask(char *page, BlockNumber blkno)
 
 	mask_unused_space(page);
 }
+
+#ifdef USE_PX
+/* POLAR px */
+/*
+ * nextval_qc
+ *
+ * Fetch the next value of a sequence on behalf of a PX worker and report
+ * the cached range so the worker can allocate values locally.
+ */
+void
+nextval_qc(Oid relid, int64 *plast, int64 *pcached, int64 *pincrement,
+		   bool *poverflow)
+{
+	*plast = nextval_internal(relid, true);
+	*pcached = last_used_seq->cached;
+	*pincrement = last_used_seq->increment;
+	*poverflow = !last_used_seq->last_valid;
+}
+
+/* POLAR end */
+#endif

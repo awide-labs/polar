@@ -47,6 +47,10 @@ static void outDouble(StringInfo str, double d);
 #define WRITE_INT_FIELD(fldname) \
 	appendStringInfo(str, " :" CppAsString(fldname) " %d", node->fldname)
 
+/* Write a 16-bit signed integer field (anything written as ":fldname %hd") */
+#define WRITE_INT16_FIELD(fldname) \
+	appendStringInfo(str, " :" CppAsString(fldname) " %hd", node->fldname)
+
 /* Write an unsigned integer field (anything written as ":fldname %u") */
 #define WRITE_UINT_FIELD(fldname) \
 	appendStringInfo(str, " :" CppAsString(fldname) " %u", node->fldname)
@@ -377,6 +381,112 @@ outDatum(StringInfo str, Datum value, int typlen, bool typbyval)
  * Support functions for nodes with custom_read_write attribute or
  * special_read_write attribute
  */
+
+static void
+_outPlannedStmt(StringInfo str, const PlannedStmt *node)
+{
+	int			slice_index;
+
+	WRITE_NODE_TYPE("PLANNEDSTMT");
+
+	WRITE_ENUM_FIELD(commandType, CmdType);
+	WRITE_UINT64_FIELD(queryId);
+	WRITE_BOOL_FIELD(hasReturning);
+	WRITE_BOOL_FIELD(hasModifyingCTE);
+	WRITE_BOOL_FIELD(canSetTag);
+	WRITE_BOOL_FIELD(transientPlan);
+	WRITE_BOOL_FIELD(dependsOnRole);
+	WRITE_BOOL_FIELD(parallelModeNeeded);
+	WRITE_INT_FIELD(jitFlags);
+	WRITE_NODE_FIELD(planTree);
+	WRITE_NODE_FIELD(rtable);
+	WRITE_NODE_FIELD(permInfos);
+	WRITE_NODE_FIELD(resultRelations);
+	WRITE_NODE_FIELD(appendRelations);
+	WRITE_NODE_FIELD(subplans);
+	WRITE_BITMAPSET_FIELD(rewindPlanIDs);
+	WRITE_NODE_FIELD(rowMarks);
+	WRITE_NODE_FIELD(relationOids);
+	WRITE_NODE_FIELD(invalItems);
+	WRITE_NODE_FIELD(paramExecTypes);
+	WRITE_NODE_FIELD(utilityStmt);
+	WRITE_LOCATION_FIELD(stmt_location);
+	WRITE_LOCATION_FIELD(stmt_len);
+
+	/* POLAR px */
+	WRITE_INT_FIELD(planGen);
+	WRITE_INT_FIELD(nParamExec);
+	WRITE_INT_FIELD(numSlices);
+	WRITE_UINT64_FIELD(query_mem);
+
+	if (node->subplan_sliceIds != NULL)
+	{
+		appendStringInfoString(str, " :subplan_sliceIds ");
+		writeIntCols(str, node->subplan_sliceIds,
+					 list_length(node->subplans));
+	}
+	else
+		appendStringInfoString(str, " :subplan_sliceIds <>");
+
+	if (node->numSlices > 0 && node->slices != NULL)
+	{
+		for (slice_index = 0; slice_index < node->numSlices; slice_index++)
+		{
+			const PlanSlice *slice = &node->slices[slice_index];
+
+			appendStringInfo(str,
+							 " :slices[%d].sliceIndex %d"
+							 " :slices[%d].parentIndex %d"
+							 " :slices[%d].gangType %d"
+							 " :slices[%d].numsegments %d"
+							 " :slices[%d].worker_idx %d",
+							 slice_index, slice->sliceIndex,
+							 slice_index, slice->parentIndex,
+							 slice_index, slice->gangType,
+							 slice_index, slice->numsegments,
+							 slice_index, slice->worker_idx);
+			WRITE_BOOL_FIELD(slices[slice_index].directDispatch.isDirectDispatch);
+			WRITE_NODE_FIELD(slices[slice_index].directDispatch.contentIds);
+		}
+	}
+	else
+		appendStringInfoString(str, " :slices <>");
+	/* POLAR end */
+}
+
+/* POLAR px */
+/*
+ * _outFlow
+ */
+static void
+_outFlow(StringInfo str, const Flow *node)
+{
+	WRITE_NODE_TYPE("FLOW");
+
+	WRITE_ENUM_FIELD(flotype, FlowType);
+	WRITE_INT_FIELD(worker_idx);
+	WRITE_INT_FIELD(numsegments);
+}
+
+static void
+_outSerializedParamExternData(StringInfo str, const SerializedParamExternData *node)
+{
+	WRITE_NODE_TYPE("SERIALIZEDPARAMEXTERNDATA");
+
+	WRITE_BOOL_FIELD(isnull);
+	WRITE_INT16_FIELD(pflags);
+	WRITE_OID_FIELD(ptype);
+	WRITE_INT16_FIELD(plen);
+	WRITE_BOOL_FIELD(pbyval);
+
+	appendStringInfoString(str, " :paramvalue ");
+	if (node->isnull)
+		appendStringInfoString(str, "<>");
+	else
+		outDatum(str, node->value, node->plen, node->pbyval);
+}
+
+/* POLAR end */
 
 static void
 _outConst(StringInfo str, const Const *node)
@@ -814,3 +924,29 @@ bmsToString(const Bitmapset *bms)
 	outBitmapset(&str, bms);
 	return str.data;
 }
+
+/* POLAR px */
+/*
+ * nodeToBinaryStringFast -
+ *	   returns a binary representation of the Node as a palloc'd string
+ *
+ * The "binary" name is historical: the payload is the same textual node
+ * representation produced by outNode(), just into a buffer sized up front to
+ * avoid repeated repalloc() calls.  It must be read back with
+ * readNodeFromBinaryString().
+ */
+#ifdef USE_PX
+char *
+nodeToBinaryStringFast(void *obj, int *length)
+{
+	StringInfoData str;
+
+	initStringInfoOfSize(&str, 4096);
+
+	outNode(&str, obj);
+
+	*length = str.len;
+	return str.data;
+}
+#endif							/* USE_PX */
+/* POLAR end */

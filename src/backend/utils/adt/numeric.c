@@ -4705,6 +4705,41 @@ numeric_float8_no_overflow(PG_FUNCTION_ARGS)
 	PG_RETURN_FLOAT8(val);
 }
 
+/* POLAR px */
+/*
+ * numeric_to_double_no_overflow
+ *		Convert a numeric to a double, throwing an error on invalid input.
+ *
+ * This is the direct-call variant of numeric_float8_no_overflow(), used by
+ * the PX optimizer.
+ */
+double
+numeric_to_double_no_overflow(Numeric num)
+{
+	double		val;
+
+	if (NUMERIC_IS_SPECIAL(num))
+	{
+		if (NUMERIC_IS_PINF(num))
+			val = HUGE_VAL;
+		else if (NUMERIC_IS_NINF(num))
+			val = -HUGE_VAL;
+		else
+			val = get_float8_nan();
+	}
+	else
+	{
+		NumericVar	x;
+
+		init_var_from_num(num, &x);
+		val = numericvar_to_double_no_overflow(&x);
+	}
+
+	return val;
+}
+
+/* POLAR end */
+
 Datum
 float4_numeric(PG_FUNCTION_ARGS)
 {

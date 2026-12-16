@@ -589,6 +589,11 @@ typedef struct WindowFunc
 	bool		winagg pg_node_attr(query_jumble_ignore);
 	/* token location, or -1 if unknown */
 	ParseLoc	location;
+
+	/* POLAR px */
+	/* TRUE if it's agg(DISTINCT ...) */
+	bool		windistinct pg_node_attr(query_jumble_ignore, read_write_ignore, read_as(false));
+	/* POLAR end */
 } WindowFunc;
 
 /*
@@ -772,6 +777,15 @@ typedef struct FuncExpr
 	List	   *args;
 	/* token location, or -1 if unknown */
 	ParseLoc	location;
+
+	/* POLAR px */
+
+	/*
+	 * Valid for base-relations, true if polar_global_function pseudo-function
+	 * was specified as modifier in FROM-clause
+	 */
+	bool		isGlobalFunc pg_node_attr(query_jumble_ignore, read_write_ignore, read_as(false));
+	/* POLAR end */
 } FuncExpr;
 
 /*
@@ -1006,6 +1020,11 @@ typedef enum SubLinkType
 	MULTIEXPR_SUBLINK,
 	ARRAY_SUBLINK,
 	CTE_SUBLINK,				/* for SubPlans only */
+
+	/* POLAR px */
+	NOT_EXISTS_SUBLINK			/* GPORCA uses NOT_EXIST_SUBLINK to implement
+								 * correlated left anti semijoin. */
+	/* POLAR end */
 } SubLinkType;
 
 
@@ -1096,6 +1115,13 @@ typedef struct SubPlan
 	/* Estimated execution costs: */
 	Cost		startup_cost;	/* one-time setup cost */
 	Cost		per_call_cost;	/* cost for each subplan evaluation */
+
+	/* POLAR px */
+	List	   *extParam;		/* indices of input Params from ancestor plan */
+	bool		is_initplan;	/* PX: Is the subplan implemented as an
+								 * initplan? */
+	bool		is_multirow;	/* PX: May the subplan return more than */
+	/* POLAR end */
 } SubPlan;
 
 /*
@@ -2340,5 +2366,20 @@ typedef struct OnConflictExpr
 	int			exclRelIndex;	/* RT index of 'excluded' relation */
 	List	   *exclRelTlist;	/* tlist of the EXCLUDED pseudo relation */
 } OnConflictExpr;
+
+/* POLAR px */
+/*
+ * DMLActionExpr
+ *
+ * Represents the expression which introduces the action in a SplitUpdate statement
+ */
+typedef struct DMLActionExpr
+{
+	pg_node_attr(nodetag_number(510), no_copy, no_equal, no_query_jumble, no_read)
+
+	Expr		xpr;
+} DMLActionExpr;
+
+/* POLAR end */
 
 #endif							/* PRIMNODES_H */

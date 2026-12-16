@@ -20,8 +20,8 @@
 #include "lib/stringinfo.h"
 #include "nodes/bitmapset.h"
 #include "nodes/lockoptions.h"
+#include "nodes/plannodes_px_types.h"
 #include "nodes/primnodes.h"
-
 
 /* ----------------------------------------------------------------
  *						node definitions
@@ -45,7 +45,7 @@
  */
 typedef struct PlannedStmt
 {
-	pg_node_attr(no_equal, no_query_jumble)
+	pg_node_attr(custom_copy_equal, custom_read_write, no_equal, no_query_jumble)
 
 	NodeTag		type;
 
@@ -97,6 +97,17 @@ typedef struct PlannedStmt
 	/* statement location in source string (copied from Query) */
 	ParseLoc	stmt_location;	/* start location, or -1 if unknown */
 	ParseLoc	stmt_len;		/* length in bytes; 0 means "rest of string" */
+
+	/* POLAR px */
+	int			planGen;		/* optimizer generation; see PlanGenerator */
+	int			nParamExec;		/* number of PARAM_EXEC Params used */
+	int		   *subplan_sliceIds pg_node_attr(read_write_ignore, read_as(NULL));	/* Slice IDs for
+																					 * initplans */
+	int			numSlices;
+	struct PlanSlice *slices pg_node_attr(read_write_ignore, read_as(NULL));
+	/* What is the memory reserved for this query's execution? */
+	uint64		query_mem;
+	/* POLAR end */
 } PlannedStmt;
 
 /* macro for fetching the Plan associated with a SubPlan node */
@@ -169,6 +180,44 @@ typedef struct Plan
 	 */
 	Bitmapset  *extParam;
 	Bitmapset  *allParam;
+
+	/* POLAR px */
+
+	/*
+	 * PX needs to keep track of the characteristics of flow of output tuple
+	 * of Plan nodes.
+	 */
+	struct Flow *flow pg_node_attr(copy_as_scalar, equal_ignore, read_write_ignore, read_as(NULL));
+
+	/*
+	 * PX:  How should this plan tree be dispatched?  Initially this is set to
+	 * DISPATCH_UNDETERMINED and, in non-root nodes, may remain so. However,
+	 * in Plan nodes at the root of any separately dispatchable plan fragment,
+	 * it must be set to a specific dispatch type.
+	 */
+	DispatchMethod dispatch;
+
+	/*
+	 * PX: if we're going to direct dispatch, point it at a particular id.
+	 *
+	 * For motion nodes, this direct dispatch data is for the slice rooted at
+	 * the motion node (the sending side!) For other nodes, it is for the
+	 * slice rooted at this plan so it must be a root plan for a query Note
+	 * that for nodes that are internal to a slice then this data is not set.
+	 */
+	DirectDispatchInfo directDispatch pg_node_attr(equal_ignore);
+
+	/*
+	 * The parent motion node of a plan node.
+	 */
+	struct Plan *motionNode pg_node_attr(copy_as_scalar, equal_ignore);
+	bool		px_scan_partial pg_node_attr(read_write_ignore, read_as(false));
+
+	/*
+	 * How much memory (in KB) should be used to execute this plan node?
+	 */
+	uint64		operatorMemKB;
+	/* POLAR end */
 } Plan;
 
 /* ----------------
@@ -197,6 +246,12 @@ typedef struct Result
 {
 	Plan		plan;
 	Node	   *resconstantqual;
+
+	/* POLAR px */
+	int			numHashFilterCols;
+	AttrNumber *hashFilterColIdx pg_node_attr(array_size(numHashFilterCols), read_write_ignore, read_as(NULL));
+	Oid		   *hashFilterFuncs pg_node_attr(array_size(numHashFilterCols), read_write_ignore, read_as(NULL));
+	/* POLAR end */
 } Result;
 
 /* ----------------
@@ -282,6 +337,15 @@ typedef struct Append
 
 	/* Info for run-time subplan pruning; NULL if we're not doing that */
 	struct PartitionPruneInfo *part_prune_info;
+
+	/* POLAR px */
+
+	/*
+	 * Info for run-time join pruning, using Partition Selector nodes. These
+	 * param IDs contain additional Bitmapsets containing selected partitions.
+	 */
+	List	   *join_prune_paramids pg_node_attr(read_write_ignore, read_as(NIL));
+	/* POLAR end */
 } Append;
 
 /* ----------------
@@ -796,6 +860,11 @@ typedef struct Join
 	JoinType	jointype;
 	bool		inner_unique;
 	List	   *joinqual;		/* JOIN quals (in addition to plan.qual) */
+
+	/* POLAR px */
+	bool		prefetch_inner; /* to avoid deadlock in PX */
+	bool		prefetch_joinqual;	/* to avoid deadlock in PX */
+	/* POLAR end */
 } Join;
 
 /* ----------------
@@ -858,6 +927,11 @@ typedef struct MergeJoin
 
 	/* per-clause nulls ordering */
 	bool	   *mergeNullsFirst pg_node_attr(array_size(mergeclauses));
+
+	/* POLAR px */
+	bool		unique_outer;	/* PX-OLAP true => outer is unique in merge
+								 * key */
+	/* POLAR end */
 } MergeJoin;
 
 /* ----------------
@@ -876,6 +950,10 @@ typedef struct HashJoin
 	 * perform lookups in the hashtable over the inner plan.
 	 */
 	List	   *hashkeys;
+
+	/* POLAR px */
+	List	   *hashqualclauses;
+	/* POLAR end */
 } HashJoin;
 
 /* ----------------
@@ -885,6 +963,11 @@ typedef struct HashJoin
 typedef struct Material
 {
 	Plan		plan;
+
+	/* POLAR px */
+	bool		px_strict;
+	bool		px_shield_child_from_rescans;
+	/* POLAR end */
 } Material;
 
 /* ----------------
@@ -951,6 +1034,10 @@ typedef struct Sort
 
 	/* NULLS FIRST/LAST directions */
 	bool	   *nullsFirst pg_node_attr(array_size(numCols));
+
+	/* POLAR px */
+	bool		noduplicates;	/* TRUE if sort should discard duplicates */
+	/* POLAR end */
 } Sort;
 
 /* ----------------
@@ -1034,6 +1121,11 @@ typedef struct Agg
 
 	/* chained Agg/Sort nodes */
 	List	   *chain;
+
+	/* POLAR px */
+	/* Stream entries when out of memory instead of spilling to disk */
+	bool		streaming;
+	/* POLAR end */
 } Agg;
 
 /* ----------------
@@ -1213,6 +1305,10 @@ typedef struct Hash
 	bool		skewInherit;	/* is outer join rel an inheritance tree? */
 	/* all other info is in the parent HashJoin node */
 	Cardinality rows_total;		/* estimate total rows if parallel_aware */
+
+	/* POLAR px */
+	bool		rescannable;	/* PX: true => save rows for rescan */
+	/* POLAR end */
 } Hash;
 
 /* ----------------
@@ -1594,5 +1690,9 @@ typedef enum MonotonicFunction
 	MONOTONICFUNC_DECREASING = (1 << 1),
 	MONOTONICFUNC_BOTH = MONOTONICFUNC_INCREASING | MONOTONICFUNC_DECREASING,
 } MonotonicFunction;
+
+/* POLAR px */
+#include "nodes/plannodes_px.h"
+/* POLAR end */
 
 #endif							/* PLANNODES_H */

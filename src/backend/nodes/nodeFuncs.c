@@ -281,6 +281,13 @@ exprType(const Node *expr)
 		case T_PlaceHolderVar:
 			type = exprType((Node *) ((const PlaceHolderVar *) expr)->phexpr);
 			break;
+
+			/* POLAR px */
+		case T_DMLActionExpr:
+			type = INT4OID;
+			break;
+			/* POLAR end */
+
 		default:
 			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(expr));
 			type = InvalidOid;	/* keep compiler quiet */
@@ -1050,6 +1057,13 @@ exprCollation(const Node *expr)
 		case T_PlaceHolderVar:
 			coll = exprCollation((Node *) ((const PlaceHolderVar *) expr)->phexpr);
 			break;
+
+			/* POLAR px */
+		case T_DMLActionExpr:
+			coll = InvalidOid;
+			break;
+			/* POLAR end */
+
 		default:
 			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(expr));
 			coll = InvalidOid;	/* keep compiler quiet */
@@ -2652,6 +2666,10 @@ expression_tree_walker_impl(Node *node,
 					return true;
 			}
 			break;
+		case T_DMLActionExpr:
+		case T_PartitionSelector:
+			/* PX nodes without expression subnodes */
+			break;
 		default:
 			elog(ERROR, "unrecognized node type: %d",
 				 (int) nodeTag(node));
@@ -2850,6 +2868,15 @@ range_table_entry_walker_impl(RangeTblEntry *rte,
 		case RTE_RESULT:
 			/* nothing to do */
 			break;
+		case RTE_TABLEFUNCTION:
+			if (WALK(rte->subquery))
+				return true;
+			if (WALK(rte->functions))
+				return true;
+			break;
+		case RTE_VOID:
+			/* nothing to do */
+			break;
 	}
 
 	if (WALK(rte->securityQuals))
@@ -2988,6 +3015,14 @@ expression_tree_mutator_impl(Node *node,
 		case T_CTESearchClause:
 		case T_MergeSupportFunc:
 			return (Node *) copyObject(node);
+		case T_DMLActionExpr:
+			{
+				DMLActionExpr *action_expr = (DMLActionExpr *) node;
+				DMLActionExpr *new_action_expr;
+
+				FLATCOPY(new_action_expr, action_expr, DMLActionExpr);
+				return (Node *) new_action_expr;
+			}
 		case T_WithCheckOption:
 			{
 				WithCheckOption *wco = (WithCheckOption *) node;
@@ -3885,6 +3920,13 @@ range_table_mutator_impl(List *rtable,
 			case RTE_CTE:
 			case RTE_NAMEDTUPLESTORE:
 			case RTE_RESULT:
+				/* nothing to do */
+				break;
+			case RTE_TABLEFUNCTION:
+				MUTATE(newrte->functions, rte->functions, List *);
+				MUTATE(newrte->subquery, rte->subquery, Query *);
+				break;
+			case RTE_VOID:
 				/* nothing to do */
 				break;
 		}

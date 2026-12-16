@@ -365,6 +365,17 @@ static const internalPQconninfoOption PQconninfoOptions[] = {
 		"Load-Balance-Hosts", "", 8,	/* sizeof("disable") = 8 */
 	offsetof(struct pg_conn, load_balance_hosts)},
 
+	/* POLAR px */
+	/* PX wants some info from QC before GUCs are processed */
+	{"pxid", NULL, "", NULL,
+		"px-debug-pxid", "D", 40,
+	offsetof(struct pg_conn, pxid)},
+
+	{"px_auth_cert", NULL, "", NULL,
+		"px-debug-px_auth_cert", "D", 40,
+	offsetof(struct pg_conn, px_auth_cert)},
+	/* POLAR end */
+
 	/* Terminating entry --- MUST BE LAST */
 	{NULL, NULL, NULL, NULL,
 	NULL, NULL, 0}
@@ -4730,10 +4741,19 @@ freePGconn(PGconn *conn)
 	/* Note that conn->Pfdebug is not ours to close or free */
 	free(conn->write_err_msg);
 	free(conn->inBuffer);
-	free(conn->outBuffer);
+	/* POLAR px */
+	if (conn->outBuffer_shared)
+		free(conn->outBufferSaved);
+	/* POLAR end */
+	else
+		free(conn->outBuffer);
 	free(conn->rowBuf);
 	free(conn->target_session_attrs);
 	free(conn->load_balance_hosts);
+	/* POLAR px */
+	free(conn->pxid);
+	free(conn->px_auth_cert);
+	/* POLAR end */
 	termPQExpBuffer(&conn->errorMessage);
 	termPQExpBuffer(&conn->workBuffer);
 

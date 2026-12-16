@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add Polar PX, a distributed query engine with its own optimizer that can
+  run a single query on several nodes of a shared-storage cluster at once.
+  Disabled by default (`polar_enable_px = off`) and not yet supported for
+  production use; while it is off, queries are planned and run as before.
+  Its settings are named `polar_px_*`, plus `polar_instance_name` (XCOM-285)
 - Added `io_max_combine_limit`, a limit on `io_combine_limit` that can only
   be set at server start, and raised the largest value of both from 256kB
   (32 blocks) to 1MB (128 blocks) on most platforms. `io_combine_limit` is
@@ -17,6 +22,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The server packages now depend on the Xerces-C XML library and the C++
+  standard library, which the Polar PX optimizer needs (XCOM-285)
+- **BREAKING** Extensions written in C must be rebuilt against this
+  release: Polar PX changes the layout of most planner and executor
+  structures, such as `Query`, `PlannedStmt`, `QueryDesc`, `Plan`,
+  `PlanState`, `EState`, `ExplainState` and `Instrumentation`, as well
+  as `ReplicationSlot` and `PGPROC`.  Extensions built for an earlier
+  17.x release can crash or return wrong results (XCOM-285)
 - **BREAKING** The x86-64 packages now require an x86-64-v3 CPU (Intel
   Haswell, AMD Excavator or newer), as PolarFS already does. On an older CPU,
   or in a virtual machine that hides AVX2 and other x86-64-v3 instructions,

@@ -386,6 +386,12 @@ struct PGPROC
 	 */
 	pg_atomic_uint64 polar_np_ready_mark;
 	/* POLAR end */
+
+#ifdef USE_PX
+	/* Whether this process is currently executing a PX plan */
+	pg_atomic_flag polar_px_is_executing;
+	/* POLAR end */
+#endif
 };
 
 /* NOTE: "typedef struct PGPROC PGPROC" appears in storage/lock.h. */
@@ -494,6 +500,15 @@ typedef struct PROC_HDR
 
 	/* POLAR wal_pipeliner process's latch */
 	Latch	   *volatile polar_wal_pipeliner_latch;
+
+#ifdef USE_PX
+	/* POLAR px */
+	/* Counter for assigning serial numbers to processes */
+	pg_atomic_uint32 pxSessionCounter;
+	pg_atomic_uint32 pxWorkerCounter;
+	pg_atomic_uint32 sqlRequestCounter;
+	/* POLAR end */
+#endif
 } PROC_HDR;
 
 extern PGDLLIMPORT PROC_HDR *ProcGlobal;

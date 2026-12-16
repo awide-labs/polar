@@ -119,6 +119,13 @@
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 
+/* POLAR px */
+#ifdef USE_PX
+#include "executor/nodeAssertOp_px.h"
+#include "executor/nodeMotion_px.h"
+#endif
+/* POLAR end */
+
 static TupleTableSlot *ExecProcNodeFirst(PlanState *node);
 static TupleTableSlot *ExecProcNodeInstr(PlanState *node);
 static bool ExecShutdownNode_walker(PlanState *node, void *context);
@@ -381,6 +388,20 @@ ExecInitNode(Plan *node, EState *estate, int eflags)
 			result = (PlanState *) ExecInitLimit((Limit *) node,
 												 estate, eflags);
 			break;
+
+			/* POLAR px */
+#ifdef USE_PX
+		case T_Motion:
+			result = (PlanState *) ExecInitMotion((Motion *) node,
+												  estate, eflags);
+			break;
+
+		case T_AssertOp:
+			result = (PlanState *) ExecInitAssertOp((AssertOp *) node,
+													estate, eflags);
+			break;
+#endif
+			/* POLAR end */
 
 		default:
 			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(node));
@@ -744,6 +765,17 @@ ExecEndNode(PlanState *node)
 		case T_LimitState:
 			ExecEndLimit((LimitState *) node);
 			break;
+
+			/* POLAR px */
+#ifdef USE_PX
+		case T_MotionState:
+			ExecEndMotion((MotionState *) node);
+			break;
+		case T_AssertOpState:
+			ExecEndAssertOp((AssertOpState *) node);
+			break;
+#endif
+			/* POLAR end */
 
 			/* No clean up actions for these nodes. */
 		case T_ValuesScanState:

@@ -98,6 +98,13 @@ extern PGDLLIMPORT volatile sig_atomic_t LogMemoryContextPending;
 extern PGDLLIMPORT volatile sig_atomic_t MemoryContextDumpPending;
 extern PGDLLIMPORT volatile sig_atomic_t IdleStatsUpdateTimeoutPending;
 
+#ifdef USE_PX
+/* POLAR px */
+extern PGDLLIMPORT volatile sig_atomic_t QueryFinishPending;
+
+/* POLAR end */
+#endif
+
 extern PGDLLIMPORT volatile sig_atomic_t CheckClientConnectionPending;
 extern PGDLLIMPORT volatile sig_atomic_t ClientConnectionLost;
 
@@ -647,5 +654,12 @@ extern PGDLLIMPORT bool polar_enable_replica_copydata_optimization;
 
 /* POLAR: dynamic bgworker init */
 extern void polar_init_dynamic_bgworker_in_backends(void);
+
+#ifdef USE_PX
+/* POLAR px */
+extern bool px_authenticated_user_is_superuser(void);
+
+/* POLAR end */
+#endif
 
 #endif							/* MISCADMIN_H */

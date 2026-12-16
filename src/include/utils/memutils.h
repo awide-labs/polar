@@ -63,6 +63,15 @@ extern PGDLLIMPORT MemoryContext MessageContext;
 extern PGDLLIMPORT MemoryContext TopTransactionContext;
 extern PGDLLIMPORT MemoryContext CurTransactionContext;
 
+#ifdef USE_PX
+/* POLAR px */
+extern PGDLLIMPORT MemoryContext px_DispatcherContext;
+extern PGDLLIMPORT MemoryContext px_InterconnectContext;
+extern PGDLLIMPORT MemoryContext px_OptimizerMemoryContext;
+
+/* POLAR end */
+#endif
+
 /* This is a transient link to the active portal's memory context: */
 extern PGDLLIMPORT MemoryContext PortalContext;
 
@@ -97,6 +106,16 @@ extern void MemoryContextStatsDetail(MemoryContext context,
 									 bool print_to_stderr);
 extern void MemoryContextAllowInCriticalSection(MemoryContext context,
 												bool allow);
+
+#ifdef USE_PX
+/* Statistics gathered while PX runs a plan. */
+extern Size MemoryContextGetPeakSpace(MemoryContext context);
+
+/* Context whose children are accounted to the PXOPT planner. */
+extern void MemoryContextDeclareAccountingRoot(MemoryContext context);
+
+/* POLAR end */
+#endif
 
 #ifdef MEMORY_CONTEXT_CHECKING
 extern void MemoryContextCheck(MemoryContext context);

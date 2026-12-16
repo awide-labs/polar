@@ -54,6 +54,14 @@ typedef FormData_pg_sequence_data *Form_pg_sequence_data;
 /* XLOG stuff */
 #define XLOG_SEQ_LOG			0x00
 
+#ifdef USE_PX
+/* POLAR px */
+#define SEQ_NEXTVAL_FALSE			'f'
+#define SEQ_NEXTVAL_TRUE			't'
+#define SEQ_NEXTVAL_QUERY_RESPONSE	'?'
+/* POLAR end */
+#endif
+
 typedef struct xl_seq_rec
 {
 	RelFileLocator locator;
@@ -75,5 +83,13 @@ extern void seq_redo(XLogReaderState *record);
 extern void seq_desc(StringInfo buf, XLogReaderState *record);
 extern const char *seq_identify(uint8 info);
 extern void seq_mask(char *page, BlockNumber blkno);
+
+#ifdef USE_PX
+/* POLAR px */
+extern void nextval_qc(Oid relid, int64 *plast, int64 *pcached,
+					   int64 *pincrement, bool *poverflow);
+
+/* POLAR end */
+#endif
 
 #endif							/* SEQUENCE_H */

@@ -171,6 +171,15 @@ MemoryContext MessageContext = NULL;
 MemoryContext TopTransactionContext = NULL;
 MemoryContext CurTransactionContext = NULL;
 
+#ifdef USE_PX
+/* POLAR px */
+MemoryContext px_DispatcherContext = NULL;
+MemoryContext px_InterconnectContext = NULL;
+MemoryContext px_OptimizerMemoryContext = NULL;
+
+/* POLAR end */
+#endif
+
 /* This is a transient link to the active portal's memory context: */
 MemoryContext PortalContext = NULL;
 
@@ -846,6 +855,36 @@ MemoryContextMemConsumed(MemoryContext context,
 		curr->methods->stats(curr, NULL, NULL, consumed, false);
 	}
 }
+
+#ifdef USE_PX
+/*
+ * MemoryContextGetPeakSpace
+ *		Return the number of bytes occupied by the given context tree.
+ *
+ * PostgreSQL 17 does not track per-context peak usage.  PX only uses this
+ * value for EXPLAIN ANALYZE output, so report the currently allocated space.
+ */
+Size
+MemoryContextGetPeakSpace(MemoryContext context)
+{
+	AssertArg(MemoryContextIsValid(context));
+
+	return MemoryContextMemAllocated(context, true);
+}
+
+/*
+ * MemoryContextDeclareAccountingRoot
+ *		Mark the context as the root of an accounting subtree.
+ *
+ * PostgreSQL 17 always accounts for the whole context tree, so there is
+ * nothing to do here.  PX only needs this to keep the PXOPT interface.
+ */
+void
+MemoryContextDeclareAccountingRoot(MemoryContext context)
+{
+	AssertArg(MemoryContextIsValid(context));
+}
+#endif							/* USE_PX */
 
 /*
  * MemoryContextStats
@@ -1602,6 +1641,22 @@ palloc_aligned(Size size, Size alignto, int flags)
 {
 	return MemoryContextAllocAligned(CurrentMemoryContext, size, alignto, flags);
 }
+
+#ifdef USE_PX
+/* POLAR px */
+/*
+ * MemoryContextAllocZeroAligned
+ *		Allocate zeroed memory, aligned suitably for any datatype.
+ */
+void *
+MemoryContextAllocZeroAligned(MemoryContext context, Size size)
+{
+	return MemoryContextAllocAligned(context, size, MAXIMUM_ALIGNOF,
+									 MCXT_ALLOC_ZERO);
+}
+
+/* POLAR end */
+#endif
 
 /*
  * pfree

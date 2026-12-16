@@ -87,6 +87,8 @@
 #define AUTH_REQ_SASL	   10	/* Begin SASL authentication */
 #define AUTH_REQ_SASL_CONT 11	/* Continue SASL authentication */
 #define AUTH_REQ_SASL_FIN  12	/* Final SASL message */
+/* Used by the PX query coordinator to authenticate QC->QE links. */
+#define AUTH_REQ_PX_QC		21
 #define AUTH_REQ_MAX	   AUTH_REQ_SASL_FIN	/* maximum AUTH_REQ_* value */
 
 #endif							/* PROTOCOL_H */

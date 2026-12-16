@@ -90,4 +90,14 @@ extern char *InjectFault(
 #define SIMPLE_FAULT_INJECTOR(FaultName)
 #endif
 
+#ifdef USE_PX
+/* POLAR px */
+#ifdef FAULT_INJECTOR
+#define FAULT_COND(cond) (cond)
+#else
+#define FAULT_COND(cond) (false)
+#endif
+/* POLAR end */
+#endif
+
 #endif							/* FAULTINJECTOR_H */

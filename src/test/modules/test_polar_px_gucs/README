@@ -1,0 +1,2 @@
+This directory contains a TAP test that checks the PX GUC synchronization
+lists against the set of built-in GUC parameters known to the server.

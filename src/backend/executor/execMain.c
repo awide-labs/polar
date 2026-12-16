@@ -60,6 +60,18 @@
 #include "utils/rls.h"
 #include "utils/snapmgr.h"
 
+#ifdef USE_PX
+#include "executor/execUtils_px.h"
+#include "px/ml_ipc.h"
+#include "px/px_disp_query.h"
+#include "px/px_llize.h"
+#include "px/px_motion.h"
+#include "px/px_timeout.h"
+#include "px/px_util.h"
+#include "px/px_vars.h"
+#include "px/px_explain.h"
+#endif
+
 
 /* Hooks for plugins to get control in ExecutorStart/Run/Finish/End */
 ExecutorStart_hook_type ExecutorStart_hook = NULL;
@@ -91,6 +103,17 @@ static char *ExecBuildSlotValueDescription(Oid reloid,
 										   Bitmapset *modifiedCols,
 										   int maxfieldlen);
 static void EvalPlanQualStart(EPQState *epqstate, Plan *planTree);
+
+static void standard_ExecutorStart_NonPX(QueryDesc *queryDesc, int eflags);
+static void standard_ExecutorRun_NonPX(QueryDesc *queryDesc,
+									   ScanDirection direction, uint64 count,
+									   bool execute_once);
+#ifdef USE_PX
+static void standard_ExecutorStart_PX(QueryDesc *queryDesc, int eflags);
+static void standard_ExecutorRun_PX(QueryDesc *queryDesc,
+									ScanDirection direction, uint64 count);
+static void standard_ExecutorEnd_PX(QueryDesc *queryDesc);
+#endif
 
 /* end of local decls */
 
@@ -138,6 +161,28 @@ ExecutorStart(QueryDesc *queryDesc, int eflags)
 
 void
 standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+#ifdef USE_PX
+	bool		old_px_is_executing = px_is_executing;
+
+	SET_PX_EXECUTION_STATUS(should_px_executor(queryDesc));
+	if (px_is_executing)
+	{
+#ifdef FAULT_INJECTOR
+		INJECT_PX_HANG_FOR_SECOND("px_wait_lock_timeout", "", "test_table", 10);
+#endif
+		standard_ExecutorStart_PX(queryDesc, eflags);
+		SET_PX_EXECUTION_STATUS(old_px_is_executing);
+		return;
+	}
+	SET_PX_EXECUTION_STATUS(old_px_is_executing);
+#endif
+
+	standard_ExecutorStart_NonPX(queryDesc, eflags);
+}
+
+static void
+standard_ExecutorStart_NonPX(QueryDesc *queryDesc, int eflags)
 {
 	EState	   *estate;
 	MemoryContext oldcontext;
@@ -309,6 +354,30 @@ ExecutorRun(QueryDesc *queryDesc,
 void
 standard_ExecutorRun(QueryDesc *queryDesc,
 					 ScanDirection direction, uint64 count, bool execute_once)
+{
+#ifdef USE_PX
+	bool		old_px_is_executing = px_is_executing;
+
+	SET_PX_EXECUTION_STATUS(should_px_executor(queryDesc));
+	if (px_is_executing)
+	{
+#ifdef FAULT_INJECTOR
+		INJECT_PX_HANG_FOR_SECOND("px_wait_lock_timeout", "", "test_table", 10);
+#endif
+		standard_ExecutorRun_PX(queryDesc, direction, count);
+		SET_PX_EXECUTION_STATUS(old_px_is_executing);
+		return;
+	}
+	SET_PX_EXECUTION_STATUS(old_px_is_executing);
+#endif
+
+	standard_ExecutorRun_NonPX(queryDesc, direction, count, execute_once);
+}
+
+static void
+standard_ExecutorRun_NonPX(QueryDesc *queryDesc,
+						   ScanDirection direction, uint64 count,
+						   bool execute_once)
 {
 	EState	   *estate;
 	CmdType		operation;
@@ -486,6 +555,21 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	Assert(estate->es_finished ||
 		   (estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY));
 
+#ifdef USE_PX
+	{
+		bool		old_px_is_executing = px_is_executing;
+
+		SET_PX_EXECUTION_STATUS(should_px_executor(queryDesc));
+		if (px_is_executing)
+		{
+			standard_ExecutorEnd_PX(queryDesc);
+			SET_PX_EXECUTION_STATUS(old_px_is_executing);
+			return;
+		}
+		SET_PX_EXECUTION_STATUS(old_px_is_executing);
+	}
+#endif
+
 	/*
 	 * Switch into per-query memory context to run ExecEndPlan
 	 */
@@ -501,6 +585,10 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	 * Must switch out of context before destroying it
 	 */
 	MemoryContextSwitchTo(oldcontext);
+
+#ifdef USE_PX
+	queryDesc->es_processed = estate->es_processed;
+#endif
 
 	/*
 	 * Release EState and per-query memory context.  This should release
@@ -932,6 +1020,9 @@ InitPlan(QueryDesc *queryDesc, int eflags)
 		Plan	   *subplan = (Plan *) lfirst(l);
 		PlanState  *subplanstate;
 		int			sp_eflags;
+#ifdef USE_PX
+		int			save_currentSliceId = estate->currentSliceId;
+#endif
 
 		/*
 		 * A subplan will never need to do BACKWARD scan nor MARK/RESTORE. If
@@ -943,7 +1034,17 @@ InitPlan(QueryDesc *queryDesc, int eflags)
 		if (bms_is_member(i, plannedstmt->rewindPlanIDs))
 			sp_eflags |= EXEC_FLAG_REWIND;
 
+#ifdef USE_PX
+		if (px_is_executing)
+			estate->currentSliceId =
+				estate->es_plannedstmt->subplan_sliceIds[i - 1];
+#endif
+
 		subplanstate = ExecInitNode(subplan, estate, sp_eflags);
+
+#ifdef USE_PX
+		estate->currentSliceId = save_currentSliceId;
+#endif
 
 		estate->es_subplanstates = lappend(estate->es_subplanstates,
 										   subplanstate);
@@ -2635,6 +2736,15 @@ EvalPlanQualInit(EPQState *epqstate, EState *parentestate,
 	epqstate->relsubs_done = NULL;
 	epqstate->relsubs_blocked = NULL;
 }
+
+#ifdef USE_PX
+/*
+ * 1. standard_ExecutorStart_PX
+ * 2. standard_ExecutorRun_PX
+ * 3. standard_ExecutorEnd_PX
+ */
+#include "execMain_px.c"
+#endif
 
 /*
  * EvalPlanQualSetPlan -- set or change subplan of an EPQState.

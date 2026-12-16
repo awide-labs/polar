@@ -21,8 +21,49 @@
 #include "storage/spin.h"
 #include "utils/relcache.h"
 
+#ifdef USE_PX
+/* px_scan_unit_bit and px_scan_unit_size are defined in utils/guc.h */
+#include "utils/guc.h"
+#endif
+
 
 struct ParallelTableScanDescData;
+
+#ifdef USE_PX
+/* POLAR px */
+/*
+ * Shared storage extent size: default is 4MB = 2^22 just like polarFS.
+ * With BLCKSZ = 8KB = 2^13, one extent contains 2^9 blocks.
+ * The unit size is configured by polar_px_scan_unit_size, its base-2
+ * logarithm is cached in px_scan_unit_bit.
+ */
+#define PXSCAN_UNIT_BIT (px_scan_unit_bit)
+#define PXSCAN_UNIT_SIZE (px_scan_unit_size)
+#define PXSCAN_BlockNum2UnitNum(blockno) ((blockno) >>  PXSCAN_UNIT_BIT)
+#define PXSCAN_UnitNum2BlockNum(unitno) ((unitno) <<  PXSCAN_UNIT_BIT)
+#define PXSCAN_FirstWorker(workerid) ((workerid) == 0)
+typedef uint32 PXUnitNumber;
+
+typedef struct PXScanDescData
+{
+	int			pxs_plan_id;	/* id for multi seqscan task */
+	int			pxs_worker_id;	/* local segment index for current px workers */
+	int			pxs_total_workers;	/* local segment total count for current
+									 * px workers */
+	BlockNumber pxs_fetch_end;	/* end page number of per fetch */
+	BlockNumber pxs_unit_processed; /* unit(4M) processed count of current
+									 * local segment */
+	BlockNumber pxs_unit_count; /* total unit(4M) count need processed */
+	int64_t		pxs_scan_round; /* multi times scan */
+	bool		pxs_adaptive_scan;	/* adaptive scan */
+	bool		pxs_prefetch_inner_scan;	/* current is a prefetch inner
+											 * scan */
+} PXScanDescData;
+
+typedef PXScanDescData *PXScanDesc;
+
+/* POLAR end */
+#endif
 
 /*
  * Generic descriptor for table scans. This is the base-class for table scans,
@@ -48,6 +89,11 @@ typedef struct TableScanDescData
 
 	struct ParallelTableScanDescData *rs_parallel;	/* parallel scan
 													 * information */
+#ifdef USE_PX
+	/* parallel execution scan information */
+	PXScanDesc	px_scan;
+	/* POLAR end */
+#endif
 } TableScanDescData;
 typedef struct TableScanDescData *TableScanDesc;
 
