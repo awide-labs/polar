@@ -25,6 +25,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed VACUUM failing with "Failed to read page=... from
+  .../pg_csnlog/... local file cache, offset=..." when polar_csn_enable is on
+  and a checkpoint ran during a long table scan (XCOM-289)
 - Fixed a shutdown hang after promoting a shared-storage replica that
   stayed online while the previous primary restarted and reset the
   shared logindex. If the previous primary has written new logindex

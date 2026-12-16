@@ -10078,7 +10078,13 @@ CreateCheckPoint(int flags)
 			 */
 			if (!shutdown)
 			{
-				TransactionId truncate_xid = GetOldestNonRemovableTransactionId(NULL);
+				/*
+				 * VACUUM can still consult the CSN log for XIDs at or above
+				 * its TransactionXmin.  The tuple removal horizon ignores
+				 * PROC_IN_VACUUM, so use the same horizon as pg_subtrans to
+				 * protect those lookups.
+				 */
+				TransactionId truncate_xid = GetOldestTransactionIdConsideredRunning();
 
 				/*
 				 * Make sure truncate csnlog with xid less than
