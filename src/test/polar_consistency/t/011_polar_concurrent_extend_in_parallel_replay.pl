@@ -23,6 +23,7 @@ use warnings;
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use Time::HiRes qw(usleep);
 use PolarDB::DCRegression;
 
 # primary node
@@ -102,35 +103,52 @@ ok($walpid eq "", "walsender exit success");
 $node_primary->polar_drop_slot($slot_name);
 
 # create index to create fpi xlog
-my $psql = $node_primary->psql_connect("postgres", $wait_timeout);
+# psql_execute() takes its timeout from psql_connect(), and the index build
+# on 5M rows can take well over a minute on a loaded machine.
+my $psql = $node_primary->psql_connect("postgres", $wait_timeout * 6);
+
+sub primary_psql_execute
+{
+	my ($sql) = @_;
+	my $ret = $node_primary->psql_execute($sql, _psql => $psql);
+	die "psql_execute failed or timed out: $sql\n$ret->{_stderr}"
+	  if $ret->{_ret} != 0;
+	return $ret->{_stdout};
+}
+
 # find backend process
-my $ret = $node_primary->psql_execute('select pg_backend_pid();',
-	$wait_timeout, $psql);
-my $backend = $ret->{_stdout};
+my $backend = primary_psql_execute('select pg_backend_pid();');
 $backend =~ s/^\s+|\s+$//g;
 print "primary backend pid: $backend\n";
 die "Unexpected backend pid $backend"
   if (!defined $backend || $backend eq 0 || $backend eq "");
 
-$node_primary->psql_execute("begin;", $wait_timeout, $psql);
-$node_primary->psql_execute("create index test_index on test(a);",
-	$wait_timeout * 6, $psql);
-my $primary_output =
-  $node_primary->psql_execute("select pg_relation_filepath('test_index');",
-	$wait_timeout, $psql);
-my $filepath = $primary_output->{_stdout};
+primary_psql_execute("begin;");
+primary_psql_execute("create index test_index on test(a);");
+my $filepath =
+  primary_psql_execute("select pg_relation_filepath('test_index');");
 print "file path: $filepath\n";
 my $pos = index($filepath, "/base");
 my $end_pos = index($filepath, "\n");
+die "Unexpected test_index path: $filepath"
+  if ($pos < 0 || $end_pos < $pos);
 my $index_file = substr($filepath, $pos, $end_pos - $pos);
 print "test_index relfile path: $index_file\n";
 
-# kill rw backend
+# kill rw backend, which crashes the primary: with restart_after_crash off
+# its postmaster shuts down by itself, so "pg_ctl stop" would race with it.
 print "ready to kill rw backend:$backend\n";
 @res = `kill -s 9 $backend`;
 
-# crash primary
-$node_primary->stop('immediate');
+my $pidfile = $node_primary->data_dir . '/postmaster.pid';
+my $waited = 0;
+while (-e $pidfile)
+{
+	die "primary did not shut down after its backend was killed"
+	  if ($waited++ > 10 * $PostgreSQL::Test::Utils::timeout_default);
+	usleep(100_000);
+}
+$node_primary->_update_pid(0);
 
 # truncate index file
 my $index_filepath = $node_primary->polar_get_datadir;
