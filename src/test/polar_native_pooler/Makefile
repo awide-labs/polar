@@ -16,6 +16,8 @@ subdir = src/test/polar_native_pooler
 top_builddir = ../../..
 include $(top_builddir)/src/Makefile.global
 
+export with_tcl
+
 check:
 	$(prove_check)
 

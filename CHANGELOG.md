@@ -25,6 +25,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a fast shutdown with the Native Pooler crashing the pooled backends
+  that were running a statement or a login, which made the shutdown abnormal
+  and the next start run crash recovery. The clients cut by a shutdown now
+  get `terminating connection due to administrator command`, and stopping a
+  dispatcher with SIGTERM no longer restarts the server (XCOM-289)
 - Fixed VACUUM failing with "Failed to read page=... from
   .../pg_csnlog/... local file cache, offset=..." when polar_csn_enable is on
   and a checkpoint ran during a long table scan (XCOM-289)

@@ -1551,6 +1551,15 @@ process_settings(Oid databaseid, Oid roleid)
 static void
 ShutdownPostgres(int code, Datum arg)
 {
+	/*
+	 * Tell the dispatcher that this backend exits inside the session.  It
+	 * must know before ProcKill() frees the PGPROC.  Then it does not free
+	 * the session until proc_exit() marks the exit done.
+	 */
+	if (IS_POLAR_SESSION_SHARED())
+		pg_atomic_write_membarrier_u32(&polar_session()->is_shared_backend_exit,
+									   PNPE_EXIT_STARTED);
+
 	/* Make sure we've killed any active transaction */
 	AbortOutOfAnyTransaction();
 
