@@ -8,6 +8,18 @@ setup
 	CREATE TABLE snap_table (snap pg_snapshot); -- stores taken snapshot
 	CREATE TABLE dummy (id xid8); -- for silent xid allocations
 
+	-- xid of another session of this test; isolationtester appends
+	-- '/<session>' to application_name
+	CREATE OR REPLACE FUNCTION session_xid(session text)
+	RETURNS xid8
+	LANGUAGE sql
+	AS $$
+		SELECT backend_xid::text::xid8
+		FROM pg_stat_activity
+		WHERE datname = current_database()
+		  AND application_name LIKE '%/' || session;
+	$$;
+
 	-- This strange function is required to proper test csn=on and csn=off configurations
 	CREATE OR REPLACE FUNCTION test_csn_quirk(pattern text, vanilla_res boolean)
 	RETURNS boolean
@@ -52,6 +64,7 @@ teardown
 	DROP TABLE IF EXISTS snap_table;
 	DROP TABLE IF EXISTS dummy;
 	DROP FUNCTION IF EXISTS test_csn_quirk;
+	DROP FUNCTION IF EXISTS session_xid;
 }
 
 # open transaction that defines snapshot xmin
@@ -59,12 +72,12 @@ session s_xmin
 step xmin_begin { BEGIN; INSERT INTO dummy VALUES (pg_current_xact_id()); }
 step xmin_end   { COMMIT; }
 
-# Witness: records xids of in-progress transactions via counter trick.
+# Witness: records xids of other sessions' in-progress transactions.
 session s_witness
-step w0 { INSERT INTO xid_table VALUES ('0 lt_xmin_aborted', (pg_current_xact_id()::text::integer - 1)::text::xid8); }
-step w4 { INSERT INTO xid_table VALUES ('4 range_committed_after_snap', (pg_current_xact_id()::text::integer - 1)::text::xid8); }
-step w5 { INSERT INTO xid_table VALUES ('5 range_aborted', (pg_current_xact_id()::text::integer - 1)::text::xid8); }
-step w6 { INSERT INTO xid_table VALUES ('6 range_in_progress', (pg_current_xact_id()::text::integer - 1)::text::xid8); }
+step w0 { INSERT INTO xid_table VALUES ('0 lt_xmin_aborted', session_xid('s_aborted_before')); }
+step w4 { INSERT INTO xid_table VALUES ('4 range_committed_after_snap', session_xid('s_after_committed')); }
+step w5 { INSERT INTO xid_table VALUES ('5 range_aborted', session_xid('s_aborted')); }
+step w6 { INSERT INTO xid_table VALUES ('6 range_in_progress', session_xid('s_in_progress')); }
 
 # xid < xmin, committed
 session s_before
