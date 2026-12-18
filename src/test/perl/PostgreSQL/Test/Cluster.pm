@@ -891,6 +891,16 @@ sub backup
 	return;
 }
 
+# PGOPTIONS for polar_basebackup connections. Its WAL-streaming child can
+# stall on a loaded runner for longer than the default 60s wal_sender_timeout,
+# and the walsender then drops the stream and fails the backup.
+sub _polar_basebackup_pgoptions
+{
+	return join(' ',
+		grep { defined } $ENV{PGOPTIONS},
+		"-c wal_sender_timeout=${PostgreSQL::Test::Utils::timeout_default}s");
+}
+
 sub polar_backup
 {
 	my ($self, $backup_name, $polardata) = @_;
@@ -898,6 +908,7 @@ sub polar_backup
 	my $name = $self->name;
 
 	print "# Taking polar_basebackup $backup_name from node \"$name\"\n";
+	local $ENV{PGOPTIONS} = _polar_basebackup_pgoptions();
 	PostgreSQL::Test::Utils::system_or_bail(
 		'polar_basebackup', '-D',
 		$backup_path, '-h',
@@ -4619,6 +4630,7 @@ sub polar_standby_build_data
 		{
 			# polar_basebackup build standby's data when root_node is alive.
 			my $temp_datadir = $self->data_dir . "_tmp";
+			local $ENV{PGOPTIONS} = _polar_basebackup_pgoptions();
 			PostgreSQL::Test::Utils::system_or_bail(
 				'polar_basebackup', '-h',
 				$root_node->host, '-p',
