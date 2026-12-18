@@ -60,9 +60,7 @@ foreach my $io_combine_limit (16, 32, 128)
 		$node->append_conf(
 			'postgresql.conf', qq[
 autovacuum = off
-shared_buffers = 256MB
 checkpoint_timeout = 1h
-max_wal_size = 4GB
 io_max_combine_limit = $io_combine_limit
 io_combine_limit = $io_combine_limit
 ]);
@@ -80,7 +78,7 @@ io_combine_limit = $io_combine_limit
 	{
 		$node_primary->safe_psql(
 			$db, qq[
-CREATE TABLE $table (id int, k int, pad text) WITH (autovacuum_enabled = off);
+CREATE TABLE $table (id int, k int, pad text);
 INSERT INTO $table SELECT g, g % 1000, repeat('p', 60) FROM generate_series(1, 300000) g;
 CREATE INDEX ${table}_id ON $table (id);
 CREATE INDEX ${table}_k ON $table (k);
@@ -99,6 +97,8 @@ CREATE INDEX ${table}_k ON $table (k);
 	$node_primary->poll_query_until($db,
 		"SELECT bool_and(xmin IS NULL OR xmin::text::bigint > $delete_xid) FROM pg_replication_slots"
 	) or die "the replica's slot kept holding back the horizon";
+
+	# Force several index vacuum cycles without launching workers each time.
 	my $verbose;
 	$node_primary->psql(
 		$db,
@@ -149,13 +149,16 @@ CREATE INDEX ${table}_k ON $table (k);
 	$node_replica->polar_wait_for_startup(60);
 	$node_replica->polar_drop_all_slots;
 
+	# Start VACUUM while parallel WAL replay may still be pinning heap pages.
+	# FREEZE makes VACUUM wait for cleanup locks to freeze the new tuples
+	# instead of skipping pruning on those pages.
+	my $first_verbose;
 	$node_replica->psql(
-		$db,
-		"SET maintenance_work_mem = '256kB'; VACUUM (VERBOSE, PARALLEL 0) t_promote;",
-		stderr => \$verbose,
+		$db, 'VACUUM (VERBOSE, FREEZE) t_promote;',
+		stderr => \$first_verbose,
 		on_error_die => 1);
 	like(
-		$verbose,
+		$first_verbose,
 		qr/finished vacuuming "postgres.public.t_promote"/,
 		"io_combine_limit=$io_combine_limit: VACUUM finished on the promoted node"
 	);
@@ -167,16 +170,17 @@ CREATE INDEX ${table}_k ON $table (k);
 	check_integrity($node_replica, 't_promote',
 		"io_combine_limit=$io_combine_limit promoted t_promote");
 
-	# A second pass over the now-clean table must find nothing to do.
+	# Check the heap alone so a zero count for its TOAST table cannot match.
+	my $second_verbose;
 	$node_replica->psql(
-		$db, "VACUUM (VERBOSE, PROCESS_TOAST false) t_promote;",
-		stderr => \$verbose,
+		$db, 'VACUUM (VERBOSE, PROCESS_TOAST false) t_promote;',
+		stderr => \$second_verbose,
 		on_error_die => 1);
 	like(
-		$verbose,
+		$second_verbose,
 		qr/tuples: 0 removed/,
 		"io_combine_limit=$io_combine_limit: second VACUUM on the promoted node removed nothing"
-	);
+	) or diag $first_verbose;
 
 	$node_replica->stop;
 }
