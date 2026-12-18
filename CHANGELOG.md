@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a replica sometimes failing to start under heavy system load with
+  `FATAL: async lock replay: startup@polar_alr_launch_worker:
+  launch worker failed` (XCOM-289)
 - Fixed `pg_wal_replay_pause()` on a replica taking effect only after
   the next WAL record arrived, so with an idle primary
   `pg_get_wal_replay_pause_state()` kept reporting `pause requested`
