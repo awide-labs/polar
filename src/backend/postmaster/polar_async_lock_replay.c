@@ -135,8 +135,6 @@ alr_try_to_acquire_lock(void)
 							ALR_XACT_FORMAT_ARGS(alr_xact));
 			alr_release_locks(alr_xact);
 			hash_search(xact_tbl, &alr_xact->xid, HASH_REMOVE, NULL);
-			hash_seq_term(&hash_seq);
-			hash_seq_init(&hash_seq, xact_tbl);
 		}
 	}
 
