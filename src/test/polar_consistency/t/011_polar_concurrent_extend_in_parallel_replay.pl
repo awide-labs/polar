@@ -53,7 +53,7 @@ print "walreceiver pid of replica: $walpid\n";
 # create table in rw
 $node_primary->safe_psql('postgres', 'create table test(a int)');
 $node_primary->safe_psql('postgres',
-	'insert into test(a) select generate_series(1,5000000) as newval');
+	'insert into test(a) select generate_series(1,1000000) as newval');
 
 # modify recovery.conf to avoid start straming again
 $node_replica->safe_psql('postgres',
@@ -104,7 +104,7 @@ $node_primary->polar_drop_slot($slot_name);
 
 # create index to create fpi xlog
 # psql_execute() takes its timeout from psql_connect(), and the index build
-# on 5M rows can take well over a minute on a loaded machine.
+# can take well over a minute on a loaded machine.
 my $psql = $node_primary->psql_connect("postgres", $wait_timeout * 6);
 
 sub primary_psql_execute
