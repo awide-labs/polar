@@ -34,6 +34,7 @@
 #include "access/xloginsert.h"
 #include "catalog/pg_control.h"
 #include "pgstat.h"
+#include "postmaster/interrupt.h"
 #include "replication/walreceiver.h"
 #include "storage/buf_internals.h"
 #include "storage/polar_copybuf.h"
@@ -58,6 +59,8 @@ static int	open_fullpage_file = -1;
 static uint64 open_fullpage_file_seg_no = -1;
 
 static void remove_old_fullpage_files(polar_fullpage_ctl_t ctl);
+static int	fullpage_file_init(polar_fullpage_ctl_t ctl, uint64 fullpage_no,
+							   bool stop_on_shutdown);
 static uint64 polar_xlog_read_fullpage_no(log_index_snapshot logindex_snapshot, XLogRecPtr lsn);
 
 void
@@ -252,8 +255,13 @@ install_fullpage_file_segment(polar_fullpage_ctl_t ctl, uint64 *seg_no,
 	return true;
 }
 
-static void
-fill_fullpage_file_zero_pages(int fd, char *tmppath)
+/*
+ * Fill a new FULLPAGE file with zeroes and fsync it.  With stop_on_shutdown,
+ * give up once a shutdown is requested (ShutdownRequestPending): close and
+ * remove the file and return false.
+ */
+static bool
+fill_fullpage_file_zero_pages(int fd, char *tmppath, bool stop_on_shutdown)
 {
 #define ONE_MB (1024 * 1024L)
 	char	   *data;
@@ -266,6 +274,15 @@ fill_fullpage_file_zero_pages(int fd, char *tmppath)
 	for (nbytes = 0; nbytes < FULLPAGE_SEGMENT_SIZE; nbytes += ONE_MB)
 	{
 		int			rc = 0;
+
+		if (stop_on_shutdown && ShutdownRequestPending)
+		{
+			pgstat_report_wait_end();
+			pfree(data);
+			polar_close(fd);
+			polar_unlink(tmppath);
+			return false;
+		}
 
 		errno = 0;
 		rc = (int) polar_pwrite(fd, data, ONE_MB, nbytes);
@@ -306,7 +323,7 @@ fill_fullpage_file_zero_pages(int fd, char *tmppath)
 				 errmsg("could not fsync file \"%s\": %m", tmppath)));
 	}
 
-	return;
+	return true;
 }
 
 /*
@@ -314,6 +331,18 @@ fill_fullpage_file_zero_pages(int fd, char *tmppath)
  */
 int
 polar_fullpage_file_init(polar_fullpage_ctl_t ctl, uint64 fullpage_no)
+{
+	return fullpage_file_init(ctl, fullpage_no, false);
+}
+
+/*
+ * Workhorse of polar_fullpage_file_init().  With stop_on_shutdown, returns
+ * -1 without creating the segment if a shutdown is requested while it is
+ * being filled.
+ */
+static int
+fullpage_file_init(polar_fullpage_ctl_t ctl, uint64 fullpage_no,
+				   bool stop_on_shutdown)
 {
 	char		path[MAXPGPATH];
 	char		tmppath[MAXPGPATH];
@@ -381,7 +410,8 @@ polar_fullpage_file_init(polar_fullpage_ctl_t ctl, uint64 fullpage_no)
 	/* POLAR end */
 #endif
 
-	fill_fullpage_file_zero_pages(fd, tmppath);
+	if (!fill_fullpage_file_zero_pages(fd, tmppath, stop_on_shutdown))
+		return -1;
 
 	if (polar_close(fd))
 		ereport(ERROR,
@@ -508,7 +538,11 @@ polar_read_fullpage(polar_fullpage_ctl_t ctl, Page page, uint64 fullpage_no)
 }
 
 /*
- * Preallocate fullpage files
+ * Preallocate fullpage files.
+ *
+ * Called by the polar worker. The postmaster waits for it to exit before
+ * the shutdown checkpoint, and filling a file takes long on slow disks, so
+ * stop as soon as a shutdown is requested.
  */
 void
 polar_prealloc_fullpage_files(polar_fullpage_ctl_t ctl)
@@ -522,9 +556,11 @@ polar_prealloc_fullpage_files(polar_fullpage_ctl_t ctl)
 
 	max_fullpage_no = pg_atomic_read_u64(&ctl->max_fullpage_no);
 
-	while (count < 3)
+	while (count < 3 && !ShutdownRequestPending)
 	{
-		file = polar_fullpage_file_init(ctl, max_fullpage_no);
+		file = fullpage_file_init(ctl, max_fullpage_no, true);
+		if (file < 0)
+			break;
 		polar_close(file);
 		max_fullpage_no += FULLPAGE_NUM_PER_FILE;
 		count++;

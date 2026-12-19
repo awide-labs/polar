@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed a server stop taking tens of seconds or more on slow disks when
+  it was requested while the server was preparing WAL or full-page
+  snapshot files in the background, typically soon after start (XCOM-281)
 - Fixed Native Pooler keeping a client's backend after a failed
   `COPY ... FROM STDIN` until the client's next statement finished. A
   client that disconnected in the middle of `COPY ... FROM STDIN` also
