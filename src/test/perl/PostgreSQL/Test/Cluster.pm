@@ -1266,6 +1266,9 @@ this to fail.  Otherwise, tests might fail to detect server crashes.
 With optional extra param fail_ok => 1, returns 0 for failure
 instead of bailing out.
 
+With optional extra param no_state_check => 1, a clean stop of a
+primary does not check that the cluster state is "shut down".
+
 =cut
 
 sub stop
@@ -1299,7 +1302,9 @@ sub stop
 
 	# POLAR: A clean shutdown ('fast'/'smart') of a primary must leave the
 	# cluster in DB_SHUTDOWNED.
-	if ($mode !~ /^i/ && ($self->polar_get_node_type // '') eq 'primary')
+	if (   $mode !~ /^i/
+		&& !$params{no_state_check}
+		&& ($self->polar_get_node_type // '') eq 'primary')
 	{
 		my $state = $self->polar_get_cluster_state;
 		if ($state && $state ne 'shut down')
@@ -2158,7 +2163,7 @@ END
 			next;
 		}
 
-		$node->teardown_node;
+		$node->_teardown_at_exit($exit_code);
 
 		# skip clean if we are requested to retain the basedir
 		next if defined $ENV{'PG_TEST_NOCLEAN'};
@@ -2180,7 +2185,7 @@ END
 		$node->_update_pid(-1) if $exit_code != 0;
 
 		# If that fails, don't let that foil other nodes' shutdown
-		$node->teardown_node(fail_ok => 1);
+		$node->_teardown_at_exit($exit_code, fail_ok => 1);
 
 		# skip clean if we are requested to retain the basedir
 		next if defined $ENV{'PG_TEST_NOCLEAN'};
@@ -2210,6 +2215,24 @@ sub teardown_node
 	my ($self, %params) = @_;
 
 	$self->stop('immediate', %params);
+	return;
+}
+
+# Stop a node still running when the test script exits.  An immediate stop
+# kills the server processes before a coverage build writes their gcov
+# counters, so with PG_TEST_FAST_TEARDOWN set a passing script stops its
+# nodes cleanly, and only if that fails immediately.
+sub _teardown_at_exit
+{
+	my ($self, $exit_code, %params) = @_;
+
+	if (   $ENV{PG_TEST_FAST_TEARDOWN}
+		&& $exit_code == 0
+		&& $self->stop('fast', fail_ok => 1, no_state_check => 1))
+	{
+		return;
+	}
+	$self->teardown_node(%params);
 	return;
 }
 
