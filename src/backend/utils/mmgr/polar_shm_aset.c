@@ -970,20 +970,22 @@ ShmAllocSetAlloc(MemoryContext context, Size size, int flags)
 
 /*
  * Running out of shared memory dedicates the backend and retries from the
- * fallback.  A dump of TopMemoryContext does not reach the session's
- * contexts, so none is written.
+ * fallback.  Do this for MCXT_ALLOC_NO_OOM too.  dynahash passes this flag
+ * for every allocation, and turns NULL into an "out of memory" error.  A dump
+ * of TopMemoryContext does not reach the session's contexts, so none is
+ * written.
  */
 static void *
 ShmAllocSetAllocFailure(MemoryContext context, Size size, int flags)
 {
-	if ((flags & MCXT_ALLOC_NO_OOM) != 0)
-		return NULL;
-
 	if (polar_current_session != NULL &&
 		polar_set_dedicate_from_oom(context) &&
 		polar_get_local_memory_context(context))
 		return ShmAllocSetAllocLocal(context, context->fallback.mcxt, size,
 									 flags);
+
+	if ((flags & MCXT_ALLOC_NO_OOM) != 0)
+		return NULL;
 
 	ereport(ERROR,
 			(errcode(ERRCODE_OUT_OF_MEMORY),

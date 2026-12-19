@@ -25,6 +25,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed Native Pooler statements that use a sequence for the first time in
+  a session, such as `nextval()` or adding an identity column, failing with
+  `ERROR: out of memory` when session memory was full. The client now gets
+  a dedicated backend instead (XCOM-289)
 - Fixed a fast shutdown with the Native Pooler crashing the pooled backends
   that were running a statement or a login, which made the shutdown abnormal
   and the next start run crash recovery. The clients cut by a shutdown now

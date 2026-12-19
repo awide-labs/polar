@@ -8615,9 +8615,10 @@ polar_session_last_reported(const char *name)
 
 /*
  * Record val as what the current shared session's client was last sent for
- * the named variable.  Out of session memory the old record is dropped rather
- * than raising an error at the idle point; like a failed strdup() of
- * last_reported, that only costs a duplicate report.
+ * the named variable.  Full session memory dedicates the backend, and the
+ * record goes to private memory.  Only if that fails too, the old record is
+ * dropped rather than raising an error at the idle point.  Like a failed
+ * strdup() of last_reported, that only costs a duplicate report.
  */
 static void
 polar_session_set_last_reported(const char *name, const char *val)
