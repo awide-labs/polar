@@ -5855,9 +5855,10 @@ PostgresMain(const char *dbname, const char *username)
 				 * probably got here because a COPY failed, and the frontend
 				 * is still sending data.
 				 *
-				 * No ReadyForQuery follows them, so out of the client's session
-				 * save the read count again with the last ReadyForQuery's
-				 * number: the dispatcher then sees them read and frees us.
+				 * No ReadyForQuery follows them, so out of the client's
+				 * session save the read count again with the last
+				 * ReadyForQuery's number: the dispatcher then sees them read
+				 * and frees us.
 				 */
 				if (polar_np_pooled_backend && !IS_POLAR_SESSION_SHARED())
 				{
