@@ -5,7 +5,7 @@ use FindBin;
 use lib $FindBin::RealBin;
 use PolarDatamaxUtils;
 use PostgreSQL::Test::Cluster;
-use Test::More tests=>2;
+use Test::More tests => 2;
 
 # master
 my $node_master = PostgreSQL::Test::Cluster->new('master');
@@ -22,13 +22,16 @@ $node_standby->polar_init_standby_no_recovery();
 $node_standby->polar_set_root_node($node_master);
 $node_standby->polar_standby_build_data;
 $node_standby->polar_standby_set_recovery($node_datamax);
-$node_standby->append_conf('postgresql.conf', "polar_wal_pipeline_enable = false");
+$node_standby->append_conf('postgresql.conf',
+	"polar_wal_pipeline_enable = false");
 $node_standby->append_conf('postgresql.conf', "polar_logindex_mem_size = 0");
 
 $node_master->append_conf('postgresql.conf', "synchronous_commit = on");
-$node_master->append_conf('postgresql.conf', "synchronous_standby_names='".$node_datamax->name."'");
+$node_master->append_conf('postgresql.conf',
+	"synchronous_standby_names='" . $node_datamax->name . "'");
 $node_master->append_conf('postgresql.conf', "archive_mode = always");
-$node_master->append_conf('postgresql.conf', "polar_wal_pipeline_enable = false");
+$node_master->append_conf('postgresql.conf',
+	"polar_wal_pipeline_enable = false");
 $node_master->append_conf('postgresql.conf', "polar_logindex_mem_size = 0");
 
 $node_master->start;
@@ -36,13 +39,15 @@ $node_master->polar_create_slot($node_datamax->name);
 
 $node_datamax->start;
 $node_datamax->polar_create_slot($node_standby->name);
-$node_datamax->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_datamax->safe_psql('postgres', 'CREATE EXTENSION polar_monitor;');
 $node_datamax->stop;
 
 # set datamax recovery.conf
 $node_datamax->polar_datamax_set_recovery($node_master);
-$node_datamax->append_conf('postgresql.conf', "polar_datamax_remove_archivedone_wal_timeout = 10000");
-$node_datamax->append_conf('postgresql.conf', "polar_wal_pipeline_enable = false");
+$node_datamax->append_conf('postgresql.conf',
+	"polar_datamax_remove_archivedone_wal_timeout = 10000");
+$node_datamax->append_conf('postgresql.conf',
+	"polar_wal_pipeline_enable = false");
 $node_datamax->append_conf('postgresql.conf', "polar_logindex_mem_size = 0");
 $node_datamax->start;
 $node_standby->start;
@@ -73,18 +78,22 @@ my $count = 0;
 my $total_count = 1;
 do
 {
-	# pg_switch_wal() to generate wal 
-	$node_master->safe_psql('postgres', "select pg_switch_wal();");	
+	# pg_switch_wal() to generate wal
+	$node_master->safe_psql('postgres', "select pg_switch_wal();");
 	$count = $count + 1;
-}while($count < $total_count);
+} while ($count < $total_count);
 $node_master->safe_psql('postgres',
-	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+);
 my $insert_lsn = $node_master->lsn('insert');
 print "insert_lsn: $insert_lsn\n";
 
 # wait for standby replay
-$node_datamax->wait_for_catchup($node_standby, 'replay',
-	$insert_lsn, timeout => 300, return_failed => 1);
+$node_datamax->wait_for_catchup(
+	$node_standby, 'replay',
+	$insert_lsn,
+	timeout => 300,
+	return_failed => 1);
 # checkpoint after having replayed all wal
 $node_master->safe_psql('postgres', "checkpoint");
 sleep 10;
@@ -98,8 +107,11 @@ print "cmp_lsn: $cmp_lsn\n";
 my $master_waldir = polar_waldir($node_master, 0);
 my $datamax_waldir = polar_waldir($node_datamax, 1);
 my $result = 0;
-if ($node_master->wait_for_catchup($node_datamax, 'flush',
-	$cmp_lsn, timeout => 300, return_failed => 1))
+if ($node_master->wait_for_catchup(
+		$node_datamax, 'flush',
+		$cmp_lsn,
+		timeout => 300,
+		return_failed => 1))
 {
 	polar_get_walfile($node_master, 0);
 	polar_get_walfile($node_datamax, 1);
@@ -107,20 +119,23 @@ if ($node_master->wait_for_catchup($node_datamax, 'flush',
 	$result = polar_walfile_compare($master_waldir, $datamax_waldir, $cmp_lsn,
 		polar_wal_segment_size($node_master));
 }
-ok($result == 1, "datamax keep the wal files those haven't been removed by master\n"); 
+ok($result == 1,
+	"datamax keep the wal files those haven't been removed by master\n");
 
 # test delete wal file in master
 $node_master->stop;
 $node_master->append_conf('postgresql.conf', "archive_mode = off");
 $node_master->start;
-$node_datamax->safe_psql('postgres', 'ALTER SYSTEM SET polar_datamax_remove_archivedone_wal_timeout = 3000;');
+$node_datamax->safe_psql('postgres',
+	'ALTER SYSTEM SET polar_datamax_remove_archivedone_wal_timeout = 3000;');
 $node_datamax->reload;
 $node_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 # generate some wal, then let the primary recycle/remove the wal it no longer
 # needs (archive_mode is now off and the datamax slot is the only thing pinning
 # older segments)
 $node_master->safe_psql('postgres',
-	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+);
 $node_master->safe_psql('postgres', "checkpoint");
 sleep 30;
 
@@ -131,16 +146,26 @@ sleep 30;
 # store everything up to that flush lsn first.
 $insert_lsn = $node_master->lsn('flush');
 print "flush_lsn: $insert_lsn\n";
-$node_master->wait_for_catchup($node_datamax, 'flush',
-	$insert_lsn, timeout => 300, return_failed => 1);
-my ($cmp_walfile, $cmp_offset) = split(/\|/,
-	$node_master->safe_psql('postgres',
-		"select file_name, file_offset from pg_walfile_name_offset('$insert_lsn')"));
+$node_master->wait_for_catchup(
+	$node_datamax, 'flush',
+	$insert_lsn,
+	timeout => 300,
+	return_failed => 1);
+my ($cmp_walfile, $cmp_offset) = split(
+	/\|/,
+	$node_master->safe_psql(
+		'postgres',
+		"select file_name, file_offset from pg_walfile_name_offset('$insert_lsn')"
+	));
 print "compare walfile $cmp_walfile, first $cmp_offset bytes\n";
 polar_get_walfile($node_master, 0);
 polar_get_walfile($node_datamax, 1);
-$result = polar_walfile_prefix_compare($master_waldir, $datamax_waldir, $cmp_walfile, $cmp_offset);
-ok($result == 1, "master deletes walfile, datamax keep the wal files those haven't been removed by master\n");
+$result =
+  polar_walfile_prefix_compare($master_waldir, $datamax_waldir, $cmp_walfile,
+	$cmp_offset);
+ok( $result == 1,
+	"master deletes walfile, datamax keep the wal files those haven't been removed by master\n"
+);
 
 $node_standby->stop;
 $node_datamax->stop;

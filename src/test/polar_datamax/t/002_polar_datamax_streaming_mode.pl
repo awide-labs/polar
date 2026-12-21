@@ -15,7 +15,7 @@
 use strict;
 use warnings;
 use PostgreSQL::Test::Cluster;
-use Test::More tests=>4;
+use Test::More tests => 4;
 
 # master
 my $node_master = PostgreSQL::Test::Cluster->new('master');
@@ -39,7 +39,7 @@ $node_master->stop;
 
 $node_datamax->start;
 $node_datamax->polar_create_slot($node_standby->name);
-$node_datamax->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_datamax->safe_psql('postgres', 'CREATE EXTENSION polar_monitor;');
 $node_datamax->stop;
 
 # set datamax recovery.conf after create extension
@@ -57,18 +57,21 @@ $node_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 # stop walreceiver process of datamax when streaming in max_performance mode
 $node_datamax->stop_child('walreceiver');
 my $newval = $node_master->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+);
 my $result = $node_master->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
+	qq[SELECT 1 FROM test_table WHERE val = $newval]);
 print "stop walreceiver, insert_result: $result\n";
-ok($result == 1, 'insert success when stop datamax and streaming in max_performance mode');
+ok( $result == 1,
+	'insert success when stop datamax and streaming in max_performance mode');
 
 # resume walreceiver process of datamax when streaming in max_performance mode
 $node_datamax->resume_child('walreceiver');
 $newval = $node_master->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+);
 $result = $node_master->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
+	qq[SELECT 1 FROM test_table WHERE val = $newval]);
 print "resume walrecever, insert result: $result\n";
 ok($result == 1, 'insert success when resume datamax');
 
@@ -77,27 +80,34 @@ ok($result == 1, 'insert success when resume datamax');
 # pointing at the datamax and synchronous_commit on, a commit must wait for the
 # datamax to flush the WAL (RPO=0). This needs no
 # polar_enable_transaction_sync_mode; standard syncrep applies directly.
-$node_master->safe_psql('postgres', 'ALTER SYSTEM SET synchronous_commit = on;');
 $node_master->safe_psql('postgres',
-		"ALTER SYSTEM SET synchronous_standby_names = '".$node_datamax->name."';");
+	'ALTER SYSTEM SET synchronous_commit = on;');
+$node_master->safe_psql('postgres',
+		"ALTER SYSTEM SET synchronous_standby_names = '"
+	  . $node_datamax->name
+	  . "';");
 $node_master->reload;
 
 # stop walreceiver process of datamax when streaming in max_protection mode
 $node_datamax->wait_walstreaming_establish_timeout($wait_timeout);
 $node_datamax->stop_child('walreceiver');
 my $timed_out = 0;
-$node_master->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val',
-		timeout => 20, timed_out => \$timed_out);
+$node_master->safe_psql(
+	'postgres',
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val',
+	timeout => 20,
+	timed_out => \$timed_out);
 print "stop walreceiver, timed_out: $timed_out\n";
-ok($timed_out == 1, 'insert hangs when stop datamax and streaming in max_protection mode');
+ok($timed_out == 1,
+	'insert hangs when stop datamax and streaming in max_protection mode');
 
 # resume walreceiver process of datamax when streaming in max_protection mode
 $node_datamax->resume_child('walreceiver');
 $newval = $node_master->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+);
 $result = $node_master->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $newval]);
+	qq[SELECT 1 FROM test_table WHERE val = $newval]);
 print "resume walrecever, insert result: $result\n";
 ok($result == 1, 'insert success when resume datamax in max_protection mode');
 

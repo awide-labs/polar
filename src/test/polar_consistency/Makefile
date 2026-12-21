@@ -70,10 +70,13 @@ check-all-prepare: check-all-clean
 	$(call dc_prove_group,prepare,$(DC_PREPARE_TESTS))
 
 # The replay tests are the longest of the suite and start together, so run
-# them all at once whatever -j the caller gives: a test waiting for a slot
-# only adds its whole run time to the end.
+# them all at once by default: a test waiting for a slot only adds its whole
+# run time to the end. Memory-tight builds (sanitizers) lower the count with
+# a DC_REPLAY_JOBS=... command-line variable.
+DC_REPLAY_JOBS ?= $(words $(DC_REPLAY_TESTS))
+
 check-all-replay: check-all-prepare
-	$(call dc_prove_group,replay,$(DC_REPLAY_TESTS),-j$(words $(DC_REPLAY_TESTS)))
+	$(call dc_prove_group,replay,$(DC_REPLAY_TESTS),-j$(DC_REPLAY_JOBS))
 
 else
 

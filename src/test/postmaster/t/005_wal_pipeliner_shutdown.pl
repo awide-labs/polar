@@ -17,10 +17,12 @@ logging_collector = off
 ]);
 	$node->start;
 
-	is($node->safe_psql('postgres',
+	is( $node->safe_psql(
+			'postgres',
 			q[SELECT count(*) FROM pg_stat_activity
 			  WHERE backend_type = 'polar wal pipeliner']),
-		'1', "$mode shutdown has a running WAL pipeliner");
+		'1',
+		"$mode shutdown has a running WAL pipeliner");
 	# pg_ctl only waits for the PID file to disappear, so its success does
 	# not establish that the postmaster exited normally.  Check the log too.
 	$node->stop($mode);

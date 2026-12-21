@@ -126,7 +126,8 @@ sub wrap_rr_if_needed
 	return $cmd if !defined $ENV{PGFERR} || $ENV{PGFERR} eq '';
 	my $prog = $cmd->[0];
 	$prog = basename($prog) if $prog =~ m{/};
-	my @allowed = map { my $x = $_; $x =~ s/^\s+|\s+$//g; $x } split(/,/, $ENV{PGFERR});
+	my @allowed =
+	  map { my $x = $_; $x =~ s/^\s+|\s+$//g; $x } split(/,/, $ENV{PGFERR});
 	for my $allowed_cmd (@allowed)
 	{
 		return [ @{$rr_record_cmd}, @{$cmd} ] if $prog eq $allowed_cmd;

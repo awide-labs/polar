@@ -144,12 +144,14 @@ $node_primary->append_conf('postgresql.conf', "wal_level='logical'");
 
 my $node_replica = PostgreSQL::Test::Cluster->new('replica');
 $node_replica->polar_init_replica($node_primary);
-$node_replica->append_conf('postgresql.conf', "wal_receiver_status_interval = '1s'");
+$node_replica->append_conf('postgresql.conf',
+	"wal_receiver_status_interval = '1s'");
 
 # add a standby and set it's root to replica
 my $node_standby = PostgreSQL::Test::Cluster->new('standby');
 $node_standby->polar_init_standby($node_primary);
-$node_standby->append_conf('postgresql.conf', "wal_receiver_status_interval = '1s'");
+$node_standby->append_conf('postgresql.conf',
+	"wal_receiver_status_interval = '1s'");
 
 $node_primary->start;
 

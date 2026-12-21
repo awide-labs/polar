@@ -101,6 +101,16 @@ while ($found == 0 && $i < 30)
 ok($found == 1,
 	"recovery is aborted because of insufficient parameter settings");
 
+# The postmaster logs the error before it exits and removes its pid file.
+my $pidfile = $node_replica->data_dir . '/postmaster.pid';
+$i = 0;
+while (-e $pidfile && $i < $PostgreSQL::Test::Utils::timeout_default)
+{
+	$i = $i + 1;
+	sleep 1;
+}
+ok(!-e $pidfile, "replica exits after aborting recovery");
+
 # set polar_enable_parameters_inconsistency to true
 $node_replica->_update_pid(0);
 $node_replica->append_conf('postgresql.conf',

@@ -376,6 +376,15 @@ struct PGPROC
 	slock_t		polar_np_lock;
 	/* MySessionPid: the session this backend is running, or its own pid */
 	volatile int polar_session_pid;
+	/* How many client messages a pooled backend has read */
+	pg_atomic_uint32 polar_np_read_count;
+
+	/*
+	 * Saved before each ReadyForQuery, and again after ignored COPY data: the
+	 * ReadyForQuery's number in the high 32 bits and the read count in the
+	 * low 32 bits
+	 */
+	pg_atomic_uint64 polar_np_ready_mark;
 	/* POLAR end */
 };
 

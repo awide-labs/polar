@@ -33,14 +33,13 @@ $node_primary->polar_create_slot($node_replica->name);
 $node_replica->start;
 
 # Step 2: Generate transactions to create CSNLOG segment files
-$node_primary->safe_psql('postgres',
-	'CREATE TABLE csn_test(id int)');
+$node_primary->safe_psql('postgres', 'CREATE TABLE csn_test(id int)');
 $node_primary->safe_psql('postgres',
 	'INSERT INTO csn_test SELECT generate_series(1,1000)');
 $node_primary->wait_for_catchup($node_replica);
 
-my $result = $node_replica->safe_psql('postgres',
-	'SELECT count(*) FROM csn_test');
+my $result =
+  $node_replica->safe_psql('postgres', 'SELECT count(*) FROM csn_test');
 ok($result == 1000, "replica has CSN-committed data");
 
 # Verify CSNLOG files exist on shared storage
@@ -57,8 +56,7 @@ ok(scalar @csnlog_files > 0,
 # due to uninitialized vfdP.file_name in vfs_unlink).
 $node_replica->stop;
 
-$node_replica->adjust_conf('postgresql.conf',
-	'polar_csn_enable', 'off');
+$node_replica->adjust_conf('postgresql.conf', 'polar_csn_enable', 'off');
 
 # CSNLOG files are still on shared storage (primary is still running)
 @csnlog_files = glob("$csnlog_dir/*");
@@ -75,16 +73,15 @@ ok(scalar @csnlog_files > 0,
 	"CSNLOG files on shared storage untouched by replica");
 
 # Sanity check: data is still accessible
-$result = $node_replica->safe_psql('postgres',
-	'SELECT count(*) FROM csn_test');
+$result =
+  $node_replica->safe_psql('postgres', 'SELECT count(*) FROM csn_test');
 ok($result == 1000, "data accessible after CSN disable and restart");
 
 # Step 4: Restart primary with CSN disabled — it cleans up shared CSNLOG
 $node_replica->stop;
 $node_primary->stop;
 
-$node_primary->adjust_conf('postgresql.conf',
-	'polar_csn_enable', 'off');
+$node_primary->adjust_conf('postgresql.conf', 'polar_csn_enable', 'off');
 $node_primary->start;
 
 @csnlog_files = glob("$csnlog_dir/*");

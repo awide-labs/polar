@@ -33,17 +33,30 @@ $node_replica2->polar_init_replica($node_standby1);
 $node_replica2->append_conf('postgresql.conf',
 	"shared_buffers = '2MB'\nwal_receiver_status_interval = '100ms'\n");
 $node_standby1->polar_create_slot($node_replica2->name);
+
+# Standby1 writes its logindex meta to shared storage only when its redo
+# starts, after pg_ctl has returned. A replica started before that fails with
+# "Failed to read logindex meta from shared storage".
+$node_primary->wait_for_catchup($node_standby1, 'replay',
+	$node_primary->lsn('write'));
+
 $node_replica2->start;
 
 # Resume paused standby1 and stop nodes in dependency order so the
 # shutdown checkpoint can complete and pg_checksums post-check passes.
 END
 {
+	# The commands below reset $?, which Cluster.pm's END reads to decide
+	# whether to remove the node directories, server logs included.
+	local $?;
+
 	return unless defined $node_primary;
 	$node_replica2->stop('immediate', fail_ok => 1) if defined $node_replica2;
 	if (defined $node_standby1)
 	{
-		eval { $node_standby1->safe_psql($db, 'SELECT pg_wal_replay_resume()') };
+		eval {
+			$node_standby1->safe_psql($db, 'SELECT pg_wal_replay_resume()');
+		};
 		$node_standby1->stop('fast', fail_ok => 1);
 	}
 	$node_primary->stop('fast', fail_ok => 1);
@@ -66,7 +79,8 @@ for my $chunk (1 .. 5)
 {
 	my $lo = ($chunk - 1) * 20000 + 1;
 	my $hi = $chunk * 20000;
-	$node_primary->safe_psql($db, qq{
+	$node_primary->safe_psql(
+		$db, qq{
 		INSERT INTO test_tbl
 			SELECT i, repeat('x', 200) FROM generate_series($lo, $hi) g(i);
 	});
@@ -80,14 +94,16 @@ $node_primary->wait_for_catchup($node_standby1, 'replay',
 $node_standby1->safe_psql($db, 'SELECT pg_wal_replay_pause()');
 for (my $i = 0; $i < 100; $i++)
 {
-	last if $node_standby1->safe_psql($db,
+	last
+	  if $node_standby1->safe_psql($db,
 		'SELECT pg_get_wal_replay_pause_state()') =~ /pause/i;
 	usleep(100_000);
 }
-my $standby_replay = $node_standby1->safe_psql($db,
-	'SELECT pg_last_wal_replay_lsn()');
+my $standby_replay =
+  $node_standby1->safe_psql($db, 'SELECT pg_last_wal_replay_lsn()');
 
-$node_primary->safe_psql($db, q{
+$node_primary->safe_psql(
+	$db, q{
 	INSERT INTO test_tbl
 		SELECT i, repeat('b', 200)
 		FROM generate_series(100001, 200000) g(i);
@@ -105,8 +121,10 @@ $node_replica2->start;
 my $streaming = 0;
 for (my $i = 0; $i < 150; $i++)
 {
-	my $row = eval { $node_replica2->safe_psql($db,
-		'SELECT status FROM pg_stat_wal_receiver') } // '';
+	my $row = eval {
+		$node_replica2->safe_psql($db,
+			'SELECT status FROM pg_stat_wal_receiver');
+	} // '';
 	if ($row eq 'streaming') { $streaming = 1; last; }
 	usleep(200_000);
 }
@@ -119,8 +137,8 @@ ok($streaming, 'replica2 is streaming');
 my $prev = '';
 for (my $i = 0; $i < 30; $i++)
 {
-	my $cur = $node_replica2->safe_psql($db,
-		'SELECT pg_last_wal_receive_lsn()');
+	my $cur =
+	  $node_replica2->safe_psql($db, 'SELECT pg_last_wal_receive_lsn()');
 	last if $cur eq $prev;
 	$prev = $cur;
 	usleep(200_000);
@@ -130,8 +148,9 @@ for (my $i = 0; $i < 30; $i++)
 # standby1's paused replayPtr.
 my $delta = $node_replica2->safe_psql($db,
 	"SELECT pg_last_wal_receive_lsn() - '$standby_replay'::pg_lsn");
-ok($delta < 1048576,
-	"replica2 receive_lsn does not exceed standby1 replay_lsn ($delta bytes)");
+ok( $delta < 1048576,
+	"replica2 receive_lsn does not exceed standby1 replay_lsn ($delta bytes)"
+);
 
 # Assertion 2 (user-visible impact): if replica2 publicly advertises
 # (via pg_last_wal_receive_lsn) that the commit LSN was received,
@@ -146,16 +165,18 @@ my $received = $node_replica2->safe_psql($db,
 my $visible = $node_replica2->safe_psql($db,
 	'SELECT count(*) FROM test_tbl WHERE id > 100000');
 
-ok(!($received eq 't' && $visible ne '100000'),
-	"Phase B rows are readable on replica2 when receive_lsn covers the commit (received=$received, visible=$visible)");
+ok( !($received eq 't' && $visible ne '100000'),
+	"Phase B rows are readable on replica2 when receive_lsn covers the commit (received=$received, visible=$visible)"
+);
 
 # Phase D: resume; replica2 must catch up cleanly.
 $node_standby1->safe_psql($db, 'SELECT pg_wal_replay_resume()');
 $node_primary->wait_for_catchup($node_standby1, 'replay', $tx_lsn);
 $node_standby1->wait_for_catchup($node_replica2, 'replay',
 	$node_standby1->lsn('replay'));
-is($node_replica2->safe_psql($db,
-	'SELECT count(*) FROM test_tbl WHERE id > 100000'),
-	'100000', 'replica2 reads Phase B rows after full catchup');
+is( $node_replica2->safe_psql(
+		$db, 'SELECT count(*) FROM test_tbl WHERE id > 100000'),
+	'100000',
+	'replica2 reads Phase B rows after full catchup');
 
 done_testing();

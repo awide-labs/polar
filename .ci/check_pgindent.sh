@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 #
-# check_pgindent.sh - Check C code style compliance using pgindent
+# check_pgindent.sh - Check C or Perl code style compliance using pgindent
+# or pgperltidy
 #
-# This script runs pgindent on the codebase and fails if:
-# - pgindent reports any errors (e.g., "Failure in ./file.c: Error@...")
-# - pgindent makes any changes to the code (detected via git diff)
+# This script runs pgindent (CHECK_LANG=C, the default) or pgperltidy
+# (CHECK_LANG=Perl) on the codebase and fails if:
+# - the formatter reports any errors (e.g., "Failure in ./file.c: Error@...")
+# - the formatter makes any changes to the code (detected via git diff)
 #
-# Usage: .ci/check_pgindent.sh
+# Files listed in src/tools/pgindent/exclude_file_patterns (C) or
+# src/tools/pgindent/perl_exclude_file_patterns (Perl) are skipped.
+#
+# Usage: [CHECK_LANG=C|Perl] .ci/check_pgindent.sh
 #
 # Requirements:
-# - pg_bsd_indent must be installed and available in PATH
+# - pg_bsd_indent (C) or perltidy (Perl) must be installed and available
+#   in PATH
 # - Must be run from the root of the repository
 #
 
@@ -32,40 +38,70 @@ if [ -d ".git" ] && ! git rev-parse --git-dir > /dev/null 2>&1; then
     export GIT_WORK_TREE="$REPO_ROOT"
 fi
 
-echo "=== Checking C code style with pgindent ==="
-
-# Verify pg_bsd_indent is available
-if ! command -v pg_bsd_indent &> /dev/null; then
-    log_error "Error: pg_bsd_indent is not installed or not in PATH"
+CHECK_LANG="${CHECK_LANG:-C}"
+if [ "$CHECK_LANG" = "C" ]; then
+    LINTER="pg_bsd_indent"
+    PG_LINTER="pgindent"
+    # pgindent checks the pg_bsd_indent version itself.
+    REQUIRED_LINTER_VERSION=
+elif [ "$CHECK_LANG" = "Perl" ]; then
+    LINTER="perltidy"
+    PG_LINTER="pgperltidy"
+    # Version from src/tools/pgindent/README
+    REQUIRED_LINTER_VERSION="20230309"
+else
+    log_error "Unsupported CHECK_LANG ${CHECK_LANG}, use C or Perl instead"
     exit 1
 fi
 
-echo "Using pg_bsd_indent version: $(pg_bsd_indent --version 2>&1 | head -1)"
+echo "=== Checking ${CHECK_LANG} code style with ${PG_LINTER} ==="
+
+# Verify the formatter is available
+if ! command -v "${LINTER}" &> /dev/null; then
+    log_error "Error: ${LINTER} is not installed or not in PATH"
+    exit 1
+fi
+
+LINTER_VERSION=$("${LINTER}" --version 2>&1 | head -1)
+if [ -n "$REQUIRED_LINTER_VERSION" ]; then
+    case "$LINTER_VERSION" in
+        *"v$REQUIRED_LINTER_VERSION"*)
+            ;;
+        *)
+            log_error "Expected ${LINTER} version v${REQUIRED_LINTER_VERSION}," \
+                      "got: ${LINTER_VERSION}"
+            exit 1
+            ;;
+    esac
+fi
+
+echo "Using ${LINTER} version: ${LINTER_VERSION}"
 
 # Create a temporary file for capturing stderr
 STDERR_FILE=$(mktemp)
 trap "rm -f '$STDERR_FILE'" EXIT
 
-# Run pgindent, capturing stderr to check for errors
-# pgindent returns 0 even when it makes changes or reports errors
-echo "Running pgindent..."
-if ! "$REPO_ROOT/src/tools/pgindent/pgindent" . 2> "$STDERR_FILE"; then
-    log_error "pgindent exited with non-zero status"
+# Run the formatter, capturing stderr to check for errors
+# pgindent and pgperltidy return 0 even when they make changes or report
+# errors
+echo "Running ${PG_LINTER}..."
+if ! "$REPO_ROOT/src/tools/pgindent/${PG_LINTER}" . 2> "$STDERR_FILE"; then
+    log_error "${PG_LINTER} exited with non-zero status"
     cat "$STDERR_FILE"
     exit 1
 fi
 
-# Check if pgindent reported any errors
-PGINDENT_ERRORS=0
+# Check if the formatter reported any errors
+PG_LINTER_ERRORS=0
 if [ -s "$STDERR_FILE" ]; then
     # Check for "Failure" messages which indicate errors
     if grep -q "Failure" "$STDERR_FILE"; then
-        PGINDENT_ERRORS=1
-        log_error "=== pgindent reported errors ==="
+        PG_LINTER_ERRORS=1
+        log_error "=== ${PG_LINTER} reported errors ==="
         cat "$STDERR_FILE"
     else
         # Other stderr output (warnings, info) - just display it
-        echo "pgindent output:"
+        echo "${PG_LINTER} output:"
         cat "$STDERR_FILE"
     fi
 fi
@@ -73,7 +109,7 @@ fi
 # Check if any files were modified
 CHANGED_FILES=$(git diff --name-only)
 if [ -n "$CHANGED_FILES" ]; then
-    log_error "=== pgindent found code style issues ==="
+    log_error "=== ${PG_LINTER} found code style issues ==="
     echo
     echo "The following files need formatting:"
     echo "$CHANGED_FILES"
@@ -84,15 +120,15 @@ if [ -n "$CHANGED_FILES" ]; then
     # Use --color=always to force color output even when not in a terminal
     git diff --color=always
     echo
-    log_error "Please run 'src/tools/pgindent/pgindent' locally and commit."
+    log_error "Please run 'src/tools/pgindent/${PG_LINTER}' locally and commit."
     exit 1
 fi
 
 # Final status check
-if [ "$PGINDENT_ERRORS" -eq 1 ]; then
-    log_error "pgindent reported errors (see above)"
+if [ "$PG_LINTER_ERRORS" -eq 1 ]; then
+    log_error "${PG_LINTER} reported errors (see above)"
     exit 1
 fi
 
-log_success "=== C code style check passed ==="
+log_success "=== ${CHECK_LANG} code style check passed ==="
 exit 0

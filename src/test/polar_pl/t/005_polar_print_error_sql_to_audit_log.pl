@@ -45,6 +45,7 @@ $node_primary->append_conf(
 $node_primary->start;
 my $data_dir = $node_primary->data_dir();
 my $log_dir = "$data_dir\/log";
+
 sub audit_log_count
 {
 	my ($pattern) = @_;

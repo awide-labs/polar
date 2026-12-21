@@ -32,7 +32,8 @@ $node->start;
 sub prepared_count
 {
 	my ($session) = @_;
-	my $n = $session->query_safe('SELECT count(*) FROM pg_prepared_statements');
+	my $n =
+	  $session->query_safe('SELECT count(*) FROM pg_prepared_statements');
 	chomp $n;
 	return $n;
 }
@@ -55,7 +56,8 @@ is(backend_pid($second), $pooled_pid,
 is(prepared_count($second), '0',
 	'a new client starts with no prepared statements');
 is( $second->query_safe(
-		"SELECT count(*) FROM pg_prepared_statements WHERE name = 'leaked_stmt'"),
+		"SELECT count(*) FROM pg_prepared_statements WHERE name = 'leaked_stmt'"
+	),
 	'0',
 	"the previous client's statement is not visible");
 
@@ -161,8 +163,8 @@ is($holder->query_safe('EXECUTE pinv'), '1', 'the plan is built and runs');
 $node->safe_psql('postgres',
 	'CREATE OR REPLACE VIEW v AS SELECT i * 100 AS i FROM base');
 
-is($holder->query_safe('EXECUTE pinv'), '100',
-	'the parked session replanned against the new definition');
+is($holder->query_safe('EXECUTE pinv'),
+	'100', 'the parked session replanned against the new definition');
 
 # A relation the plan depends on can also go away entirely.
 $node->safe_psql('postgres', 'DROP VIEW v');
@@ -202,10 +204,12 @@ foreach my $i (1 .. $sessions)
 	# Prepare under the same name every time: if the table were shared, the
 	# second client onwards would fail here.
 	$node->safe_psql('postgres',
-		"PREPARE reused_name AS SELECT $i; SELECT count(*) FROM pg_prepared_statements");
+		"PREPARE reused_name AS SELECT $i; SELECT count(*) FROM pg_prepared_statements"
+	);
 }
 
-is($reused, $sessions, "all $sessions clients were served by the same backend");
+is($reused, $sessions,
+	"all $sessions clients were served by the same backend");
 is($clean, $sessions,
 	"all $sessions clients started with no prepared statements");
 
@@ -252,8 +256,7 @@ is(backend_pid($blocker), $first_pid, 'the first backend is held');
 
 # Set path b on the second backend and bump the generation into the range.
 $s->query_safe('BEGIN');
-isnt(backend_pid($s), $first_pid,
-	'the session moved to a different backend');
+isnt(backend_pid($s), $first_pid, 'the session moved to a different backend');
 
 run_per_path_generation($s, 'b', $bumps,
 	sub { 'SELECT current_schemas(false)' });
@@ -269,8 +272,8 @@ is(scalar(@results), $statements, 'every statement returned a row');
 my @stale = grep { $results[ $_ - 1 ] ne 'b' } (1 .. $statements);
 is_deeply(\@stale, [],
 	'no statement ran a plan built for the old search path')
-  or diag('statements still reading a.t: '
-	  . join(', ', map { "p$_" } @stale));
+  or
+  diag('statements still reading a.t: ' . join(', ', map { "p$_" } @stale));
 
 $s->query_safe('COMMIT');
 

@@ -97,7 +97,8 @@ $fallbacks
 my @out = split /\n/, $out;
 
 is($err, '', 'large literal: no error');
-is("@out[0, 1]", "$big t", 'large literal: statement runs and keeps its text');
+is("@out[0, 1]", "$big t",
+	'large literal: statement runs and keeps its text');
 is("@out[2, 3]", '1 0', 'large literal: freed when deallocated');
 ok( $np->wait_log_count($dedicated_re, 1) >= 1,
 	'large literal: backend dedicated');
@@ -178,9 +179,8 @@ $node->safe_psql('postgres', 'CREATE EXTENSION test_polar_np_memory');
 is( $node->safe_psql('postgres', 'SELECT * FROM test_polar_np_repalloc()'),
 	"full|t|t\ndedicated|t|t",
 	'resized chunk: moved out of the pool, contents kept');
-is( $node->safe_psql('postgres', 'SELECT * FROM test_polar_np_reset()'),
-	"full|t\ndedicated|t",
-	'reset shared context: fallback emptied');
+is($node->safe_psql('postgres', 'SELECT * FROM test_polar_np_reset()'),
+	"full|t\ndedicated|t", 'reset shared context: fallback emptied');
 
 # 4. Every allocation after the first failure comes from private memory.
 my $statements = 4000;

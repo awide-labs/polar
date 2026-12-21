@@ -165,6 +165,23 @@ get_per_buffer_data(ReadStream *stream, int16 buffer_index)
 }
 
 /*
+ * General-use ReadStreamBlockNumberCB for block range scans.  Loops over the
+ * blocks [current_blocknum, last_exclusive).
+ */
+BlockNumber
+block_range_read_stream_cb(ReadStream *stream,
+						   void *callback_private_data,
+						   void *per_buffer_data)
+{
+	BlockRangeReadStreamPrivate *p = callback_private_data;
+
+	if (p->current_blocknum < p->last_exclusive)
+		return p->current_blocknum++;
+
+	return InvalidBlockNumber;
+}
+
+/*
  * Ask the callback which block it would like us to read next, with a one block
  * buffer in front to allow read_stream_unget_block() to work.
  */
@@ -467,7 +484,11 @@ read_stream_begin_relation(int flags,
 
 	/* Don't allow this backend to pin more than its share of buffers. */
 	if (SmgrIsTemp(smgr))
-		LimitAdditionalLocalPins(&max_pinned_buffers);
+	{
+		uint32		local_pin_limit = GetAdditionalLocalPinLimit();
+
+		max_pinned_buffers = Min(max_pinned_buffers, local_pin_limit);
+	}
 	else
 		LimitAdditionalPins(&max_pinned_buffers);
 
@@ -800,6 +821,27 @@ read_stream_next_block(ReadStream *stream, BufferAccessStrategy *strategy)
 {
 	*strategy = stream->ios[0].op.strategy;
 	return read_stream_get_block(stream, NULL);
+}
+
+/*
+ * Stop using a buffer access strategy for reads from this stream.
+ *
+ * This clears the strategy for all of the stream's ReadBuffersOperations,
+ * including those with in-progress IOs. The completion of an IO whose
+ * strategy was cleared while it was in flight may have a small amount of its
+ * read time attributed to IOCONTEXT_NORMAL instead of the strategy's
+ * IOContext, because WaitReadBuffers() derives the IOContext from the (now
+ * cleared) strategy. This is bounded by the stream's look-ahead window and
+ * happens at most once, when the strategy is first cleared, so it is not worth
+ * the complexity of preserving the original IOContext for those IOs.
+ *
+ * Note that the caller is responsible for freeing the strategy's memory.
+ */
+void
+read_stream_clear_strategy(ReadStream *stream)
+{
+	for (int i = 0; i < stream->max_ios; ++i)
+		stream->ios[i].op.strategy = NULL;
 }
 
 /*

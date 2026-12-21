@@ -70,6 +70,11 @@ print "attach fault inject: $result\n";
 my $pid = $node_replica->find_child('startup');
 BAIL_OUT('startup process is gone!') if $pid eq 0;
 
+# The startup process PANICs on promote below. A core dump of its shared
+# memory can take over a minute on a loaded machine, so disable it.
+system('prlimit', '--pid', $pid, '--core=0') == 0
+  or note "could not disable core dumps for startup process $pid";
+
 my ($time, $out, $err);
 for ($time = 0; $time < 60; $time = $time + 1)
 {
@@ -100,7 +105,10 @@ $node_primary->stop('i');
 $node_replica->promote_async;
 
 # wait for replica to shutdown
-for ($time = 0; $time < 60; $time = $time + 1)
+for (
+	$time = 0;
+	$time < $PostgreSQL::Test::Utils::timeout_default;
+	$time = $time + 1)
 {
 	if (kill(0, $node_replica->{_pid}) != 0)
 	{
@@ -114,7 +122,7 @@ for ($time = 0; $time < 60; $time = $time + 1)
 
 if (kill(0, $node_replica->{_pid}) != 0)
 {
-	BAIL_OUT("replica does not shutdown in $time seconds\n");
+	die "replica does not shutdown in $time seconds\n";
 }
 else
 {

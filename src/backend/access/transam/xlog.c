@@ -852,6 +852,8 @@ typedef struct XLogCtlData
 	 * datamax computes its replication start lsn
 	 */
 	LWLock		polar_initial_datamax_lock;
+
+	pg_atomic_uint64 polar_global_data_lsn;
 } XLogCtlData;
 
 /*
@@ -4457,6 +4459,27 @@ XLogSetAsyncXactLSN(XLogRecPtr asyncXactLSN)
 		polar_wal_pipeliner_wakeup();
 }
 
+void
+polar_advance_global_data_lsn(XLogRecPtr local_lsn)
+{
+	uint64		global_lsn = pg_atomic_read_u64(&XLogCtl->polar_global_data_lsn);
+
+	while (global_lsn < local_lsn)
+	{
+		if (pg_atomic_compare_exchange_u64(&XLogCtl->polar_global_data_lsn,
+										   &global_lsn, local_lsn))
+		{
+			return;
+		}
+	}
+}
+
+XLogRecPtr
+polar_get_global_data_lsn(void)
+{
+	return pg_atomic_read_u64(&XLogCtl->polar_global_data_lsn);
+}
+
 /*
  * Record the LSN up to which we can remove WAL because it's not required by
  * any replication slot.
@@ -7072,6 +7095,7 @@ XLOGShmemInit(void)
 	}
 	memset(XLogCtl, 0, sizeof(XLogCtlData));
 	pg_atomic_init_u64(&XLogCtl->RedoRecPtr, InvalidXLogRecPtr);
+	pg_atomic_init_u64(&XLogCtl->polar_global_data_lsn, InvalidXLogRecPtr);
 
 	/*
 	 * Already have read control file locally, unless in bootstrap mode. Move
@@ -8087,6 +8111,9 @@ StartupXLOG(void)
 	abortedRecPtr = endOfRecoveryInfo->abortedRecPtr;
 	missingContrecPtr = endOfRecoveryInfo->missingContrecPtr;
 
+	pg_atomic_write_u64(&XLogCtl->polar_global_data_lsn,
+						(uint64) EndOfLog);
+
 	/*
 	 * Reset ps status display, so as no information related to recovery shows
 	 * up.
@@ -8591,6 +8618,15 @@ StartupXLOG(void)
 	 */
 	if (standbyState != STANDBY_DISABLED)
 		ShutdownRecoveryTransactionEnvironment();
+
+	if (promoted)
+	{
+		/*
+		 * Local pg_control already has DB_IN_PRODUCTION, but this process has
+		 * not exited and the postmaster is not accepting connections yet.
+		 */
+		INJECTION_POINT("promotion-after-db-in-production");
+	}
 
 	if (POLAR_WAL_PIPELINER_ENABLE())
 	{

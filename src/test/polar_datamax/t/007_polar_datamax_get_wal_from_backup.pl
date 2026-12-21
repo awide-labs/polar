@@ -7,16 +7,18 @@ use PolarDatamaxUtils;
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use File::Path 'rmtree';
-use Test::More tests=>19;
+use Test::More tests => 19;
 
 # master
 my $node_master = PostgreSQL::Test::Cluster->new('master');
 $node_master->polar_init_primary();
 my $backup_dir = $node_master->archive_dir;
 $node_master->append_conf('postgresql.conf', "archive_mode = on");
-$node_master->append_conf('postgresql.conf', "archive_command = 'cp \%p $backup_dir/\%f'");
+$node_master->append_conf('postgresql.conf',
+	"archive_command = 'cp \%p $backup_dir/\%f'");
 $node_master->append_conf('postgresql.conf', "wal_keep_size = 0");
-$node_master->append_conf('postgresql.conf', "polar_wal_pipeline_enable = false");
+$node_master->append_conf('postgresql.conf',
+	"polar_wal_pipeline_enable = false");
 $node_master->append_conf('postgresql.conf', "polar_logindex_mem_size = 0");
 
 # standby
@@ -24,7 +26,8 @@ my $node_standby = PostgreSQL::Test::Cluster->new('standby');
 $node_standby->polar_init_standby_no_recovery();
 $node_standby->polar_set_root_node($node_master);
 $node_standby->polar_standby_build_data;
-$node_standby->append_conf('postgresql.conf', "polar_wal_pipeline_enable = false");
+$node_standby->append_conf('postgresql.conf',
+	"polar_wal_pipeline_enable = false");
 $node_standby->append_conf('postgresql.conf', "polar_logindex_mem_size = 0");
 
 # standby1
@@ -32,7 +35,8 @@ my $node_standby1 = PostgreSQL::Test::Cluster->new('standby1');
 $node_standby1->polar_init_standby_no_recovery();
 $node_standby1->polar_set_root_node($node_master);
 $node_standby1->polar_standby_build_data;
-$node_standby1->append_conf('postgresql.conf', "polar_wal_pipeline_enable = false");
+$node_standby1->append_conf('postgresql.conf',
+	"polar_wal_pipeline_enable = false");
 $node_standby1->append_conf('postgresql.conf', "polar_logindex_mem_size = 0");
 
 # clear content of archive_test
@@ -53,15 +57,17 @@ do
 	if ($count == 0)
 	{
 		$val_before = $node_master->safe_psql('postgres',
-			'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+			'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+		);
 		$insertlsn_before = $node_master->lsn('insert');
 	}
-	# pg_switch_wal() to generate wal 
+	# pg_switch_wal() to generate wal
 	$node_master->safe_psql('postgres', "select pg_switch_wal();");
 	$count = $count + 1;
-}while($count < $total_count);
+} while ($count < $total_count);
 $val_after = $node_master->safe_psql('postgres',
-		'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val');
+	'INSERT INTO test_table(val) SELECT coalesce(max(val),0) + 1 AS newval FROM test_table RETURNING val'
+);
 my $insert_lsn = $node_master->lsn('insert');
 print "insert_lsn: $insert_lsn\n";
 
@@ -71,10 +77,10 @@ my $node_datamax = PostgreSQL::Test::Cluster->new('datamax');
 $node_datamax->polar_init_datamax($primary_system_identifier);
 $node_master->polar_create_slot($node_datamax->name);
 $node_datamax->start;
-$node_datamax->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_datamax->safe_psql('postgres', 'CREATE EXTENSION polar_monitor;');
 # Freeze so polar_get_datamax_info() stays resolvable after the datamax
 # node is restarted below.
-$node_datamax->safe_psql('postgres','VACUUM (FREEZE);');
+$node_datamax->safe_psql('postgres', 'VACUUM (FREEZE);');
 $node_datamax->stop;
 $node_datamax->polar_datamax_set_recovery($node_master);
 
@@ -91,10 +97,11 @@ print "copy wal from backup set result: $copy_ret\n";
 ok($copy_ret == 0, "datamax copy from backup set success");
 polar_get_walfile($node_datamax, 1);
 $result = 0;
-$result = polar_walfile_compare($backup_dir, polar_waldir($node_datamax, 1),
+$result = polar_walfile_compare(
+	$backup_dir, polar_waldir($node_datamax, 1),
 	$insert_lsn, polar_wal_segment_size($node_master));
 print "datamax wal compares with backup set result: $result\n";
-ok($result == 1, "datamax wal is the same as backup set\n"); 
+ok($result == 1, "datamax wal is the same as backup set\n");
 
 # start datamax and check whether datamax can get wal via walstreaming normaly
 my $wait_timeout = 40;
@@ -108,11 +115,12 @@ $result = $node_master->wait_for_catchup($node_datamax, 'flush',
 ok($result == 1, "datamax catchup success");
 $result = 0;
 $result = $node_datamax->safe_psql('postgres',
-		"SELECT min_received_lsn < '$insertlsn_before' FROM polar_get_datamax_info()");
+	"SELECT min_received_lsn < '$insertlsn_before' FROM polar_get_datamax_info()"
+);
 ok($result eq "t", "datamax streaming from master current wal success");
 $result = 0;
 $result = $node_datamax->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$write_lsn' FROM polar_get_datamax_info()");
+	"SELECT last_received_lsn >= '$write_lsn' FROM polar_get_datamax_info()");
 ok($result eq "t", "datamax get all wal of master success");
 
 ### 2. start standby streaming from datamax, check whether standby received all data
@@ -123,18 +131,21 @@ $node_standby->start;
 $node_standby->wait_walstreaming_establish_timeout($wait_timeout);
 # wait for standby catchup
 $result = 0;
-$result = $node_datamax->wait_for_catchup($node_standby, 'replay',
-	$insert_lsn, timeout => $catchup_timeout, return_failed => 1);
+$result = $node_datamax->wait_for_catchup(
+	$node_standby, 'replay',
+	$insert_lsn,
+	timeout => $catchup_timeout,
+	return_failed => 1);
 ok($result == 1, "standby catchup success");
 
 $result = 0;
 $result = $node_standby->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_before]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_before]);
 print "select val_before result in standby: $result\n";
 ok($result == 1, "receive val_before pgbench in standby node");
 $result = 0;
 $result = $node_standby->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_after]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_after]);
 print "select val_after result in standby: $result\n";
 ok($result == 1, "receive val_after pgbench in standby node");
 
@@ -151,13 +162,14 @@ my $node_datamax1 = PostgreSQL::Test::Cluster->new('datamax1');
 $node_datamax1->polar_init_datamax($primary_system_identifier);
 $node_master->polar_create_slot($node_datamax1->name);
 $node_datamax1->start;
-$node_datamax1->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_datamax1->safe_psql('postgres', 'CREATE EXTENSION polar_monitor;');
 # Freeze so polar_get_datamax_info() stays resolvable after the datamax
 # node is restarted below.
-$node_datamax1->safe_psql('postgres','VACUUM (FREEZE);');
+$node_datamax1->safe_psql('postgres', 'VACUUM (FREEZE);');
 $node_datamax1->stop;
 $node_datamax1->append_conf('postgresql.conf', "polar_logindex_mem_size = 0");
-$node_datamax1->append_conf('postgresql.conf', "polar_wal_pipeline_enable = false");
+$node_datamax1->append_conf('postgresql.conf',
+	"polar_wal_pipeline_enable = false");
 $node_datamax1->polar_datamax_set_recovery($node_master);
 
 # start datamax1 and streaming from master, check the wal received from master
@@ -171,11 +183,12 @@ $result = $node_master->wait_for_catchup($node_datamax1, 'flush',
 ok($result == 1, "datamax1 catchup success");
 $result = 0;
 $result = $node_datamax1->safe_psql('postgres',
-		"SELECT min_received_lsn > '$insertlsn_before' FROM polar_get_datamax_info()");
+	"SELECT min_received_lsn > '$insertlsn_before' FROM polar_get_datamax_info()"
+);
 ok($result eq "t", "datamax1 streaming from master current wal success");
 $result = 0;
 $result = $node_datamax1->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$write_lsn' FROM polar_get_datamax_info()");
+	"SELECT last_received_lsn >= '$write_lsn' FROM polar_get_datamax_info()");
 ok($result eq "t", "datamax1 get all wal of master success");
 
 # datamax-get-wal rewrites polar_datamax_meta while copying WAL. On a datamax
@@ -208,12 +221,16 @@ $node_datamax1->wait_walstreaming_establish_timeout(
 # check whether datamax1 has gotten the wal which has been removed in master
 $result = 0;
 $result = $node_datamax1->safe_psql('postgres',
-		"SELECT min_received_lsn < '$insertlsn_before' FROM polar_get_datamax_info()");
-ok($result eq "t", "datamax1 get wal which has been removed in master success");
+	"SELECT min_received_lsn < '$insertlsn_before' FROM polar_get_datamax_info()"
+);
+ok($result eq "t",
+	"datamax1 get wal which has been removed in master success");
 $result = 0;
 $result = $node_datamax1->safe_psql('postgres',
-		"SELECT last_received_lsn >= '$write_lsn' FROM polar_get_datamax_info()");
-ok($result eq "t", "datamax1 don't update last received info after getting wal from backup and there is wal in datamax before");
+	"SELECT last_received_lsn >= '$write_lsn' FROM polar_get_datamax_info()");
+ok( $result eq "t",
+	"datamax1 don't update last received info after getting wal from backup and there is wal in datamax before"
+);
 
 # start standby1 to check whether it can receive all data from datamax1
 $node_standby1->polar_standby_set_recovery($node_datamax1);
@@ -222,18 +239,21 @@ $node_standby1->start;
 $node_standby1->wait_walstreaming_establish_timeout($wait_timeout);
 # wait for standby1 catchup
 $result = 0;
-$result = $node_datamax1->wait_for_catchup($node_standby1, 'replay',
-	$insert_lsn, timeout => $catchup_timeout, return_failed => 1);
+$result = $node_datamax1->wait_for_catchup(
+	$node_standby1, 'replay',
+	$insert_lsn,
+	timeout => $catchup_timeout,
+	return_failed => 1);
 ok($result == 1, "standby1 catchup success");
 
 $result = 0;
 $result = $node_standby1->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_before]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_before]);
 print "select val_before result in standby1: $result\n";
 ok($result == 1, "receive val_before pgbench in standby1 node");
 $result = 0;
 $result = $node_standby1->safe_psql('postgres',
-		qq[SELECT 1 FROM test_table WHERE val = $val_after]);
+	qq[SELECT 1 FROM test_table WHERE val = $val_after]);
 print "select val_after result in standby1: $result\n";
 ok($result == 1, "receive val_after pgbench in standby1 node");
 

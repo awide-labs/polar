@@ -41,14 +41,6 @@ $node->start;
 my $np = PolarNativePooler->new($node);
 my $user = $node->safe_psql('postgres', 'SELECT current_user');
 
-sub backend_of
-{
-	my ($sock) = @_;
-
-	return wire_exchange($sock, wire_query("SELECT $backend_pid_sql"))
-	  ->{rows}[0];
-}
-
 my $missing = qr/unnamed prepared statement does not exist/;
 
 $node->safe_psql('postgres', 'CREATE TABLE np_unnamed (who text)');
@@ -69,16 +61,17 @@ wire_reply($cc);
 sub on_both_backends
 {
 	my ($case) = @_;
-	my $first = backend_of($cc);
+	my $first = wire_backend_pid($cc);
 
-	isnt(backend_of($cc), $first, "$case: round trips alternate backends");
+	isnt(wire_backend_pid($cc), $first,
+		"$case: round trips alternate backends");
 	return;
 }
 
 # 1. Executed again after the move.
 on_both_backends('again');
 my $res = wire_exchange($ca,
-	    wire_parse("SELECT \$1::int + 1, $backend_pid_sql")
+		wire_parse("SELECT \$1::int + 1, $backend_pid_sql")
 	  . wire_bind('41')
 	  . wire_execute()
 	  . wire_sync());
@@ -135,7 +128,7 @@ on_both_backends('scanned as parsed');
 my $scs_on = 'SET standard_conforming_strings = on';
 wire_exchange($ca, wire_query('SET standard_conforming_strings = off'));
 wire_exchange($ca,
-	    wire_parse(q{SELECT 'a\'; SELECT 2 --'})
+		wire_parse(q{SELECT 'a\'; SELECT 2 --'})
 	  . wire_msg('P', "scs\0$scs_on\0" . pack('n', 0))
 	  . wire_msg('B', "\0scs\0" . pack('n n n', 0, 0, 0))
 	  . wire_execute()
@@ -171,7 +164,7 @@ sub set_by_named
 	my $name = 'set' . ++$named;
 
 	my $res = wire_exchange($ca,
-		    wire_msg('P', "$name\0$sql\0" . pack('n', 0))
+			wire_msg('P', "$name\0$sql\0" . pack('n', 0))
 		  . wire_msg('B', "\0$name\0" . pack('n n n', 0, 0, 0))
 		  . wire_execute()
 		  . wire_sync());
@@ -213,7 +206,7 @@ $np->reload_setting('DateStyle', 'ISO, MDY');
 # A literal takes its value at the Parse, a 'now' the Parse's time.
 on_both_backends('now');
 $res = wire_exchange($ca,
-	    wire_parse(q{SELECT timestamptz 'now'})
+		wire_parse(q{SELECT timestamptz 'now'})
 	  . wire_bind()
 	  . wire_execute()
 	  . wire_sync());
@@ -225,7 +218,8 @@ is($res->{rows}[0], $parsed_at, "now: the Parse's time");
 my $cd = wire_connect($node, $user, application_name => 'np_unnamed_one');
 my $ce = wire_connect($node, $user, application_name => 'np_unnamed_one');
 
-is(backend_of($ce), backend_of($cd), 'one backend: serves both clients');
+is(wire_backend_pid($ce), wire_backend_pid($cd),
+	'one backend: serves both clients');
 
 # 8. The statement stays d's across e's turn on the same backend.
 wire_exchange($cd, wire_parse(q{SELECT 'kept'}) . wire_sync());

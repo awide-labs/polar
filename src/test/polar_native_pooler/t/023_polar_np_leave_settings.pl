@@ -43,14 +43,6 @@ my $settings = q{SELECT pg_client_encoding(), current_setting('search_path'),
   current_setting('work_mem'), current_setting('lock_timeout')};
 my $expected = 'LATIN1|x|7MB|500ms';
 
-sub backend_of
-{
-	my ($sock) = @_;
-
-	return wire_exchange($sock, wire_query("SELECT $backend_pid_sql"))
-	  ->{rows}[0];
-}
-
 # lock_timeout comes first in the session's list, so it is in force when the
 # client_encoding check waits.
 wire_exchange($client, wire_query($_))
@@ -105,7 +97,7 @@ my %pool = (application_name => 'np_leave_quit');
 my $show =
   q{SELECT current_setting('work_mem'), current_setting('search_path')};
 my $quitter = wire_connect($node, $user, %pool);
-my $backend = backend_of($quitter);
+my $backend = wire_backend_pid($quitter);
 my $defaults = wire_exchange($quitter, wire_query($show))->{rows}[0];
 my $sid =
   wire_exchange($quitter, wire_query('SELECT pg_backend_pid()'))->{rows}[0];
@@ -121,7 +113,8 @@ is( $np->wait_for(
 	'quit: the session is gone');
 
 my $next = wire_connect($node, $user, %pool);
-is(backend_of($next), $backend, 'quit: the next session has its backend');
+is(wire_backend_pid($next), $backend,
+	'quit: the next session has its backend');
 is(wire_exchange($next, wire_query($show))->{rows}[0],
 	$defaults, 'quit: the next session has its own settings');
 syswrite($next, wire_msg('X', ''));

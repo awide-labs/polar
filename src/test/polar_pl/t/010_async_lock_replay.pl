@@ -63,8 +63,8 @@ sub wait_for_reader
 			  where l.relation = '$table'::regclass
 				and l.mode = 'AccessShareLock' and l.granted
 				and a.wait_event = 'PgSleep'", 1)
-	  or BAIL_OUT("reader never took AccessShareLock on $table on "
-		  . $node->name);
+	  or BAIL_OUT(
+		"reader never took AccessShareLock on $table on " . $node->name);
 	return;
 }
 

@@ -270,6 +270,9 @@ extern TimeLineID GetWALInsertionTimeLine(void);
 extern TimeLineID GetWALInsertionTimeLineIfSet(void);
 extern XLogRecPtr GetLastImportantRecPtr(void);
 
+extern void polar_advance_global_data_lsn(XLogRecPtr local_lsn);
+extern XLogRecPtr polar_get_global_data_lsn(void);
+
 extern void SetWalWriterSleeping(bool sleeping);
 
 extern Size WALReadFromBuffers(char *dstbuf, XLogRecPtr startptr, Size count,

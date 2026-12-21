@@ -145,13 +145,13 @@ foreach my $node ($node_primary, $node_replica, $node_standby)
 	my ($size_fast, $lookups_fast) =
 	  sum_and_lookups($node, 'on', 'pg_total_relation_size(oid)');
 
-	ok($size_fast == $size_slow,
+	ok( $size_fast == $size_slow,
 		"pg_total_relation_size ($name) w/wo RSC is the same: $size_fast/$size_slow."
 	);
-	ok($lookups_slow < $round,
+	ok( $lookups_slow < $round,
 		"pg_total_relation_size ($name) without RSC does not use it: $lookups_slow lookups."
 	);
-	ok($lookups_fast >= $round * $nrels,
+	ok( $lookups_fast >= $round * $nrels,
 		"pg_total_relation_size ($name) with RSC uses it: $lookups_fast lookups, expected at least $round * $nrels."
 	);
 }

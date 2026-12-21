@@ -33,6 +33,7 @@ use Test::More;
 use Time::HiRes ();
 
 my $stopped_waiter_pid;
+
 END
 {
 	kill 'CONT', $stopped_waiter_pid if defined $stopped_waiter_pid;
@@ -48,7 +49,8 @@ sub get_wait_stats
 	my ($node) = @_;
 	my %stats;
 	my $rows = $node->safe_psql('postgres',
-		'SELECT metric, value FROM polar_stat_proxy_lsn_wait() ORDER BY metric');
+		'SELECT metric, value FROM polar_stat_proxy_lsn_wait() ORDER BY metric'
+	);
 
 	for my $row (split(/\n/, $rows))
 	{
@@ -71,14 +73,14 @@ sub start_blocked_waiter
 
 	$waiter->query_until(
 		qr//, qq(
-			SET polar_proxy_wait_timeout_ms = 5000;
+			SET polar_proxy_wait_timeout_ms = 0;
 			SET polar_consistency_mode = 'strict';
 			SET polar_xact_split_wait_lsn = '$target_lsn';
 			SELECT count(*) FROM t;
 		));
 
-	ok(
-		$node->poll_query_until('postgres',
+	ok( $node->poll_query_until(
+			'postgres',
 			"SELECT wait_event = 'PolarProxyLsnWait'
 			 FROM pg_stat_activity WHERE pid = $pid;",
 			't'),
@@ -113,8 +115,7 @@ my $stats_before = get_wait_stats($node_replica);
 # ---------------------------------------------------------------------
 # 1. Happy path - target already in replay history returns at once.
 # ---------------------------------------------------------------------
-my $past_lsn =
-  $node_primary->safe_psql('postgres', "SELECT $LSN_NUMERIC;");
+my $past_lsn = $node_primary->safe_psql('postgres', "SELECT $LSN_NUMERIC;");
 chomp $past_lsn;
 
 $node_primary->safe_psql('postgres', 'INSERT INTO t VALUES (9999);');
@@ -161,7 +162,9 @@ $node_replica->psql(
 	stderr => \$stderr);
 
 like($stderr, qr/WARNING/, 'best_effort: WARNING emitted on timeout');
-like($stderr, qr/polar_proxy_lsn_wait_timeout/,
+like(
+	$stderr,
+	qr/polar_proxy_lsn_wait_timeout/,
 	'best_effort: stable detail token present');
 like($stdout, qr/^\d+/m, 'best_effort: query returns rows despite timeout');
 
@@ -184,7 +187,9 @@ my $rc = $node_replica->psql(
 
 isnt($rc, 0, 'strict: psql exits non-zero on timeout');
 like($stderr, qr/ERROR/, 'strict: ERROR emitted on timeout');
-like($stderr, qr/polar_proxy_lsn_wait_timeout/,
+like(
+	$stderr,
+	qr/polar_proxy_lsn_wait_timeout/,
 	'strict: stable detail token present');
 
 # ---------------------------------------------------------------------
@@ -205,13 +210,15 @@ $node_replica->psql(
 	stdout => \$stdout,
 	stderr => \$stderr);
 
-like($stderr, qr/polar_proxy_lsn_wait_timeout/,
+like(
+	$stderr,
+	qr/polar_proxy_lsn_wait_timeout/,
 	'sleep clamp: finite wait reaches timeout');
 
 my $clamp_stats_after = get_wait_stats($node_replica);
 my $clamped_requested_sleep_us =
-  $clamp_stats_after->{requested_sleep_us_total}
-  - $clamp_stats_before->{requested_sleep_us_total};
+  $clamp_stats_after->{requested_sleep_us_total} -
+  $clamp_stats_before->{requested_sleep_us_total};
 
 cmp_ok($clamped_requested_sleep_us, '>', 0,
 	'sleep clamp: requested sleep is recorded');
@@ -224,14 +231,12 @@ cmp_ok($clamped_requested_sleep_us, '<=', 15000,
 my ($waiter, $waiter_pid) =
   start_blocked_waiter($node_replica, 'interrupt', $future_lsn);
 
-is(
-	$node_replica->safe_psql(
+is( $node_replica->safe_psql(
 		'postgres', "SELECT pg_cancel_backend($waiter_pid);"),
 	't',
 	'interrupt: waiting backend is canceled');
 
-ok(
-	pump_until(
+ok( pump_until(
 		$waiter->{run}, $waiter->{timeout},
 		\$waiter->{stderr}, qr/canceling statement due to user request/),
 	'interrupt: cancellation reached the wait loop');
@@ -240,15 +245,14 @@ $waiter->quit();
 my ($terminated_waiter, $terminated_waiter_pid) =
   start_blocked_waiter($node_replica, 'fatal interrupt', $future_lsn);
 
-is(
-	$node_replica->safe_psql(
+is( $node_replica->safe_psql(
 		'postgres', "SELECT pg_terminate_backend($terminated_waiter_pid);"),
 	't',
 	'fatal interrupt: waiting backend is terminated');
 
-ok(
-	pump_until(
-		$terminated_waiter->{run}, $terminated_waiter->{timeout},
+ok( pump_until(
+		$terminated_waiter->{run},
+		$terminated_waiter->{timeout},
 		\$terminated_waiter->{stderr},
 		qr/terminating connection due to administrator command/),
 	'fatal interrupt: termination reached the wait loop');
@@ -276,66 +280,45 @@ for my $bad ('garbage', '-1', '12345abc')
 # ---------------------------------------------------------------------
 my $stats_after = get_wait_stats($node_replica);
 
-is(
-	$stats_after->{calls_total} - $stats_before->{calls_total},
-	7,
-	'stats: all replay-wait calls counted');
-is(
-	$stats_after->{ready_immediately_total}
-	  - $stats_before->{ready_immediately_total},
+is($stats_after->{calls_total} - $stats_before->{calls_total},
+	7, 'stats: all replay-wait calls counted');
+is( $stats_after->{ready_immediately_total} -
+	  $stats_before->{ready_immediately_total},
 	2,
 	'stats: immediate calls counted');
-is(
-	$stats_after->{waited_total} - $stats_before->{waited_total},
-	5,
-	'stats: sleep-loop entries counted');
-is(
-	$stats_after->{completed_after_wait_total}
-	  - $stats_before->{completed_after_wait_total},
+is($stats_after->{waited_total} - $stats_before->{waited_total},
+	5, 'stats: sleep-loop entries counted');
+is( $stats_after->{completed_after_wait_total} -
+	  $stats_before->{completed_after_wait_total},
 	0,
 	'stats: no delayed call completed in this scenario');
-is(
-	$stats_after->{best_effort_timeout_total}
-	  - $stats_before->{best_effort_timeout_total},
+is( $stats_after->{best_effort_timeout_total} -
+	  $stats_before->{best_effort_timeout_total},
 	2,
 	'stats: best-effort timeout counted');
-is(
-	$stats_after->{strict_timeout_total}
-	  - $stats_before->{strict_timeout_total},
+is( $stats_after->{strict_timeout_total} -
+	  $stats_before->{strict_timeout_total},
 	1,
 	'stats: strict timeout counted before ERROR');
-is(
-	$stats_after->{interrupted_total} - $stats_before->{interrupted_total},
-	2,
-	'stats: interrupted wait counted');
-is(
-	$stats_after->{waiters_current} - $stats_before->{waiters_current},
-	0,
-	'stats: interruption decrements current waiters');
+is($stats_after->{interrupted_total} - $stats_before->{interrupted_total},
+	2, 'stats: interrupted wait counted');
+is($stats_after->{waiters_current} - $stats_before->{waiters_current},
+	0, 'stats: interruption decrements current waiters');
 
+cmp_ok($stats_after->{sleep_loops_total} - $stats_before->{sleep_loops_total},
+	'>', 0, 'stats: sleep loops accumulated');
 cmp_ok(
-	$stats_after->{sleep_loops_total} - $stats_before->{sleep_loops_total},
-	'>',
-	0,
-	'stats: sleep loops accumulated');
+	$stats_after->{requested_sleep_us_total} -
+	  $stats_before->{requested_sleep_us_total},
+	'>', 0, 'stats: requested sleep accumulated');
 cmp_ok(
-	$stats_after->{requested_sleep_us_total}
-	  - $stats_before->{requested_sleep_us_total},
-	'>',
-	0,
-	'stats: requested sleep accumulated');
+	$stats_after->{actual_wait_us_total} -
+	  $stats_before->{actual_wait_us_total},
+	'>', 0, 'stats: monotonic actual wait accumulated');
 cmp_ok(
-	$stats_after->{actual_wait_us_total}
-	  - $stats_before->{actual_wait_us_total},
-	'>',
-	0,
-	'stats: monotonic actual wait accumulated');
-cmp_ok(
-	$stats_after->{initial_gap_bytes_total}
-	  - $stats_before->{initial_gap_bytes_total},
-	'>',
-	0,
-	'stats: initial replay gaps accumulated');
+	$stats_after->{initial_gap_bytes_total} -
+	  $stats_before->{initial_gap_bytes_total},
+	'>', 0, 'stats: initial replay gaps accumulated');
 
 my $wait_histogram_delta = 0;
 for my $metric (
@@ -358,14 +341,13 @@ for my $metric (
 }
 is($gap_histogram_delta, 7, 'stats: gap histogram is non-overlapping');
 
-is(
-	$stats_after->{calls_total},
-	$stats_after->{ready_immediately_total}
-	  + $stats_after->{completed_after_wait_total}
-	  + $stats_after->{strict_timeout_total}
-	  + $stats_after->{best_effort_timeout_total}
-	  + $stats_after->{interrupted_total}
-	  + $stats_after->{waiters_current},
+is( $stats_after->{calls_total},
+	$stats_after->{ready_immediately_total} +
+	  $stats_after->{completed_after_wait_total} +
+	  $stats_after->{strict_timeout_total} +
+	  $stats_after->{best_effort_timeout_total} +
+	  $stats_after->{interrupted_total} +
+	  $stats_after->{waiters_current},
 	'stats: required call accounting identity holds');
 
 my $delayed_stats_before = get_wait_stats($node_replica);
@@ -374,27 +356,31 @@ $node_primary->safe_psql('postgres', 'INSERT INTO t VALUES (10000)');
 $node_replica->poll_query_until('postgres',
 	"SELECT pg_get_wal_replay_pause_state() = 'paused'")
   or die 'replay did not pause';
-my $delayed_lsn =
-  $node_primary->safe_psql('postgres', "SELECT $LSN_NUMERIC");
+my $delayed_lsn = $node_primary->safe_psql('postgres', "SELECT $LSN_NUMERIC");
 my $delayed_waiter = $node_replica->background_psql('postgres');
 my $delayed_pid = $delayed_waiter->query_safe('SELECT pg_backend_pid()');
-$delayed_waiter->query_until(qr//, qq(
+$delayed_waiter->query_until(
+	qr//, qq(
 	SET polar_proxy_wait_timeout_ms = 10000;
 	SET polar_consistency_mode = 'strict';
 	SET polar_xact_split_wait_lsn = '$delayed_lsn';
 	SELECT 'delayed_rows=' || count(*) FROM t;
 ));
-ok($node_replica->poll_query_until('postgres',
-	"SELECT wait_event = 'PolarProxyLsnWait' FROM pg_stat_activity WHERE pid = $delayed_pid"),
+ok( $node_replica->poll_query_until(
+		'postgres',
+		"SELECT wait_event = 'PolarProxyLsnWait' FROM pg_stat_activity WHERE pid = $delayed_pid"
+	),
 	'delayed success: backend enters wait loop');
 $node_replica->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
-ok(pump_until($delayed_waiter->{run}, $delayed_waiter->{timeout},
-	\$delayed_waiter->{stdout}, qr/delayed_rows=1002/),
+ok( pump_until(
+		$delayed_waiter->{run}, $delayed_waiter->{timeout},
+		\$delayed_waiter->{stdout}, qr/delayed_rows=1002/),
 	'delayed success: query sees replayed insert');
 $delayed_waiter->quit();
 my $delayed_stats_after = get_wait_stats($node_replica);
-is($delayed_stats_after->{completed_after_wait_total}
-	- $delayed_stats_before->{completed_after_wait_total}, 1,
+is( $delayed_stats_after->{completed_after_wait_total} -
+	  $delayed_stats_before->{completed_after_wait_total},
+	1,
 	'delayed success: completion counted');
 
 SKIP:
@@ -408,18 +394,24 @@ SKIP:
 	my $late_lsn =
 	  $node_primary->safe_psql('postgres', "SELECT $LSN_NUMERIC");
 	my $late_stats_before = get_wait_stats($node_replica);
+	my $late_deadline_s = 30;
+	my $late_deadline_ms = $late_deadline_s * 1000;
 	my $late_waiter =
 	  $node_replica->background_psql('postgres', on_error_stop => 0);
 	my $late_pid = $late_waiter->query_safe('SELECT pg_backend_pid()');
-	$late_waiter->query_until(qr//, qq(
-		SET polar_proxy_wait_timeout_ms = 1000;
+	$late_waiter->query_until(
+		qr//, qq(
+		SET polar_proxy_wait_timeout_ms = $late_deadline_ms;
 		SET polar_proxy_wait_max_delay_us = 10000;
 		SET polar_consistency_mode = 'strict';
 		SET polar_xact_split_wait_lsn = '$late_lsn';
 		SELECT 'late_rows=' || count(*) FROM t;
 	));
-	ok($node_replica->poll_query_until('postgres',
-		"SELECT wait_event = 'PolarProxyLsnWait' FROM pg_stat_activity WHERE pid = $late_pid"),
+	ok( $node_replica->poll_query_until(
+			'postgres',
+			"SELECT wait_event = 'PolarProxyLsnWait' FROM pg_stat_activity WHERE pid = $late_pid",
+			't',
+			$late_deadline_s / 2),
 		'late replay: backend enters wait loop');
 	# Let the loop settle into its long polling sleeps before stopping
 	# the backend, so the stop lands inside a sleep and the resumed
@@ -428,19 +420,24 @@ SKIP:
 	Time::HiRes::sleep(0.1);
 	is(kill('STOP', $late_pid), 1, 'late replay: stop waiting backend');
 	$stopped_waiter_pid = $late_pid;
-	Time::HiRes::sleep(1.1);
+	Time::HiRes::sleep($late_deadline_s + 5);
 	$node_replica->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
 	$node_primary->wait_for_catchup($node_replica);
-	is(kill('CONT', $late_pid), 1, 'late replay: resume after target and deadline');
+	is(kill('CONT', $late_pid),
+		1, 'late replay: resume after target and deadline');
 	undef $stopped_waiter_pid;
-	ok(pump_until($late_waiter->{run}, $late_waiter->{timeout},
-		\$late_waiter->{stdout}, qr/late_rows=1003/),
+	ok( pump_until(
+			$late_waiter->{run}, $late_waiter->{timeout},
+			\$late_waiter->{stdout}, qr/late_rows=1003/),
 		'late replay: reached target takes precedence over the deadline');
-	unlike($late_waiter->{stderr}, qr/polar_proxy_lsn_wait_timeout/,
+	unlike(
+		$late_waiter->{stderr},
+		qr/polar_proxy_lsn_wait_timeout/,
 		'late replay: no timeout once the target was reached');
 	my $late_stats_after = get_wait_stats($node_replica);
-	is($late_stats_after->{completed_after_wait_total}
-	  - $late_stats_before->{completed_after_wait_total}, 1,
+	is( $late_stats_after->{completed_after_wait_total} -
+		  $late_stats_before->{completed_after_wait_total},
+		1,
 		'late replay: late success counted as completed');
 	$late_waiter->quit();
 }
@@ -473,9 +470,14 @@ my $rc_big = $node_replica->psql(
 	on_error_die => 0);
 
 isnt($rc_big, 0, 'large timeout: query aborts (unreachable target)');
-like($stderr, qr/statement timeout/,
-	'large timeout: deadline waited for the real timeout, not an overflow ERROR');
-unlike($stderr, qr/polar_proxy_lsn_wait_timeout/,
+like(
+	$stderr,
+	qr/statement timeout/,
+	'large timeout: deadline waited for the real timeout, not an overflow ERROR'
+);
+unlike(
+	$stderr,
+	qr/polar_proxy_lsn_wait_timeout/,
 	'large timeout: no spurious LSN-wait-timeout ERROR from int32 overflow');
 
 $node_primary->stop;

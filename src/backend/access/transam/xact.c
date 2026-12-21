@@ -1586,6 +1586,9 @@ RecordTransactionCommit(void)
 	if (wrote_xlog && markXidCommitted)
 		SyncRepWaitForLSN(XactLastRecEnd, true, false);
 
+	if (markXidCommitted)
+		polar_advance_global_data_lsn(XactLastRecEnd);
+
 	/*
 	 * POLAR: If polar csn enabled. Firstly, we should wait for synchronous
 	 * replication before update committed csn. Without this, the changes made
@@ -6260,6 +6263,13 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 	if (polar_should_wait_ddl)
 		polar_latest_end_lsn = polar_calc_latest_end_lsn(xid, parsed->nsubxacts, parsed->subxacts);
 
+	/*
+	 * Publish the commit's replay target before making it visible through
+	 * pg_xact, CSN or ProcArray.  A snapshot can observe this commit before
+	 * the recovery loop advances lastReplayedEndRecPtr.
+	 */
+	polar_advance_global_data_lsn(lsn);
+
 	if (standbyState == STANDBY_DISABLED)
 	{
 		/*
@@ -6386,6 +6396,12 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
 	 */
 	if (XactCompletionApplyFeedback(parsed->xinfo))
 		XLogRequestWalReceiverReply();
+
+	/*
+	 * Test-only hook: the commit is fully visible now, while the recovery
+	 * loop has not advanced lastReplayedEndRecPtr past this record yet.
+	 */
+	INJECTION_POINT("polar-xact-redo-commit-visible");
 }
 
 /*

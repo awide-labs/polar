@@ -150,6 +150,7 @@ typedef enum ScheduleSource
 	BACKEND_ATTACHED,
 	CLIENT_TERMINATING,
 	SENDFD_DONE,
+	BACKEND_ANSWERED,			/* the backend read all and owes no answer */
 } ScheduleSource;
 
 typedef struct PostmasterChannel
@@ -192,6 +193,7 @@ typedef struct ClientChannel
 	PolarSessionContext *session;
 	bool		is_disconnected;	/* connection is lost */
 	bool		is_idle;		/* no activity on this channel */
+	bool		is_logged_in;	/* the login is over: the main loop runs */
 	bool		is_backend_error;
 	bool		is_terminating;
 	bool		is_signal_terminating;	/* SIGTERM ended the session; the
@@ -202,6 +204,8 @@ typedef struct ClientChannel
 									 * again */
 	bool		is_backend_closed;	/* epilogue: the backend answered our
 									 * Terminate with 'X' */
+	bool		is_copy_fail_sent;	/* epilogue: our CopyFail is queued for
+									 * the backend */
 	bool		is_wait_send_to_postmaster; /* this conn is returned back to
 											 * postmaster. waiting send. */
 
@@ -239,12 +243,18 @@ typedef struct BackendChannel
 	PGPROC	   *backend_proc;
 	int			backend_pid;
 	bool		is_gone;		/* backend_proc went to another process */
+	bool		is_killed;		/* sent SIGTERM for its client's session */
 	bool		is_private;		/* Backend is bound to 1 session and serves
 								 * only that session. */
 	bool		backend_is_ready;	/* ready for query */
 	bool		is_disconnected;	/* connection is lost */
 	bool		is_idle;		/* no activity on this channel */
 	bool		is_startup_failed;
+
+	uint32		ready_base;		/* number of the backend's last ReadyForQuery */
+	uint32		read_base;		/* number of messages the backend had read */
+	uint32		ready_parsed;	/* number of ReadyForQuery messages parsed
+								 * since backend_proc_take_base() */
 
 	/*
 	 * We need to save startup packet response to be able to send it to new
@@ -288,6 +298,8 @@ typedef struct PolarDispatcher
 											 * worker timeout expration */
 	TimestampTz last_wait_timeout_check;	/* Time of last check for wait
 											 * session timeout expration */
+	TimestampTz last_answered_check;	/* Time of last
+										 * free_answered_backends() */
 } PolarDispatcher;
 
 /*

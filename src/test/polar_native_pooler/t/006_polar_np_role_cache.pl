@@ -231,7 +231,8 @@ foreach my $i (1 .. $sessions)
 	$reused++ if @lines && $lines[-1] eq $pooled_pid;
 }
 
-is($reused, $sessions, "all $sessions clients were served by the same backend");
+is($reused, $sessions,
+	"all $sessions clients were served by the same backend");
 is($node->safe_psql('postgres', 'SELECT 1'),
 	'1', 'the pooled backend survived them');
 

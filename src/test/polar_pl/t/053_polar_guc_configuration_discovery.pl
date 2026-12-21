@@ -83,8 +83,7 @@ my @exposed = (
 	'polar_wal_buffer_reserved_old_pages',
 	'polar_wal_buffer_reserved_old_pages_ratio',
 	'polar_write_logindex_active_table_delay',
-	'polar_zero_extend_method'
-);
+	'polar_zero_extend_method');
 
 # Polar GUCs that deliberately stay hidden, as fixed sets derived from
 # guc_tables.c.  GUC_NO_SHOW_ALL hides a GUC from pg_settings/SHOW ALL;
@@ -94,11 +93,8 @@ my @exposed = (
 # recovery overrides, crash-handling overrides, internal preloads, session
 # state, read-only metadata, maintenance actions, and an inactive setting.
 my @hidden_from_pg_settings = (
-	'polar_instance_spec_cpu',
-	'polar_instance_spec_mem',
-	'polar_query_delay_us',
-	'polar_startup_replay_delay_size'
-);
+	'polar_instance_spec_cpu', 'polar_instance_spec_mem',
+	'polar_query_delay_us', 'polar_startup_replay_delay_size');
 
 my @hidden_from_describe_config = (
 	@hidden_from_pg_settings,
@@ -121,8 +117,7 @@ my @hidden_from_describe_config = (
 	'polar_version',
 	'polar_virtual_pid',
 	'polar_xact_split_wait_lsn',
-	'polar_xact_split_xids'
-);
+	'polar_xact_split_xids');
 
 my $node_primary = PostgreSQL::Test::Cluster->new('primary');
 $node_primary->polar_init_primary;
@@ -153,12 +148,13 @@ for my $name (@exposed)
 }
 
 my %hidden_pgs = map { $_ => 1 } @hidden_from_pg_settings;
-my %hidden_dc  = map { $_ => 1 } @hidden_from_describe_config;
-ok(!grep($hidden_pgs{$_} || $hidden_dc{$_}, @exposed),
+my %hidden_dc = map { $_ => 1 } @hidden_from_describe_config;
+ok( !grep($hidden_pgs{$_} || $hidden_dc{$_}, @exposed),
 	'exposed GUCs do not overlap the hidden sets');
 
 # None of the exposed GUCs may carry GUC_NOT_IN_SAMPLE.
-my $not_in_sample = $node_primary->safe_psql('postgres', qq{
+my $not_in_sample = $node_primary->safe_psql(
+	'postgres', qq{
 	SELECT string_agg(name, ',') FROM unnest(ARRAY[$all_names]) AS g(name)
 	WHERE 'NOT_IN_SAMPLE' = ANY (pg_settings_get_flags(g.name));
   });
@@ -168,21 +164,22 @@ is($not_in_sample, '', "no exposed GUC carries GUC_NOT_IN_SAMPLE");
 # settings such as polar_suppress_preload_error.  Every exposed GUC must be
 # visible in pg_settings, which also excludes GUC_NO_SHOW_ALL settings.
 my $visible_count = $node_primary->safe_psql('postgres',
-	"SELECT count(*) FROM pg_settings WHERE name = ANY (ARRAY[$all_names]);"
-);
-is($visible_count, scalar @exposed,
+	"SELECT count(*) FROM pg_settings WHERE name = ANY (ARRAY[$all_names]);");
+is( $visible_count,
+	scalar @exposed,
 	"all exposed GUCs are visible in pg_settings");
 
 # 1. All polar GUCs shown by pg_settings, compared against the fixed set of
 # GUCs hidden from pg_settings: none of them may leak.
 my @polar_in_pg_settings =
-  split /\n/, $node_primary->safe_psql('postgres',
+  split /\n/,
+  $node_primary->safe_psql('postgres',
 	"SELECT name FROM pg_settings WHERE name LIKE 'polar\\_%' ORDER BY 1");
 my %in_pg_settings = map { $_ => 1 } @polar_in_pg_settings;
 my @pgs_leaks = sort grep { $hidden_pgs{$_} } @polar_in_pg_settings;
-is(join(',', @pgs_leaks), '',
-	'pg_settings shows no polar GUC from the fixed hidden set');
-ok(!grep(!$in_pg_settings{$_}, @exposed),
+is(join(',', @pgs_leaks),
+	'', 'pg_settings shows no polar GUC from the fixed hidden set');
+ok( !grep(!$in_pg_settings{$_}, @exposed),
 	'pg_settings shows every exposed polar GUC');
 
 # 2. All polar GUCs listed by --describe-config, compared against the fixed
@@ -190,8 +187,8 @@ ok(!grep(!$in_pg_settings{$_}, @exposed),
 my @polar_in_describe = grep { /^polar_/ } keys %listed;
 my %in_describe = map { $_ => 1 } @polar_in_describe;
 my @dc_leaks = sort grep { $hidden_dc{$_} } @polar_in_describe;
-is(join(',', @dc_leaks), '',
-	'--describe-config lists no polar GUC from the fixed hidden set');
+is(join(',', @dc_leaks),
+	'', '--describe-config lists no polar GUC from the fixed hidden set');
 ok(!grep(!$in_describe{$_}, @exposed),
 	'--describe-config lists every exposed polar GUC');
 

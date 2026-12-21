@@ -27,22 +27,33 @@ use threads;
 
 # Count only the audit log: a statement slower than log_min_duration_statement
 # is logged once more, with its text, to the slow log.
-sub wait_for_log_count {
+sub wait_for_log_count
+{
 	my ($log_dir, $pattern, $expected_count) = @_;
-	for (my $i = 0; $i < 30; $i++) {
-		my $result = int(qx{/bin/bash -c 'grep -wrn --include="*_audit.log" "$pattern" $log_dir 2>/dev/null | wc -l'});
+	for (my $i = 0; $i < 30; $i++)
+	{
+		my $result = int(
+			qx{/bin/bash -c 'grep -wrn --include="*_audit.log" "$pattern" $log_dir 2>/dev/null | wc -l'}
+		);
 		return $result if $result == $expected_count;
 		sleep(1);
 	}
-	return int(qx{/bin/bash -c 'grep -wrn --include="*_audit.log" "$pattern" $log_dir 2>/dev/null | wc -l'});
+	return
+	  int(
+		qx{/bin/bash -c 'grep -wrn --include="*_audit.log" "$pattern" $log_dir 2>/dev/null | wc -l'}
+	  );
 }
 
 my $node_primary = PostgreSQL::Test::Cluster->new('primary');
 $node_primary->init(allows_streaming => 1);
 
+# allows_streaming sets max_connections = 10. pgbench -c10 below also opens
+# a setup connection whose backend may not have exited yet when the ten
+# clients connect.
 $node_primary->append_conf(
 	'postgresql.conf', q[
 		logging_collector = on
+		max_connections = 20
 		log_statement = 'all'
         log_min_duration_statement = '1000'
         polar_enable_syslog_pipe_buffer = True

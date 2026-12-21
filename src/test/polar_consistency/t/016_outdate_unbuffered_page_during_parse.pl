@@ -109,8 +109,7 @@ is($result, 'old',
 	'fault-in read during the window sees the pre-update value');
 
 $result = $node_replica->safe_psql($db,
-	"select wait_until_triggered_fault('polar_in_flight_buffer_arm', 1);"
-);
+	"select wait_until_triggered_fault('polar_in_flight_buffer_arm', 1);");
 print "confirmed in-flight arm fired on the fault-in: $result\n";
 
 $result = $node_replica->safe_psql($db,

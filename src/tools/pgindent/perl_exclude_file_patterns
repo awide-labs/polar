@@ -1,2 +1,16 @@
 # ignore some Perl scripts like extensions
 external/pg_hint_plan/
+#
+# These files are not formatted at postgres 17_STABLE
+contrib/pg_visibility/t/001_concurrent_transaction.pl
+src/bin/pg_waldump/t/001_basic.pl
+src/test/recovery/t/031_recovery_conflict.pl
+src/test/perl/PostgreSQL/Test/AdjustUpgrade.pm
+#
+# This file is not formatted at postgres 17_STABLE, but it's
+# paritally formatted by f7b69680c1b45d3f8f3b3d8355ba8b5aaa380af9(polar merge with pg 17)
+src/test/ssl/t/001_ssltests.pl
+#
+# This file is not formatted at postgres 17_STABLE, but it's
+# paritally formatted by 016d73f26a629919ad0b9e39fbb7da7f24286e38 (polar indent fixes)
+src/test/subscription/t/013_partition.pl

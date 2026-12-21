@@ -162,6 +162,7 @@ static void read_post_opts(void);
 static WaitPMResult wait_for_postmaster_start(pid_t pm_pid, bool do_checkpoint);
 static bool wait_for_postmaster_stop(void);
 static bool wait_for_postmaster_promote(bool read_local_control);
+static bool postmaster_pidfile_is_ready(void);
 static bool postmaster_is_alive(pid_t pid);
 
 #if defined(HAVE_GETRLIMIT)
@@ -749,6 +750,25 @@ wait_for_postmaster_stop(void)
 
 
 /*
+ * True when postmaster.pid reports PM_STATUS_READY: the postmaster is
+ * accepting connections again, so a client can run transactions.
+ */
+static bool
+postmaster_pidfile_is_ready(void)
+{
+	char	  **optlines;
+	int			numlines;
+	bool		ready = false;
+
+	optlines = readfile(pid_file, &numlines);
+	if (optlines != NULL && numlines >= LOCK_FILE_LINE_PM_STATUS &&
+		strcmp(optlines[LOCK_FILE_LINE_PM_STATUS - 1], PM_STATUS_READY) == 0)
+		ready = true;
+	free_readfile(optlines);
+	return ready;
+}
+
+/*
  * Wait for the postmaster to promote.
  *
  * Returns true on success, else false.
@@ -773,7 +793,7 @@ wait_for_postmaster_promote(bool read_local_control)
 			state = get_local_control_dbstate();
 		else
 			state = get_control_dbstate();
-		if (state == DB_IN_PRODUCTION)
+		if (state == DB_IN_PRODUCTION && postmaster_pidfile_is_ready())
 			return true;		/* successful promotion */
 
 		/*

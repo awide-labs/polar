@@ -426,7 +426,7 @@ prealloc_wal_files(void)
 		return;					/* unlocked check says no */
 
 	XLByteToPrevSeg(insert_ptr, _log_seg_no, wal_segment_size);
-	while (count < prealloc_wal_file_num)
+	while (count < prealloc_wal_file_num && !got_sigterm)
 	{
 		_log_seg_no++;
 		count++;

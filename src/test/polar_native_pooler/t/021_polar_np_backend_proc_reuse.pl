@@ -163,7 +163,7 @@ is( $np->wait_for_in_session($watch, $backends, $before - 1),
 }
 
 close($_) foreach $sock, $sock2;
-$_->quit foreach $watch, $ord, $ord2;
+$_->quit  foreach $watch, $ord, $ord2;
 
 is($node->safe_psql('postgres', 'SELECT 1'), '1', 'node is still up');
 $np->assert_clean_log;

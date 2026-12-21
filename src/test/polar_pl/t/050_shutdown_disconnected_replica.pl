@@ -42,8 +42,9 @@
 #	                 slots end up inactive with stale (different) apply
 #	                 LSNs; the fix must drop both.
 #	    - Variant 4: paused walreceiver instead of a stopped replica. The
-#	                 replica process is alive but its walreceiver has been
-#	                 SIGSTOPped, so its apply_lsn is frozen and the slot
+#	                 replica process is alive but its startup process and
+#	                 walreceiver have been SIGSTOPped, so replay and its
+#	                 apply_lsn are frozen and the slot
 #	                 becomes inactive only when the primary's walsender
 #	                 hits wal_sender_timeout during shutdown. Once the
 #	                 primary is down, a SELECT on the replica must read
@@ -80,7 +81,7 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 use Time::HiRes qw(time usleep);
-use POSIX ();
+use POSIX       ();
 
 my $regress_db = 'postgres';
 
@@ -96,6 +97,7 @@ $ENV{PGCTLTIMEOUT} = $shutdown_timeout;
 # END block runs pg_checksums against a still-running data dir and
 # BAIL_OUTs.
 my @primaries_for_cleanup;
+
 END
 {
 	for my $p (@primaries_for_cleanup)
@@ -200,8 +202,7 @@ sub wait_for_apply_feedback
 {
 	my ($primary, $tag) = @_;
 
-	my $ok = $primary->poll_query_until(
-		$regress_db,
+	my $ok = $primary->poll_query_until($regress_db,
 		qq[SELECT polar_oldest_apply_lsn() <> '0/0'::pg_lsn]);
 	ok($ok, "[$tag] replica feedback recorded a valid oldest_apply_lsn");
 	return $primary->safe_psql($regress_db,
@@ -217,7 +218,8 @@ sub produce_future_pages
 {
 	my ($primary) = @_;
 
-	$primary->safe_psql($regress_db,
+	$primary->safe_psql(
+		$regress_db,
 		q[INSERT INTO t SELECT g, repeat('y', 100)
 		  FROM generate_series(1, 1000) g]);
 	$primary->safe_psql($regress_db,
@@ -237,7 +239,8 @@ sub shutdown_primary_ok
 		$tag, $mode, $stop_ok ? 'success' : 'failure', $elapsed);
 
 	ok($stop_ok,
-		"[$tag] primary completed $mode shutdown checkpoint with disconnected replica slot")
+		"[$tag] primary completed $mode shutdown checkpoint with disconnected replica slot"
+	  )
 	  or do
 	{
 		diag(
@@ -247,8 +250,9 @@ sub shutdown_primary_ok
 		return $elapsed;
 	};
 
-	ok($elapsed < $shutdown_timeout,
-		sprintf("[%s] %s shutdown finished within %ds (took %.2fs)",
+	ok( $elapsed < $shutdown_timeout,
+		sprintf(
+			"[%s] %s shutdown finished within %ds (took %.2fs)",
 			$tag, $mode, $shutdown_timeout, $elapsed));
 	return $elapsed;
 }
@@ -275,20 +279,24 @@ sub assert_no_checkpoint_blocked
 		"[$tag] no \"Checkpoint blocked\" warning emitted during shutdown");
 }
 
-# v5-specific companion to assert_no_checkpoint_blocked. Variant 5
-# deliberately keeps the slot ACTIVE until the shutdown flush-wait loop is
-# already spinning, then kills the walsender mid-loop. So, unlike v1-v4,
-# the loop may log "Checkpoint blocked. ... oldest apply lsn = L_seed"
-# (non-zero) before our SIGTERM lands -- it warns only while
-# consistent_lsn > oldest_apply_lsn -- so assert_no_checkpoint_blocked
-# (which flags any such warning) does not apply to this variant.
+# Companion to assert_no_checkpoint_blocked for variants 4 and 5, which
+# keep the slot ACTIVE into the shutdown checkpoint until the walsender
+# exits (v4: wal_sender_timeout, v5: our SIGTERM mid-loop). So, unlike
+# v1-v3, the flush-wait loop may log "Checkpoint blocked. ... oldest
+# apply lsn = L_seed" (non-zero) before the walsender exits -- it warns
+# only while consistent_lsn > oldest_apply_lsn -- so
+# assert_no_checkpoint_blocked (which flags any such warning) does not
+# apply to these variants.
 #
 # The release is read from the line the shutdown checkpoint logs when its
 # recompute releases oldest_apply_lsn to 0/0. Only the log past
 # $log_offset is scanned, so nothing from before the shutdown counts.
+# $walsender_exit is the message the walsender logs as it exits.
 sub assert_checkpoint_apply_lsn_released
 {
-	my ($primary, $tag, $log_offset, $walsender_pid, $apply_lsn_seed) = @_;
+	my ($primary, $tag, $log_offset, $walsender_pid, $walsender_exit,
+		$apply_lsn_seed)
+	  = @_;
 
 	defined $log_offset or die "[$tag] log offset is required";
 
@@ -297,9 +305,8 @@ sub assert_checkpoint_apply_lsn_released
 
 	my $exit_pos;
 	$exit_pos = $-[0]
-	  if $logtext =~
-	  /\[$walsender_pid\] [^\n]*FATAL:  terminating connection due to administrator command/;
-	ok(defined $exit_pos, "[$tag] walsender exited on our SIGTERM");
+	  if $logtext =~ /\[$walsender_pid\] [^\n]*\Q$walsender_exit\E/;
+	ok(defined $exit_pos, "[$tag] walsender exited: $walsender_exit");
 
 	# Log position and released value of every release.
 	my @releases;
@@ -330,7 +337,8 @@ sub seed_and_record_apply_lsn
 {
 	my ($primary, $replica, $tag) = @_;
 
-	$primary->safe_psql($regress_db,
+	$primary->safe_psql(
+		$regress_db,
 		q[INSERT INTO t SELECT g, repeat('x', 100)
 		  FROM generate_series(1, 1000) g]);
 	my $insert_lsn = $primary->lsn('insert');
@@ -348,7 +356,9 @@ sub seed_and_record_apply_lsn
 # parts share the same cluster setup, so running them as one subtest
 # avoids one full initdb/start/shutdown cycle.
 # -----------------------------------------------------------------------------
-subtest 'fast shutdown with one disconnected replica, then restart and re-sync' => sub {
+subtest
+  'fast shutdown with one disconnected replica, then restart and re-sync' =>
+  sub {
 	my $tag = 'v1_fast_then_resync';
 	my $primary = new_primary("${tag}_primary");
 	my $replica = new_replica("${tag}_replica", $primary);
@@ -356,13 +366,13 @@ subtest 'fast shutdown with one disconnected replica, then restart and re-sync' 
 	$primary->start;
 	$primary->polar_create_slot($replica->name);
 	$primary->safe_psql($regress_db, 'CREATE EXTENSION polar_monitor;');
-	$primary->safe_psql($regress_db,
-		'CREATE TABLE t (id int, payload text)');
+	$primary->safe_psql($regress_db, 'CREATE TABLE t (id int, payload text)');
 	$replica->start;
 
 	my $oldest_apply_before_stop =
 	  seed_and_record_apply_lsn($primary, $replica, $tag);
-	note "[$tag] oldest_apply_lsn before replica stop: $oldest_apply_before_stop";
+	note
+	  "[$tag] oldest_apply_lsn before replica stop: $oldest_apply_before_stop";
 
 	$replica->stop;
 
@@ -375,8 +385,8 @@ subtest 'fast shutdown with one disconnected replica, then restart and re-sync' 
 
 	produce_future_pages($primary);
 
-	my $insert_lsn_after = $primary->safe_psql($regress_db,
-		q[SELECT pg_current_wal_insert_lsn()]);
+	my $insert_lsn_after =
+	  $primary->safe_psql($regress_db, q[SELECT pg_current_wal_insert_lsn()]);
 	my $gap_ok = $primary->safe_psql(
 		$regress_db,
 		qq[SELECT '$insert_lsn_after'::pg_lsn
@@ -385,8 +395,8 @@ subtest 'fast shutdown with one disconnected replica, then restart and re-sync' 
 		"[$tag] wal insert_lsn advanced past the frozen apply_lsn (dirty future-page gap exists)"
 	);
 
-	my $primary_count_before_shutdown = $primary->safe_psql($regress_db,
-		q[SELECT count(*) FROM t]);
+	my $primary_count_before_shutdown =
+	  $primary->safe_psql($regress_db, q[SELECT count(*) FROM t]);
 
 	shutdown_primary_ok($primary, 'fast', $tag);
 	assert_no_checkpoint_blocked($primary, $tag);
@@ -400,12 +410,13 @@ subtest 'fast shutdown with one disconnected replica, then restart and re-sync' 
 	my $resync_lsn = $primary->lsn('insert');
 	$primary->wait_for_catchup($replica->name, 'replay', $resync_lsn);
 
-	my $primary_count_after_restart = $primary->safe_psql($regress_db,
-		q[SELECT count(*) FROM t]);
-	my $replica_count_after_restart = $replica->safe_psql($regress_db,
-		q[SELECT count(*) FROM t]);
+	my $primary_count_after_restart =
+	  $primary->safe_psql($regress_db, q[SELECT count(*) FROM t]);
+	my $replica_count_after_restart =
+	  $replica->safe_psql($regress_db, q[SELECT count(*) FROM t]);
 
-	is($primary_count_after_restart, $primary_count_before_shutdown,
+	is( $primary_count_after_restart,
+		$primary_count_before_shutdown,
 		"[$tag] primary preserved row count across restart");
 	is($replica_count_after_restart, $primary_count_after_restart,
 		"[$tag] replica re-synced to primary's row count");
@@ -413,7 +424,7 @@ subtest 'fast shutdown with one disconnected replica, then restart and re-sync' 
 	# Clean shutdown for this scenario.
 	$replica->stop;
 	$primary->stop;
-};
+  };
 
 # -----------------------------------------------------------------------------
 # Variant 2: single replica, smart shutdown
@@ -426,8 +437,7 @@ subtest 'smart shutdown with one disconnected replica' => sub {
 	$primary->start;
 	$primary->polar_create_slot($replica->name);
 	$primary->safe_psql($regress_db, 'CREATE EXTENSION polar_monitor;');
-	$primary->safe_psql($regress_db,
-		'CREATE TABLE t (id int, payload text)');
+	$primary->safe_psql($regress_db, 'CREATE TABLE t (id int, payload text)');
 	$replica->start;
 
 	seed_and_record_apply_lsn($primary, $replica, $tag);
@@ -449,7 +459,8 @@ subtest 'smart shutdown with one disconnected replica' => sub {
 # both slots are inactive but with *different* frozen apply_lsns; the
 # fix must drop both.
 # -----------------------------------------------------------------------------
-subtest 'fast shutdown with two replicas, mixed pre/post-shutdown stops' => sub {
+subtest 'fast shutdown with two replicas, mixed pre/post-shutdown stops' =>
+  sub {
 	my $tag = 'v3_two';
 	my $primary = new_primary("${tag}_primary");
 	my $replica_a = new_replica("${tag}_replica_a", $primary);
@@ -459,14 +470,14 @@ subtest 'fast shutdown with two replicas, mixed pre/post-shutdown stops' => sub 
 	$primary->polar_create_slot($replica_a->name);
 	$primary->polar_create_slot($replica_b->name);
 	$primary->safe_psql($regress_db, 'CREATE EXTENSION polar_monitor;');
-	$primary->safe_psql($regress_db,
-		'CREATE TABLE t (id int, payload text)');
+	$primary->safe_psql($regress_db, 'CREATE TABLE t (id int, payload text)');
 	$replica_a->start;
 	$replica_b->start;
 
 	# Seed traffic and wait for *both* replicas to feed their apply_lsn
 	# back to the primary.
-	$primary->safe_psql($regress_db,
+	$primary->safe_psql(
+		$regress_db,
 		q[INSERT INTO t SELECT g, repeat('x', 100)
 		  FROM generate_series(1, 1000) g]);
 	my $seed_lsn = $primary->lsn('insert');
@@ -488,7 +499,8 @@ subtest 'fast shutdown with two replicas, mixed pre/post-shutdown stops' => sub 
 	# Drive the primary forward so replica B's apply_lsn advances past
 	# A's frozen value -- now we have two slots with *different* frozen
 	# apply_lsns ahead of us once B's walsender also exits.
-	$primary->safe_psql($regress_db,
+	$primary->safe_psql(
+		$regress_db,
 		q[INSERT INTO t SELECT g, repeat('w', 100)
 		  FROM generate_series(2001, 3000) g]);
 	my $mid_lsn = $primary->lsn('insert');
@@ -505,12 +517,12 @@ subtest 'fast shutdown with two replicas, mixed pre/post-shutdown stops' => sub 
 
 	# Stop the still-running replica B for a clean slate.
 	$replica_b->stop('immediate', fail_ok => 1);
-};
+  };
 
 # -----------------------------------------------------------------------------
-# Variant 4: replica process is alive but its walreceiver is SIGSTOPped
-# (`stop_child('walreceiver')`), not the whole replica. The slot only
-# becomes inactive when the primary's walsender gives up on the frozen
+# Variant 4: replica process is alive but its startup process and
+# walreceiver are SIGSTOPped (`stop_child`), not the whole replica. The
+# slot only becomes inactive when the primary's walsender gives up on the frozen
 # receiver; once it does, the fix lets the shutdown checkpoint flush
 # future pages to shared storage without producing fullpage entries.
 # After the primary is down we deliberately read those future pages
@@ -518,7 +530,9 @@ subtest 'fast shutdown with two replicas, mixed pre/post-shutdown stops' => sub 
 # data; it is expected to FATAL with "Read a future page due to
 # timeout" once polar_wait_old_version_page_timeout elapses.
 # -----------------------------------------------------------------------------
-subtest 'paused walreceiver: replica refuses to serve future pages after primary shutdown' => sub {
+subtest
+  'paused walreceiver: replica refuses to serve future pages after primary shutdown'
+  => sub {
 	my $tag = 'v4_paused';
 	my $primary = new_primary("${tag}_primary");
 	my $replica = new_replica("${tag}_replica", $primary);
@@ -544,11 +558,17 @@ subtest 'paused walreceiver: replica refuses to serve future pages after primary
 	$primary->start;
 	$primary->polar_create_slot($replica->name);
 	$primary->safe_psql($regress_db, 'CREATE EXTENSION polar_monitor;');
-	$primary->safe_psql($regress_db,
-		'CREATE TABLE t (id int, payload text)');
+	$primary->safe_psql($regress_db, 'CREATE TABLE t (id int, payload text)');
 	$replica->start;
 
 	seed_and_record_apply_lsn($primary, $replica, $tag);
+
+	# Freeze replay first. Pausing the walreceiver alone does not: until
+	# the startup process switches its WAL source from file to the
+	# walreceiver's queue it reads WAL straight from shared storage, and
+	# it would then replay the future pages (and even the primary's
+	# shutdown checkpoint) and serve them without error.
+	$replica->stop_child('startup');
 
 	# Pause the replica's walreceiver. The replica process keeps
 	# running and the slot stays active_pid != 0 (walsender is alive)
@@ -563,14 +583,31 @@ subtest 'paused walreceiver: replica refuses to serve future pages after primary
 	is($slot_active_now, 't',
 		"[$tag] slot remains active while walreceiver is only paused");
 
+	# No feedback arrives any more, so this is the value the slot pins
+	# on oldest_apply_lsn until the walsender exits.
+	my $apply_lsn_frozen =
+	  $primary->safe_psql($regress_db, q[SELECT polar_oldest_apply_lsn()]);
+	my $walsender_pid = $primary->safe_psql(
+		$regress_db,
+		qq[SELECT pid FROM pg_stat_replication
+		   WHERE application_name = '${\ $replica->name }']);
+	isnt($walsender_pid, '',
+		"[$tag] located primary walsender pid=$walsender_pid");
+
 	produce_future_pages($primary);
 
 	# Fast shutdown. With a paused walreceiver the walsender blocks on
 	# send, hits wal_sender_timeout, then exits -- only THEN does the
 	# slot become inactive and only then can the fix's skip_inactive
 	# branch kick in. Shutdown still completes well within our budget.
+	# Until then the flush-wait loop may log "Checkpoint blocked" with
+	# the frozen apply lsn, as in v5.
+	my $log_offset = -s $primary->logfile;
 	shutdown_primary_ok($primary, 'fast', $tag);
-	assert_no_checkpoint_blocked($primary, $tag);
+	assert_checkpoint_apply_lsn_released($primary, $tag, $log_offset,
+		$walsender_pid,
+		'LOG:  terminating walsender process due to replication timeout',
+		$apply_lsn_frozen);
 
 	# Primary is down; replica is still up with a frozen apply_lsn and
 	# pages on shared storage whose LSN is past it. A heap scan must
@@ -582,7 +619,7 @@ subtest 'paused walreceiver: replica refuses to serve future pages after primary
 	# variant is polar_wait_old_version_page_timeout (set to 2000 ms
 	# above), which is what actually causes the FATAL we assert on.
 	my $psql_safeguard = 30;
-	my $timed_out      = 0;
+	my $timed_out = 0;
 	my ($stdout, $stderr) = ('', '');
 	my $ret = $replica->psql(
 		$regress_db,
@@ -593,23 +630,25 @@ subtest 'paused walreceiver: replica refuses to serve future pages after primary
 		timed_out => \$timed_out);
 
 	ok(!$timed_out,
-		"[$tag] SELECT on replica did not hang "
+			"[$tag] SELECT on replica did not hang "
 		  . "(psql IPC safeguard ${psql_safeguard}s not tripped; "
 		  . "real bound is polar_wait_old_version_page_timeout = 2000ms)");
 	isnt($ret, 0,
-		"[$tag] SELECT on replica fails after primary shutdown with paused walreceiver");
+		"[$tag] SELECT on replica fails after primary shutdown with paused walreceiver"
+	);
 	like(
 		$stderr,
 		qr/Read a future page due to timeout/,
 		"[$tag] replica reported \"Read a future page due to timeout\" -- no silent wrong data"
 	);
 
-	# Resume the walreceiver so the replica can be torn down cleanly.
-	# The primary is gone so the walreceiver will just fail to
+	# Resume the walreceiver and startup so the replica can be torn down
+	# cleanly. The primary is gone so the walreceiver will just fail to
 	# reconnect, but the replica postmaster will then exit normally.
 	$replica->resume_child('walreceiver');
+	$replica->resume_child('startup');
 	$replica->stop('immediate', fail_ok => 1);
-};
+  };
 
 # -----------------------------------------------------------------------------
 # Variant 5: residual race -- walsender still ACTIVE at the initial
@@ -657,12 +696,10 @@ subtest 'walsender exits mid-checkpoint exposes residual race' => sub {
 	$primary->polar_create_slot($replica->name);
 	$primary->safe_psql($regress_db, 'CREATE EXTENSION polar_monitor;');
 	$primary->safe_psql($regress_db, 'CREATE EXTENSION faultinjector;');
-	$primary->safe_psql($regress_db,
-		'CREATE TABLE t (id int, payload text)');
+	$primary->safe_psql($regress_db, 'CREATE TABLE t (id int, payload text)');
 	$replica->start;
 
-	my $apply_lsn_seed =
-	  seed_and_record_apply_lsn($primary, $replica, $tag);
+	my $apply_lsn_seed = seed_and_record_apply_lsn($primary, $replica, $tag);
 	note "[$tag] frozen apply_lsn baseline: $apply_lsn_seed";
 
 	# Freeze replay by SIGSTOPping the replica's startup process
@@ -704,8 +741,8 @@ subtest 'walsender exits mid-checkpoint exposes residual race' => sub {
 	# stay at the seed baseline. We use polar_oldest_apply_lsn()
 	# (the value polar_compute_and_set_replica_lsn maintains) since
 	# that is exactly what polar_flush_buffer_for_shutdown reads.
-	my $apply_lsn_now = $primary->safe_psql(
-		$regress_db, q[SELECT polar_oldest_apply_lsn()]);
+	my $apply_lsn_now =
+	  $primary->safe_psql($regress_db, q[SELECT polar_oldest_apply_lsn()]);
 	is($apply_lsn_now, $apply_lsn_seed,
 		"[$tag] slot's apply_lsn is frozen at L_seed=$apply_lsn_seed (startup paused)"
 	);
@@ -762,10 +799,12 @@ subtest 'walsender exits mid-checkpoint exposes residual race' => sub {
 	# The shutdown checkpoint enters polar_flush_buffer_for_shutdown while
 	# the slot is still ACTIVE, so its flush-wait loop may log non-zero
 	# "Checkpoint blocked ... oldest apply lsn = L_seed" warnings before our
-	# SIGTERM lands -- expected for v5, unlike v1-v4.
+	# SIGTERM lands -- expected for v4 and v5, unlike v1-v3.
 	shutdown_primary_ok($primary, 'fast', $tag);
 	assert_checkpoint_apply_lsn_released($primary, $tag, $log_offset,
-		$walsender_pid, $apply_lsn_seed);
+		$walsender_pid,
+		'FATAL:  terminating connection due to administrator command',
+		$apply_lsn_seed);
 
 	# Reap the helper so it doesn't outlive the subtest.
 	waitpid($kill_pid, 0);

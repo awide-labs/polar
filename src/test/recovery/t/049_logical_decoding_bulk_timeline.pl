@@ -98,8 +98,10 @@ my $handle = IPC::Run::start(
 		'--start', '-f',
 		'-'
 	],
-	'>', \$stdout,
-	'2>', \$stderr,
+	'>',
+	\$stdout,
+	'2>',
+	\$stderr,
 	IPC::Run::timeout($timeout));
 
 ok(pump_until($handle, IPC::Run::timer($timeout), \$stdout, qr/COMMIT/),

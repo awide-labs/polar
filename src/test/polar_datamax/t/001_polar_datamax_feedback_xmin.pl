@@ -6,7 +6,7 @@ use lib $FindBin::RealBin;
 use PolarDatamaxUtils;
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
-use Test::More tests=>13;
+use Test::More tests => 13;
 
 # master
 my $node_master = PostgreSQL::Test::Cluster->new('master');
@@ -25,7 +25,8 @@ $node_standby->polar_standby_build_data;
 $node_standby->polar_standby_set_recovery($node_datamax);
 
 $node_master->append_conf('postgresql.conf', "synchronous_commit = on");
-$node_master->append_conf('postgresql.conf', "synchronous_standby_names='".$node_datamax->name."'");
+$node_master->append_conf('postgresql.conf',
+	"synchronous_standby_names='" . $node_datamax->name . "'");
 
 $node_master->start;
 $node_master->polar_create_slot($node_datamax->name);
@@ -37,10 +38,10 @@ $node_master->polar_create_slot($node_datamax->name);
 # must exist before set_recovery.)
 $node_datamax->start;
 $node_datamax->polar_create_slot($node_standby->name);
-$node_datamax->safe_psql('postgres','CREATE EXTENSION polar_monitor;');
+$node_datamax->safe_psql('postgres', 'CREATE EXTENSION polar_monitor;');
 # Freeze so polar_get_datamax_info() stays resolvable after the datamax
 # node is restarted below.
-$node_datamax->safe_psql('postgres','VACUUM (FREEZE);');
+$node_datamax->safe_psql('postgres', 'VACUUM (FREEZE);');
 $node_datamax->stop;
 
 # set datamax recovery config
@@ -62,7 +63,8 @@ sub replay_check
 	# WAL segment through the relay on every call and sidesteps the
 	# insert-vs-replay LSN page-header race.
 	my $newval = $node_master->safe_psql('postgres',
-		'INSERT INTO replayed(val) SELECT coalesce(max(val),0) + 1 FROM replayed RETURNING val');
+		'INSERT INTO replayed(val) SELECT coalesce(max(val),0) + 1 FROM replayed RETURNING val'
+	);
 
 	$follower->poll_query_until('postgres',
 		"SELECT EXISTS (SELECT 1 FROM replayed WHERE val = $newval)")
@@ -73,7 +75,7 @@ sub replay_check
 
 sub get_slot_xmins
 {
-    my ($node, $slotname, $check_expr) = @_;
+	my ($node, $slotname, $check_expr) = @_;
 
 	$node->poll_query_until(
 		'postgres', qq[
@@ -102,7 +104,7 @@ sub insert_data
 {
 	my ($count) = @_;
 	my $i = 0;
-	for($i = 0; $i < $count; $i = $i + 1)
+	for ($i = 0; $i < $count; $i = $i + 1)
 	{
 		replay_check($node_standby);
 	}
@@ -113,22 +115,32 @@ $node_master->safe_psql('postgres', 'CREATE TABLE replayed(val integer);');
 
 # 1. disable hot_standby_feedback on datamax and standby
 note "disable hot_standby_feedback on datamax and standby";
-$node_standby->safe_psql('postgres', 'ALTER SYSTEM SET hot_standby_feedback = off;');
+$node_standby->safe_psql('postgres',
+	'ALTER SYSTEM SET hot_standby_feedback = off;');
 $node_standby->reload;
-$node_datamax->safe_psql('postgres', 'ALTER SYSTEM SET hot_standby_feedback = off;');
+$node_datamax->safe_psql('postgres',
+	'ALTER SYSTEM SET hot_standby_feedback = off;');
 $node_datamax->reload;
 my $replay_ret = replay_check($node_standby);
 ok($replay_ret == 1, "standby replay data success");
-my $datamax_xmin = get_slot_xmins($node_datamax, $node_standby->name, "xmin IS NULL");
-my $master_xmin = get_slot_xmins($node_master, $node_datamax->name, "xmin IS NULL");
-is($datamax_xmin, '', 'datamax xmin is null when feedback is disabled both on datamax and standby');
-is($master_xmin, '', 'master xmin is null when feedback is disabled both on datamax and standby');
+my $datamax_xmin =
+  get_slot_xmins($node_datamax, $node_standby->name, "xmin IS NULL");
+my $master_xmin =
+  get_slot_xmins($node_master, $node_datamax->name, "xmin IS NULL");
+is($datamax_xmin, '',
+	'datamax xmin is null when feedback is disabled both on datamax and standby'
+);
+is($master_xmin, '',
+	'master xmin is null when feedback is disabled both on datamax and standby'
+);
 
 # 2. enable hot_standby_feedback on datamax and standby
 note "enable hot_standby_feedback on datamax and standby";
-$node_standby->safe_psql('postgres', 'ALTER SYSTEM SET hot_standby_feedback = on;');
+$node_standby->safe_psql('postgres',
+	'ALTER SYSTEM SET hot_standby_feedback = on;');
 $node_standby->reload;
-$node_datamax->safe_psql('postgres', 'ALTER SYSTEM SET hot_standby_feedback = on;');
+$node_datamax->safe_psql('postgres',
+	'ALTER SYSTEM SET hot_standby_feedback = on;');
 $node_datamax->reload;
 $replay_ret = 0;
 $replay_ret = replay_check($node_standby);
@@ -137,37 +149,57 @@ ok($replay_ret == 1, "standby replay data success");
 # $standby_xmin whatever the master runs meanwhile (e.g. autovacuum).
 my $standby_session = $node_standby->background_psql('postgres');
 $standby_session->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
-my $standby_ret = $standby_session->query_safe('SELECT txid_current_snapshot()');
-my($standby_xmin, $standby_xmax, $standby_xip) = split /:/, $standby_ret;
+my $standby_ret =
+  $standby_session->query_safe('SELECT txid_current_snapshot()');
+my ($standby_xmin, $standby_xmax, $standby_xip) = split /:/, $standby_ret;
 wait_xmin_update_ready($node_datamax, $node_standby->name, $standby_xmin);
 wait_xmin_update_ready($node_master, $node_datamax->name, $standby_xmin);
-$datamax_xmin = get_slot_xmins($node_datamax, $node_standby->name, "xmin IS NOT NULL");
-$master_xmin = get_slot_xmins($node_master, $node_datamax->name, "xmin IS NOT NULL");
-print "standby_xmin: $standby_xmin, datamax_xmin: $datamax_xmin, master_xmin: $master_xmin\n";
-is($datamax_xmin, $standby_xmin, 'datamax record standby xmin when feedback is enabled both on datamax and standby');
-is($master_xmin, $standby_xmin, 'datamax feedback standby xmin to master when feedback is enabled both on datamax and standby');
+$datamax_xmin =
+  get_slot_xmins($node_datamax, $node_standby->name, "xmin IS NOT NULL");
+$master_xmin =
+  get_slot_xmins($node_master, $node_datamax->name, "xmin IS NOT NULL");
+print
+  "standby_xmin: $standby_xmin, datamax_xmin: $datamax_xmin, master_xmin: $master_xmin\n";
+is($datamax_xmin, $standby_xmin,
+	'datamax record standby xmin when feedback is enabled both on datamax and standby'
+);
+is($master_xmin, $standby_xmin,
+	'datamax feedback standby xmin to master when feedback is enabled both on datamax and standby'
+);
 $standby_session->quit;
 
 # 3. enable hot_standby_feedback on datamax, disable hot_standby_feedback on standby
-note "enable hot_standby_feedback on datamax, disable hot_standby_feedback on standby";
-$node_standby->safe_psql('postgres', 'ALTER SYSTEM SET hot_standby_feedback = off;');
+note
+  "enable hot_standby_feedback on datamax, disable hot_standby_feedback on standby";
+$node_standby->safe_psql('postgres',
+	'ALTER SYSTEM SET hot_standby_feedback = off;');
 $node_standby->reload;
-$node_datamax->safe_psql('postgres', 'ALTER SYSTEM SET hot_standby_feedback = on;');
+$node_datamax->safe_psql('postgres',
+	'ALTER SYSTEM SET hot_standby_feedback = on;');
 $node_datamax->reload;
 $replay_ret = 0;
 $replay_ret = replay_check($node_standby);
 ok($replay_ret == 1, "standby replay data success");
-$datamax_xmin = get_slot_xmins($node_datamax, $node_standby->name, "xmin IS NULL");
-$master_xmin = get_slot_xmins($node_master, $node_datamax->name, "xmin IS NULL");
+$datamax_xmin =
+  get_slot_xmins($node_datamax, $node_standby->name, "xmin IS NULL");
+$master_xmin =
+  get_slot_xmins($node_master, $node_datamax->name, "xmin IS NULL");
 # because datamax feedback standby xmin to master, so it is null when feedback is disabled on standby
-is($datamax_xmin, '', 'datamax xmin is null when feedback is enabled on datamax but disabled on standby');
-is($master_xmin, '', 'master xmin is null when feedback is enabled on datamax but disabled on standby');
+is($datamax_xmin, '',
+	'datamax xmin is null when feedback is enabled on datamax but disabled on standby'
+);
+is($master_xmin, '',
+	'master xmin is null when feedback is enabled on datamax but disabled on standby'
+);
 
 # 4. disable hot_standby_feedback on datamax, enable hot_standby_feedback on standby
-note "disable hot_standby_feedback on datamax, enable hot_standby_feedback on standby";
-$node_standby->safe_psql('postgres', 'ALTER SYSTEM SET hot_standby_feedback = on;');
+note
+  "disable hot_standby_feedback on datamax, enable hot_standby_feedback on standby";
+$node_standby->safe_psql('postgres',
+	'ALTER SYSTEM SET hot_standby_feedback = on;');
 $node_standby->reload;
-$node_datamax->safe_psql('postgres', 'ALTER SYSTEM SET hot_standby_feedback = off;');
+$node_datamax->safe_psql('postgres',
+	'ALTER SYSTEM SET hot_standby_feedback = off;');
 $node_datamax->reload;
 $replay_ret = 0;
 $replay_ret = replay_check($node_standby);
@@ -177,18 +209,25 @@ $standby_session->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
 $standby_ret = $standby_session->query_safe('SELECT txid_current_snapshot()');
 ($standby_xmin, $standby_xmax, $standby_xip) = split /:/, $standby_ret;
 wait_xmin_update_ready($node_datamax, $node_standby->name, $standby_xmin);
-$datamax_xmin = get_slot_xmins($node_datamax, $node_standby->name, "xmin IS NOT NULL");
-$master_xmin = get_slot_xmins($node_master, $node_datamax->name, "xmin IS NULL");
-is($datamax_xmin, $standby_xmin, 'datamax record standby xmin when feedback is enabled on standby but disabled on datamax');
+$datamax_xmin =
+  get_slot_xmins($node_datamax, $node_standby->name, "xmin IS NOT NULL");
+$master_xmin =
+  get_slot_xmins($node_master, $node_datamax->name, "xmin IS NULL");
+is($datamax_xmin, $standby_xmin,
+	'datamax record standby xmin when feedback is enabled on standby but disabled on datamax'
+);
 $standby_session->quit;
-is($master_xmin, '', 'master xmin is null when feedback is enabled on standby but disabled on datamax');
+is($master_xmin, '',
+	'master xmin is null when feedback is enabled on standby but disabled on datamax'
+);
 
 # test for datamax starting streaming from last valid lsn
-# loop for insert data, so that datamax can update last valid lsn 
-$node_master->safe_psql('postgres', "select pg_switch_wal();");	
+# loop for insert data, so that datamax can update last valid lsn
+$node_master->safe_psql('postgres', "select pg_switch_wal();");
 insert_data(10);
 my ($commit_lsn) = polar_psql_commit_lsn($node_master,
-	'INSERT INTO replayed(val) SELECT coalesce(max(val),0) + 1 FROM replayed');
+	'INSERT INTO replayed(val) SELECT coalesce(max(val),0) + 1 FROM replayed'
+);
 
 # restart datamax to parse xlog
 $node_datamax->restart;
@@ -199,8 +238,10 @@ $node_datamax->wait_walstreaming_establish_timeout(
   or die "timed out waiting for datamax to stream after restart";
 print "commit_lsn: $commit_lsn\n";
 my $result = $node_datamax->safe_psql('postgres',
-		"SELECT last_valid_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()");
-ok($result eq 't', "last_valid_received_lsn of datamax covers the last commit of master");
+	"SELECT last_valid_received_lsn >= '$commit_lsn' FROM polar_get_datamax_info()"
+);
+ok($result eq 't',
+	"last_valid_received_lsn of datamax covers the last commit of master");
 
 $node_standby->stop;
 $node_datamax->stop;

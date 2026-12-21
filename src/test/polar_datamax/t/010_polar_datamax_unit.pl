@@ -11,7 +11,7 @@
 # the mutated state is per-backend, so a fresh `SELECT 1` and `stop` work after.
 use strict;
 use warnings;
-use Cwd qw(abs_path);
+use Cwd            qw(abs_path);
 use File::Basename qw(dirname);
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
@@ -45,8 +45,8 @@ sub error_is_ignored
 # Absolute path of the reference WAL image shipped with the test module.  The
 # suite runs with cwd = its source dir and __FILE__ = t/010_...; resolve the
 # module dir relative to this script so it works both in- and out-of-tree.
-my $fixture = abs_path(
-	dirname(__FILE__) . '/../../modules/test_polar_datamax/000000010000000000000001');
+my $fixture = abs_path(dirname(__FILE__)
+	  . '/../../modules/test_polar_datamax/000000010000000000000001');
 ok(defined $fixture && -f $fixture, 'reference WAL fixture exists')
   or BAIL_OUT('missing WAL fixture 000000010000000000000001');
 

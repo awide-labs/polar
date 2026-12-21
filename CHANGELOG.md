@@ -6,6 +6,53 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added `io_max_combine_limit`, a limit on `io_combine_limit` that can only
+  be set at server start, and raised the largest value of both from 256kB
+  (32 blocks) to 1MB (128 blocks) on most platforms. `io_combine_limit` is
+  now silently capped at `io_max_combine_limit`, whose default is 128kB, so
+  a server that sets `io_combine_limit` above 128kB must raise
+  `io_max_combine_limit` as well to keep its larger reads. (XCOM-283)
+
+### Fixed
+
+- Fixed a server stop taking tens of seconds or more on slow disks when
+  it was requested while the server was preparing WAL or full-page
+  snapshot files in the background, typically soon after start (XCOM-281)
+- Fixed Native Pooler keeping a client's backend after a failed
+  `COPY ... FROM STDIN` until the client's next statement finished. A
+  client that disconnected in the middle of `COPY ... FROM STDIN` also
+  made its backend exit (XCOM-281)
+- Fixed an issue in Native Pooler where a client's backend could be
+  handed over to another client while responses to the first client's
+  pipelined queries were still pending. The client could wait forever
+  for the rest of its results, another client could receive them, or the
+  server could crash. A client that loaded data with `COPY ... FROM STDIN`
+  also kept its backend until it disconnected (XCOM-281)
+- Fixed cases where reads routed through a proxy returned older data
+  than earlier queries in the same session (XCOM-281)
+- Fixed `pg_ctl promote` returning while a replica promotion was still
+  finishing, so a connection or query issued immediately after it could be
+  rejected (XCOM-281)
+- Fixed the Native Pooler sometimes refusing a valid connection with
+  `invalid length of startup packet` on a busy server, when the connection
+  had to wait for a new pooled backend to start (XCOM-281)
+- Fixed a proxy connection being able to register a session id already
+  held by a live backend (XCOM-281)
+- Fixed `pg_create_logical_replication_slot()` called from a PL/pgSQL
+  function or procedure failing with `ERROR: snapshot reference ... is not
+  owned by resource owner TopTransaction` when other sessions changed the
+  catalog while the slot was being created (XCOM-281)
+
+### Performance
+
+- VACUUM now uses streaming reads in both heap passes and sequential B-tree,
+  GiST, and SP-GiST index scans so consecutive pages can share storage
+  requests. (XCOM-283)
+- Compute page checksums with AVX2 on x86-64 CPUs that support it, chosen at run
+  time. (XCOM-282)
+
 ## [17.12.4] - 2026-12-11
 
 ### Added

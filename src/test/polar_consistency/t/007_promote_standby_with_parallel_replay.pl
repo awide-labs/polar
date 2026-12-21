@@ -190,8 +190,7 @@ if ($timed_out != 0)
 	print "disable fault inject: $result\n";
 
 	$node_standby1->safe_psql('postgres',
-		"select injection_points_detach('test_use_incremental_checkpoint');"
-	);
+		"select injection_points_detach('test_use_incremental_checkpoint');");
 
 	# Try to retry the checkpoint, but tolerate another timeout.  The
 	# first checkpoint can be permanently wedged in
@@ -205,8 +204,10 @@ if ($timed_out != 0)
 	# subsequent stop('i')/start cycle below exercises crash recovery
 	# either way, which is what this test is really validating.
 	my $timed_out2 = 0;
-	$node_standby1->safe_psql('postgres', 'checkpoint',
-		timeout => 60, timed_out => \$timed_out2);
+	$node_standby1->safe_psql(
+		'postgres', 'checkpoint',
+		timeout => 60,
+		timed_out => \$timed_out2);
 	print "retry checkpoint timed_out: $timed_out2\n";
 }
 # crash recovery

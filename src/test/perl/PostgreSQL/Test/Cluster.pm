@@ -891,6 +891,16 @@ sub backup
 	return;
 }
 
+# PGOPTIONS for polar_basebackup connections. Its WAL-streaming child can
+# stall on a loaded runner for longer than the default 60s wal_sender_timeout,
+# and the walsender then drops the stream and fails the backup.
+sub _polar_basebackup_pgoptions
+{
+	return join(' ',
+		grep { defined } $ENV{PGOPTIONS},
+		"-c wal_sender_timeout=${PostgreSQL::Test::Utils::timeout_default}s");
+}
+
 sub polar_backup
 {
 	my ($self, $backup_name, $polardata) = @_;
@@ -898,6 +908,7 @@ sub polar_backup
 	my $name = $self->name;
 
 	print "# Taking polar_basebackup $backup_name from node \"$name\"\n";
+	local $ENV{PGOPTIONS} = _polar_basebackup_pgoptions();
 	PostgreSQL::Test::Utils::system_or_bail(
 		'polar_basebackup', '-D',
 		$backup_path, '-h',
@@ -1255,6 +1266,9 @@ this to fail.  Otherwise, tests might fail to detect server crashes.
 With optional extra param fail_ok => 1, returns 0 for failure
 instead of bailing out.
 
+With optional extra param no_state_check => 1, a clean stop of a
+primary does not check that the cluster state is "shut down".
+
 =cut
 
 sub stop
@@ -1288,13 +1302,15 @@ sub stop
 
 	# POLAR: A clean shutdown ('fast'/'smart') of a primary must leave the
 	# cluster in DB_SHUTDOWNED.
-	if ($mode !~ /^i/ && ($self->polar_get_node_type // '') eq 'primary')
+	if (   $mode !~ /^i/
+		&& !$params{no_state_check}
+		&& ($self->polar_get_node_type // '') eq 'primary')
 	{
 		my $state = $self->polar_get_cluster_state;
 		if ($state && $state ne 'shut down')
 		{
 			my $diag =
-			  "node \"$name\" did not shut down cleanly: cluster state is "
+				"node \"$name\" did not shut down cleanly: cluster state is "
 			  . "\"$state\" after \"pg_ctl stop -m $mode\" "
 			  . "(the shutdown checkpoint likely failed, e.g. out of disk "
 			  . "space on the shared storage)";
@@ -1310,7 +1326,7 @@ sub stop
 			{
 				my $files = join(' ', map { "'$_'" } @logs);
 				my $tail = readpipe(
-					"grep -hE 'PANIC|abnormal database system shutdown|"
+						"grep -hE 'PANIC|abnormal database system shutdown|"
 					  . "No space left on device' $files 2>/dev/null | tail -n 5"
 				);
 				$diag .= "\nserver log:\n$tail" if $tail;
@@ -2087,7 +2103,7 @@ END
 		if ($node->polar_get_node_type ne 'replica')
 		{
 			my $datadir = $node->data_dir;
-			if ( $datadir
+			if (   $datadir
 				&& -e `printf $datadir`
 				&& $node->{_enable_data_checksums})
 			{
@@ -2096,15 +2112,17 @@ END
 					# Node was stopped cleanly: run the real corruption
 					# check. Capture pg_checksums output to diagnose it.
 					my ($stdout, $stderr);
-					my $result = IPC::Run::run [ 'pg_checksums', '-D', $datadir ],
-						'>', \$stdout, '2>', \$stderr;
+					my $result =
+					  IPC::Run::run [ 'pg_checksums', '-D', $datadir ],
+					  '>', \$stdout, '2>', \$stderr;
 					my $checksum_exit = $?;
 					my $exit_code = ($checksum_exit >> 8);
 
 					if (!$result || $exit_code != 0)
 					{
 						# Build diagnostic message including stdout and stderr
-						my $diag = "command \"pg_checksums -D $datadir\" exited with value $exit_code";
+						my $diag =
+						  "command \"pg_checksums -D $datadir\" exited with value $exit_code";
 						$diag .= "\nstdout: $stdout" if $stdout;
 						$diag .= "\nstderr: $stderr" if $stderr;
 						BAIL_OUT($diag);
@@ -2118,32 +2136,34 @@ END
 					# shut down, so it would BAIL_OUT and mask the real
 					# failure.  Just emit a hint pointing at the logs.
 					my $node_name = $node->name;
-					my $diag = "Node $node_name wasn't stopped gracefully. Check the logs.";
-				
+					my $diag =
+					  "Node $node_name wasn't stopped gracefully. Check the logs.";
+
 					my @logs = grep { defined && -e } ($node->logfile);
 					my $logdir = $node->data_dir . '/log';
-		
+
 					push @logs, glob("'$logdir'/*") if -d $logdir;
 					push @logs, $PostgreSQL::Test::Utils::test_logfile
-						if defined $PostgreSQL::Test::Utils::test_logfile;
-						
+					  if defined $PostgreSQL::Test::Utils::test_logfile;
+
 					if (@logs)
 					{
 						my $files = join(' ', map { "'$_'" } @logs);
 						my $tail = readpipe(
-								"grep -hE 'ERROR|PANIC|abnormal database system shutdown|"
-									. "No space left on device' $files 2>/dev/null | tail -n 5"
-						);        
-						$diag .= " Tail of server/test error logs: $tail" if $tail;
+							"grep -hE 'ERROR|PANIC|abnormal database system shutdown|"
+							  . "No space left on device' $files 2>/dev/null | tail -n 5"
+						);
+						$diag .= " Tail of server/test error logs: $tail"
+						  if $tail;
 					}
-				
+
 					diag($diag);
 				}
 			}
 			next;
 		}
 
-		$node->teardown_node;
+		$node->_teardown_at_exit($exit_code);
 
 		# skip clean if we are requested to retain the basedir
 		next if defined $ENV{'PG_TEST_NOCLEAN'};
@@ -2165,7 +2185,7 @@ END
 		$node->_update_pid(-1) if $exit_code != 0;
 
 		# If that fails, don't let that foil other nodes' shutdown
-		$node->teardown_node(fail_ok => 1);
+		$node->_teardown_at_exit($exit_code, fail_ok => 1);
 
 		# skip clean if we are requested to retain the basedir
 		next if defined $ENV{'PG_TEST_NOCLEAN'};
@@ -2195,6 +2215,24 @@ sub teardown_node
 	my ($self, %params) = @_;
 
 	$self->stop('immediate', %params);
+	return;
+}
+
+# Stop a node still running when the test script exits.  An immediate stop
+# kills the server processes before a coverage build writes their gcov
+# counters, so with PG_TEST_FAST_TEARDOWN set a passing script stops its
+# nodes cleanly, and only if that fails immediately.
+sub _teardown_at_exit
+{
+	my ($self, $exit_code, %params) = @_;
+
+	if (   $ENV{PG_TEST_FAST_TEARDOWN}
+		&& $exit_code == 0
+		&& $self->stop('fast', fail_ok => 1, no_state_check => 1))
+	{
+		return;
+	}
+	$self->teardown_node(%params);
 	return;
 }
 
@@ -3467,7 +3505,8 @@ sub _polar_named_opts
 	my ($func, $allowed, @args) = @_;
 
 	croak "$func: options must be name => value pairs ("
-	  . join(', ', @$allowed) . "), got: @args"
+	  . join(', ', @$allowed)
+	  . "), got: @args"
 	  if @args % 2;
 	my %opts = @args;
 	my %known = map { $_ => 1 } @$allowed;
@@ -3609,19 +3648,23 @@ sub wait_for_catchup_with_progress
 	  unless defined($target_bytes) && $target_bytes =~ /^\d+/;
 
 	print "Waiting (progress-based) for replication conn "
-	  . $standby_name . "'s " . $mode
-	  . "_lsn to pass " . $target_lsn . " on " . $self->name . "\n";
+	  . $standby_name . "'s "
+	  . $mode
+	  . "_lsn to pass "
+	  . $target_lsn . " on "
+	  . $self->name . "\n";
 
-	my $last_bytes       = -1;
+	my $last_bytes = -1;
 	my $last_progress_at = time();
-	my $started_at       = time();
+	my $started_at = time();
 
 	while (1)
 	{
 		my $row = $self->safe_psql('postgres',
-			    "SELECT pg_wal_lsn_diff($mode_col, '0/0'::pg_lsn), state"
+				"SELECT pg_wal_lsn_diff($mode_col, '0/0'::pg_lsn), state"
 			  . " FROM pg_catalog.pg_stat_replication"
-			  . " WHERE application_name IN ('$standby_name', 'walreceiver')");
+			  . " WHERE application_name IN ('$standby_name', 'walreceiver')"
+		);
 
 		if ($row =~ /^([\d.]+)\|(\w+)/)
 		{
@@ -3636,7 +3679,7 @@ sub wait_for_catchup_with_progress
 			{
 				print "standby '$standby_name' ${mode}_lsn progressing: "
 				  . "$bytes / $target_bytes bytes\n";
-				$last_bytes       = $bytes;
+				$last_bytes = $bytes;
 				$last_progress_at = time();
 			}
 		}
@@ -3841,7 +3884,8 @@ sub wait_for_log_entry
 
 	while ($retry < $max_retries)
 	{
-		$result = qx{/bin/bash -c "if [ `ls $log_dir | wc -l` != \'0\' ] ; then cat `ls -t $log_dir/*${log_type}* | head -1` | tail -${tail_lines} | head -1; fi"};
+		$result =
+		  qx{/bin/bash -c "if [ `ls $log_dir | wc -l` != \'0\' ] ; then cat `ls -t $log_dir/*${log_type}* | head -1` | tail -${tail_lines} | head -1; fi"};
 		if (index($result, $pattern) >= 0)
 		{
 			return $result;
@@ -4609,6 +4653,7 @@ sub polar_standby_build_data
 		{
 			# polar_basebackup build standby's data when root_node is alive.
 			my $temp_datadir = $self->data_dir . "_tmp";
+			local $ENV{PGOPTIONS} = _polar_basebackup_pgoptions();
 			PostgreSQL::Test::Utils::system_or_bail(
 				'polar_basebackup', '-h',
 				$root_node->host, '-p',
@@ -4879,8 +4924,7 @@ sub polar_datamax_set_recovery
 		"recovery_target_timeline='latest'");
 	$self->append_conf('postgresql.conf',
 		"primary_slot_name='" . $self->name . "'");
-	$self->append_conf('postgresql.conf',
-		"polar_datamax_mode = standalone");
+	$self->append_conf('postgresql.conf', "polar_datamax_mode = standalone");
 
 	open my $sig, '>', "$pgdata/standby.signal"
 	  or BAIL_OUT("could not touch $pgdata/standby.signal: $!");
@@ -5580,7 +5624,7 @@ sub generate_wal
 	while (1)
 	{
 		$self->safe_psql('postgres',
-			"INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) "
+				"INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) "
 			  . "SELECT g % 100 + 1, 1, g, 0, now() FROM generate_series(1, 20000) g;"
 		);
 

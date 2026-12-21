@@ -22,6 +22,7 @@ our @EXPORT = qw(
 );
 
 our @EXPORT_OK = qw(
+  wire_backend_pid
   wire_bind
   wire_cancel
   wire_close
@@ -34,6 +35,7 @@ our @EXPORT_OK = qw(
   wire_open
   wire_parse
   wire_query
+  wire_read_message
   wire_reply
   wire_sync
 );
@@ -164,7 +166,8 @@ sub log_count
 	my $node = $self->{node};
 	my $n = 0;
 
-	foreach my $file ($node->logfile, sort glob($node->data_dir . '/log/*.log'))
+	foreach
+	  my $file ($node->logfile, sort glob($node->data_dir . '/log/*.log'))
 	{
 		next unless -f $file;
 		my $text = PostgreSQL::Test::Utils::slurp_file($file);
@@ -350,7 +353,7 @@ sub create_path_tables
 		join(
 			'',
 			map {
-				"CREATE SCHEMA $_; CREATE TABLE $_.t(v text); "
+					"CREATE SCHEMA $_; CREATE TABLE $_.t(v text); "
 				  . "INSERT INTO $_.t VALUES ('$_');\n"
 			} @schemas));
 	return;
@@ -417,6 +420,15 @@ sub _read_bytes
 	return $buf;
 }
 
+# Reads one message.  Returns its type and body.
+sub wire_read_message
+{
+	my ($sock) = @_;
+	my ($type, $len) = unpack('a N', _read_bytes($sock, 5));
+
+	return ($type, _read_bytes($sock, $len - 4));
+}
+
 # Reads up to ReadyForQuery, or to an error that closes the connection
 # instead.  Returns the error and the last notice message, the rows with their
 # columns joined by '|' and a NULL as an empty one, the command tag, the
@@ -429,15 +441,18 @@ sub wire_reply
 
 	while (1)
 	{
-		my ($type, $len) = unpack('a N', _read_bytes($sock, 5));
-		my $body = _read_bytes($sock, $len - 4);
+		my ($type, $body) = wire_read_message($sock);
 
 		if ($type eq 'E' || $type eq 'N')
 		{
 			my %field = $body =~ /(.)([^\0]*)\0/g;
 
 			$res{ $type eq 'E' ? 'error' : 'notice' } = $field{M};
-			return \%res if $type eq 'E' && $field{V} =~ /^(?:FATAL|PANIC)$/;
+
+			# A dispatcher's own refusal has no severity, and closes too.
+			return \%res
+			  if $type eq 'E'
+			  && (!defined $field{V} || $field{V} =~ /^(?:FATAL|PANIC)$/);
 		}
 		elsif ($type eq 'D')
 		{
@@ -487,6 +502,16 @@ sub wire_exchange
 	return wire_reply($sock);
 }
 
+# The pid of the backend that runs the session of raw connection $sock.
+# backend_pid() does the same for a psql session.
+sub wire_backend_pid
+{
+	my ($sock) = @_;
+
+	return wire_exchange($sock, wire_query("SELECT $backend_pid_sql"))
+	  ->{rows}[0];
+}
+
 sub wire_msg
 {
 	my ($type, $body) = @_;
@@ -507,7 +532,7 @@ sub wire_bind
 	my (@params) = @_;
 
 	return wire_msg('B',
-		    "\0\0"
+			"\0\0"
 		  . pack('n n', 0, scalar @params)
 		  . join('', map { pack('N/a', $_) } @params)
 		  . pack('n', 0));
@@ -543,7 +568,7 @@ sub wire_login
 
 	$startup{database} //= 'postgres';
 	my $packet =
-	    pack('N', 3 << 16)
+		pack('N', 3 << 16)
 	  . "user\0$user\0"
 	  . join('', map { "$_\0$startup{$_}\0" } sort keys %startup) . "\0";
 	my $res = wire_exchange($sock, pack('N', length($packet) + 4) . $packet);

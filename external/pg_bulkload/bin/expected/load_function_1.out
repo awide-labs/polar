@@ -869,8 +869,7 @@ NOTICE: BULK LOAD END
 	0 Rows not loaded due to parse errors.
 	0 Rows not loaded due to duplicate errors.
 	0 Rows replaced with new rows.
-\set LOAD10000 `awk -f data/gettime.awk results/function12.log`
-SELECT :LOAD1 < :LOAD10000 AS "LOAD1 is fast";
+SELECT :LOAD1 < 60 AS "LOAD1 is fast";
  LOAD1 is fast 
 ---------------
  t

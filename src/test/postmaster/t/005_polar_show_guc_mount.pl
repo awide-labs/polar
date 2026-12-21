@@ -24,8 +24,7 @@ sub run_show_guc
 	IPC::Run::run [ 'postgres', '-D', $node->data_dir, '-C', $guc ],
 	  '>', \$stdout, '2>', \$stderr;
 
-	return (
-		WIFEXITED($?) ? WEXITSTATUS($?) : 128 + WTERMSIG($?),
+	return (WIFEXITED($?) ? WEXITSTATUS($?) : 128 + WTERMSIG($?),
 		$stdout, $stderr);
 }
 
@@ -37,9 +36,13 @@ sub run_show_guc
 	  or diag("stderr:\n$err");
 	like($out, qr/^\d+\s*$/, '-C max_connections prints a value')
 	  or diag("stderr:\n$err");
-	unlike($err, qr/polar_vfs loaded/,
+	unlike(
+		$err,
+		qr/polar_vfs loaded/,
 		'-C max_connections does not load the VFS plugin');
-	unlike($err, qr/Database will be in /,
+	unlike(
+		$err,
+		qr/Database will be in /,
 		'-C max_connections does not mount shared storage');
 }
 

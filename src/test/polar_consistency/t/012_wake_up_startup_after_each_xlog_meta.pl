@@ -79,7 +79,10 @@ sub run_ddl
 			'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1',
 			'-d', $node->connstr($db), '-c', $ddl_sql
 		],
-		'>', \$stdout, '2>', \$stderr);
+		'>',
+		\$stdout,
+		'2>',
+		\$stderr);
 
 	# The DDL waits until the replica replays its lock records. Measure for
 	# how long the replica startup process sleeps although the walreceiver has
@@ -141,7 +144,7 @@ sub run_ddl
 for (my $i = 0; $i < $loop_count; $i++)
 {
 	my $max_sleep = run_ddl($node_primary);
-	ok( $max_sleep < $wait_xlog_meta_timeout / 4,
+	ok($max_sleep < $wait_xlog_meta_timeout / 4,
 		sprintf("startup slept %.1fs with unreplayed WAL", $max_sleep));
 }
 
