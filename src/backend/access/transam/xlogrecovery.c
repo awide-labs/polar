@@ -474,7 +474,7 @@ static void verifyBackupPageConsistency(XLogReaderState *record);
 static bool recoveryStopsBefore(XLogReaderState *record);
 static bool recoveryStopsAfter(XLogReaderState *record);
 static char *getRecoveryStopReason(void);
-static void recoveryPausesHere(bool endOfRecovery);
+void		recoveryPausesHere(bool endOfRecovery);
 static bool recoveryApplyDelay(XLogReaderState *record);
 static void ConfirmRecoveryPaused(void);
 
@@ -3444,7 +3444,7 @@ getRecoveryStopReason(void)
  * the paused state starts at the end of recovery because of
  * recovery_target_action=pause, and false otherwise.
  */
-static void
+void
 recoveryPausesHere(bool endOfRecovery)
 {
 	/* Don't pause unless users can connect! */

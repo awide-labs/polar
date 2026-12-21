@@ -47,6 +47,7 @@
 #include "access/xlog.h"
 #include "access/xlog_internal.h"
 #include "access/xloginsert.h"
+#include "access/xlogrecovery.h"
 #include "catalog/pg_control.h"
 #include "miscadmin.h"
 #include "port/pg_bitutils.h"
@@ -1561,6 +1562,9 @@ polar_xlog_recv_queue_pop_ahead(polar_ringbuf_t queue, XLogReaderState *state)
 		{
 			/* Handle interrupts of startup process */
 			HandleStartupProcInterrupts();
+
+			if (GetRecoveryPauseState() != RECOVERY_NOT_PAUSED)
+				recoveryPausesHere(false);
 
 #ifdef USE_INJECTION_POINTS
 			/* force to wait for promote signal here. */

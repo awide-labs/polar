@@ -17,6 +17,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed `pg_wal_replay_pause()` on a replica taking effect only after
+  the next WAL record arrived, so with an idle primary
+  `pg_get_wal_replay_pause_state()` kept reporting `pause requested`
+  instead of `paused` until the next periodic checkpoint (XCOM-289)
 - Fixed a server stop taking tens of seconds or more on slow disks when
   it was requested while the server was preparing WAL or full-page
   snapshot files in the background, typically soon after start (XCOM-281)
