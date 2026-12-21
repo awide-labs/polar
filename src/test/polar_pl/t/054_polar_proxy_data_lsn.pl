@@ -73,6 +73,8 @@ my ($a, $b, $observer, $ra);
 	$ra = $replica->background_psql('postgres');
 }
 
+$_->set_query_timer_restart foreach $a, $b, $observer, $ra;
+
 # $ra's backend pid, for wait-event polling.
 my $ra_pid = $ra->query_safe('SELECT pg_backend_pid()');
 
@@ -201,7 +203,8 @@ $primary->wait_for_catchup($replica);
 $replica->safe_psql('postgres', 'SELECT pg_wal_replay_pause()');
 ok( $replica->poll_query_until(
 		'postgres', "SELECT pg_get_wal_replay_pause_state() = 'paused'"),
-	'case 1: replica replay paused before the concurrent commit');
+	'case 1: replica replay paused before the concurrent commit'
+) or die 'replay did not pause';
 
 # Keep this session's own write in flight: without it, falling back to
 # the WAL tip could make a broken target look correct.
@@ -231,7 +234,8 @@ $primary->wait_for_catchup($replica);
 $replica->safe_psql('postgres', 'SELECT pg_wal_replay_pause()');
 ok( $replica->poll_query_until(
 		'postgres', "SELECT pg_get_wal_replay_pause_state() = 'paused'"),
-	'case 2: replica replay paused before the concurrent delete');
+	'case 2: replica replay paused before the concurrent delete'
+) or die 'replay did not pause';
 
 $b->query_safe('BEGIN');
 $b->query_safe('DELETE FROM rfq_observed WHERE id = 1');
