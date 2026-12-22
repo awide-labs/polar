@@ -232,6 +232,11 @@ if [[ $debug == "on" ]]; then
   configure_flag+=" --enable-debug --enable-cassert --enable-tap-tests --enable-injection-points --enable-fault-injector"
 else
   compiler_flag+=" -O2"
+  # the CPU baseline of the x86-64 release packages; -ffp-contract=off keeps
+  # floating-point results the same as in the generic build
+  if [[ $(uname -m) == "x86_64" ]]; then
+    compiler_flag+=" -march=x86-64-v3 -mtune=haswell -ffp-contract=off"
+  fi
   cc_cmd=${CC:-gcc}
   if [[ $($cc_cmd -dM -E - </dev/null 2>/dev/null) != *__clang__* &&
         $($cc_cmd -dumpversion 2>/dev/null | cut -d. -f1) -ge 11 ]]; then

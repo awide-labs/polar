@@ -15,6 +15,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a server that sets `io_combine_limit` above 128kB must raise
   `io_max_combine_limit` as well to keep its larger reads. (XCOM-283)
 
+### Changed
+
+- **BREAKING** The x86-64 packages now require an x86-64-v3 CPU (Intel
+  Haswell, AMD Excavator or newer), as PolarFS already does. On an older CPU,
+  or in a virtual machine that hides AVX2 and other x86-64-v3 instructions,
+  the server and the client tools can crash with an illegal instruction
+  error. (XCOM-287)
+
 ### Fixed
 
 - Fixed a shutdown hang after promoting a shared-storage replica that
@@ -63,6 +71,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Performance
 
+- Build the x86-64 packages for x86-64-v3 CPUs, which lets the compiler use
+  AVX2 and BMI2 instructions throughout the server, the client tools and the
+  extensions. This speeds up CPU-bound queries slightly. (XCOM-287)
 - Add `polar_read_through_max_holes` to let multi-block reads from, VACUUM,
   sequential scans and ANALYZE continue across short runs of cached blocks.
   This reduces read requests on partly cached tables at the cost of reading
