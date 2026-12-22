@@ -54,7 +54,6 @@ sub wait_for_catchup_lsn
 	return 1;
 }
 
-$ENV{'PG_TEST_NOCLEAN'} = 1;
 # Initialize primary node
 my $node_primary = PostgreSQL::Test::Cluster->new('primary');
 $node_primary->polar_init_primary;

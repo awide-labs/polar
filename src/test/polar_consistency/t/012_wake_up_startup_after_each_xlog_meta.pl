@@ -25,7 +25,6 @@ use PostgreSQL::Test::Utils;
 use Test::More;
 use Time::HiRes qw(time usleep);
 srand();
-$ENV{'PG_TEST_NOCLEAN'} = 1;
 
 my $loop_count = 1000;
 my $wait_xlog_meta_timeout = 12;
