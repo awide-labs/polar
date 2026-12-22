@@ -1634,6 +1634,22 @@ ProcArrayApplyXidAssignment(TransactionId topxid,
 	LWLockRelease(ProcArrayLock);
 }
 
+/* Caller holds ProcArrayLock.  CSN mode tracks completions separately. */
+static inline TransactionId
+GetLatestCompletedXid(void)
+{
+	FullTransactionId latest;
+
+	Assert(LWLockHeldByMe(ProcArrayLock));
+
+	if (polar_csn_enable)
+		latest = FullTransactionIdFromU64(pg_atomic_read_u64(&polar_shmem_csn_mvcc_var_cache->polar_latest_completed_xid));
+	else
+		latest = TransamVariables->latestCompletedXid;
+
+	return XidFromFullTransactionId(latest);
+}
+
 /*
  * TransactionIdIsInProgress -- is given transaction running in some backend
  *
@@ -1748,15 +1764,7 @@ TransactionIdIsInProgress(TransactionId xid)
 	 * Now that we have the lock, we can check latestCompletedXid; if the
 	 * target Xid is after that, it's surely still running.
 	 */
-	/* no cover begin */
-	if (polar_csn_enable)
-		latestCompletedXid =
-			XidFromFullTransactionId(FullTransactionIdFromU64(pg_atomic_read_u64(&polar_shmem_csn_mvcc_var_cache->polar_latest_completed_xid)));
-	else
-		latestCompletedXid =
-			XidFromFullTransactionId(TransamVariables->latestCompletedXid);
-	/* no cover end */
-
+	latestCompletedXid = GetLatestCompletedXid();
 	if (TransactionIdPrecedes(latestCompletedXid, xid))
 	{
 		LWLockRelease(ProcArrayLock);
@@ -1974,6 +1982,7 @@ polar_filter_xids_in_progress(TransactionId *xids, int nxids)
 	ProcArrayStruct *arrayP = procArray;
 	TransactionId *other_xids = ProcGlobal->xids;
 	XidCacheStatus *other_subxidstates = ProcGlobal->subxidStates;
+	TransactionId latestCompletedXid;
 	bool	   *running;
 	uint64		bitmap[POLAR_XID_BITMAP_WORDS] = {0};
 	bool		overflowed = false;
@@ -2109,6 +2118,22 @@ polar_filter_xids_in_progress(TransactionId *xids, int nxids)
 		bitmap[POLAR_XID_BITMAP_WORD(xids[i])] |= POLAR_XID_BITMAP_BIT(xids[i]);
 
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
+
+	/*
+	 * As in TransactionIdIsInProgress(), any xid after the latest completed
+	 * one is still running.  When all the lockers are new, this saves the
+	 * entire scan.  Check each xid since the array is sorted numerically and
+	 * can span wraparound.
+	 */
+	latestCompletedXid = GetLatestCompletedXid();
+	for (int i = 0; i < nxids; i++)
+	{
+		if (!running[i] && TransactionIdPrecedes(latestCompletedXid, xids[i]))
+		{
+			running[i] = true;
+			npending--;
+		}
+	}
 
 	mypgxactoff = MyProc->pgxactoff;
 	for (int pgxactoff = 0; pgxactoff < arrayP->numProcs && npending > 0; pgxactoff++)

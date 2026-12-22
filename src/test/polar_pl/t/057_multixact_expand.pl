@@ -78,10 +78,23 @@ sub run_test
 		$session{$name}->query_safe($LOCK);
 	};
 
-	# Plain top-level transactions
-	foreach my $name (
-		qw(live1 live2 live3 live4 committed1 committed2
-		aborted1 aborted2))
+	my $expected = sub {
+		return [ sort('me:keysh', map { "$xid{$_}:keysh" } @_) ];
+	};
+
+	# All four lockers have xids newer than latestCompletedXid.  The
+	# expanding transaction's rollback then advances it past all four.
+	my @live = qw(live1 live2 live3 live4);
+	foreach my $name (@live)
+	{
+		$begin->($name);
+		$session{$name}->query_safe($LOCK);
+	}
+	is_deeply(expand_and_get_members($node),
+		$expected->(@live), "csn $csn: all four new lockers survive");
+
+	# Subsequent expansions must keep both older and newer lockers.
+	foreach my $name (qw(committed1 committed2 aborted1 aborted2))
 	{
 		$begin->($name);
 		$session{$name}->query_safe($LOCK);
@@ -104,10 +117,7 @@ sub run_test
 		$session{$name}->query_safe("PREPARE TRANSACTION '$name'");
 	}
 
-	my @live = qw(live1 live2 live3 live4 subxact released prepared);
-	my $expected = sub {
-		return [ sort('me:keysh', map { "$xid{$_}:keysh" } @_) ];
-	};
+	push @live, qw(subxact released prepared);
 
 	is_deeply(
 		expand_and_get_members($node),
