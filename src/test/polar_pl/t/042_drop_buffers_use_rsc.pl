@@ -371,6 +371,11 @@ $node_primary->polar_drop_slot($node_replica->name);
 # Standby redo: measured by replay LSN latency.
 #
 
+# The base backup starts from the consistent LSN, which may still precede the
+# DDLs above. Checkpoint first, so that the new standby does not have to replay
+# all of them before it accepts connections.
+$node_primary->safe_psql('postgres', 'CHECKPOINT');
+
 # init standby
 my $node_standby = PostgreSQL::Test::Cluster->new('standby');
 $node_standby->polar_init_standby($node_primary);
@@ -470,6 +475,45 @@ $count_full_scan_optimized =
 ok( $count_full_scan_optimized < $count_full_scan,
 	"Standby redo with RSC (CREATE/DROP) scans: $count_full_scan_optimized/$count_full_scan, uses $time_hash_search/$time_full_scan."
 );
+
+#
+# Standby crash recovery: replay the DDLs before reaching consistency.
+#
+
+# make a restartpoint, so that only the DDLs below are replayed
+$node_primary->safe_psql('postgres', 'CHECKPOINT');
+$node_primary->wait_for_catchup($node_standby, 'replay');
+$node_standby->safe_psql('postgres', 'CHECKPOINT');
+
+# stop standby checkpointer and perform some DDLs with standby
+$node_standby->stop_child('checkpointer');
+my $ddl_start_lsn =
+  $node_primary->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
+insert_and_truncate($node_primary, $clients);
+my $ddl_end_lsn =
+  $node_primary->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
+
+# replaying one more truncate moves the minimum recovery point past the DDLs
+$node_primary->safe_psql('postgres', 'TRUNCATE test0');
+$node_primary->wait_for_catchup($node_standby, 'replay');
+$node_standby->stop('immediate');
+
+# make sure the DDLs are between the redo and the minimum recovery point
+my ($controldata) = $node_standby->run_command(
+	[ 'pg_controldata', $node_standby->polar_get_datadir ]);
+my ($redo_lsn) = $controldata =~ /REDO location:\s*(\S+)/;
+my ($min_recovery_lsn) =
+  $controldata =~ /Minimum recovery ending location:\s*(\S+)/;
+is( $node_primary->safe_psql(
+		'postgres',
+		"SELECT '$redo_lsn'::pg_lsn <= '$ddl_start_lsn'::pg_lsn AND
+			'$min_recovery_lsn'::pg_lsn >= '$ddl_end_lsn'::pg_lsn"),
+	't',
+	"Standby has to replay DDLs [$ddl_start_lsn, $ddl_end_lsn] to reach consistency: [$redo_lsn, $min_recovery_lsn]."
+);
+
+$node_standby->start;
+$node_primary->wait_for_catchup($node_standby, 'replay');
 
 #
 # Trigger bulk extend on primary, but relation on standby is shorter.
