@@ -59,6 +59,9 @@ my $delay_us = 500_000;    # 0.5s
 my $tolerance_s =
   0.450;    # split point: delay-applied >= 450ms; no-delay < 450ms
 
+my $skip_delay_us = 10_000_000;                   # 10s
+my $skip_limit_s = $skip_delay_us / 2_000_000;    # half the delay, seconds
+
 my $timed_select_num = 0;
 
 sub timed_select
@@ -92,18 +95,21 @@ cmp_ok($no_delay, '<', $tolerance_s,
 	"polar_query_delay_us = 0 removes the delay (< ${tolerance_s}s, got $no_delay)"
 );
 
-# Replica: same GUC value must NOT delay (RecoveryInProgress() gates).
+# Replica: the delay must NOT apply (RecoveryInProgress() gates).
 my $replica_delay = timed_select($node_replica,
-	"SET polar_query_delay_us = $delay_us; SELECT 1;");
-cmp_ok($replica_delay, '<', $tolerance_s,
-	"polar_query_delay_us is a no-op on replicas (< ${tolerance_s}s, got $replica_delay)"
+	"SET polar_query_delay_us = $skip_delay_us; SELECT 1;");
+cmp_ok($replica_delay, '<', $skip_limit_s,
+	"polar_query_delay_us is a no-op on replicas (< ${skip_limit_s}s, got $replica_delay)"
 );
 
 # Non-SELECT on primary: must NOT delay (gate skips non-SelectStmt).
+# Insert no rows: no XID is assigned, so the commit does not wait for a
+# WAL flush, which took >1s on slow CI.
 my $non_select = timed_select($node_primary,
-	"SET polar_query_delay_us = $delay_us; INSERT INTO t VALUES (1);");
-cmp_ok($non_select, '<', $tolerance_s,
-	"polar_query_delay_us skips non-SELECT (< ${tolerance_s}s, got $non_select)"
+	"SET polar_query_delay_us = $skip_delay_us; INSERT INTO t SELECT 1 WHERE false;"
+);
+cmp_ok($non_select, '<', $skip_limit_s,
+	"polar_query_delay_us skips non-SELECT (< ${skip_limit_s}s, got $non_select)"
 );
 
 # ---------------------------------------------------------------------
