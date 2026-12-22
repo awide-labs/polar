@@ -87,6 +87,7 @@
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
+#include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc_hooks.h"
 #include "utils/memutils.h"
@@ -537,7 +538,9 @@ MultiXactIdExpand(MultiXactId multi, TransactionId xid, MultiXactStatus status)
 	MultiXactId newMulti;
 	MultiXactMember *members;
 	MultiXactMember *newMembers;
+	TransactionId *running;
 	int			nmembers;
+	int			nrunning;
 	int			i;
 	int			j;
 	bool		alreadyMember;
@@ -598,6 +601,16 @@ MultiXactIdExpand(MultiXactId multi, TransactionId xid, MultiXactStatus status)
 	newMembers = (MultiXactMember *)
 		palloc(sizeof(MultiXactMember) * (nmembers + 1));
 
+	/*
+	 * Our caller holds an exclusive lock on the heap page, and there can be
+	 * hundreds of members.  Check them all in one go rather than walk the
+	 * ProcArray for each.
+	 */
+	running = (TransactionId *) palloc(sizeof(TransactionId) * nmembers);
+	for (i = 0; i < nmembers; i++)
+		running[i] = members[i].xid;
+	nrunning = polar_filter_xids_in_progress(running, nmembers);
+
 	alreadyMember = false;
 	for (i = 0, j = 0; i < nmembers; i++)
 	{
@@ -610,7 +623,8 @@ MultiXactIdExpand(MultiXactId multi, TransactionId xid, MultiXactStatus status)
 			newMembers[j].xid = xid;
 			newMembers[j++].status = status;
 		}
-		else if (TransactionIdIsInProgress(members[i].xid) ||
+		else if (bsearch(&members[i].xid, running, nrunning,
+						 sizeof(TransactionId), xidComparator) != NULL ||
 				 (ISUPDATE_from_mxstatus(members[i].status) &&
 				  TransactionIdDidCommit(members[i].xid)))
 		{
@@ -643,6 +657,7 @@ MultiXactIdExpand(MultiXactId multi, TransactionId xid, MultiXactStatus status)
 
 	pfree(members);
 	pfree(newMembers);
+	pfree(running);
 
 	return newMulti;
 }

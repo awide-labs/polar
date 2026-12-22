@@ -96,6 +96,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Performance
 
+- Locking a row that many other transactions have already locked in a shared
+  mode is now much faster on servers with many connections. The most common
+  case is inserting rows with a foreign key to a small, heavily referenced
+  table, where sessions queued up on `BufferContent` locks. With 7000
+  connections and 100 transactions holding the lock, such inserts ran about
+  12 times faster in our tests. (XCOM-286)
 - Build the x86-64 packages for x86-64-v3 CPUs, which lets the compiler use
   AVX2 and BMI2 instructions throughout the server, the client tools and the
   extensions. This speeds up CPU-bound queries slightly. (XCOM-287)

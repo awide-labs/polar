@@ -56,6 +56,7 @@
 #include "catalog/catalog.h"
 #include "catalog/pg_authid.h"
 #include "commands/dbcommands.h"
+#include "lib/qunique.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "port/pg_lfind.h"
@@ -1905,6 +1906,266 @@ TransactionIdIsInProgress(TransactionId xid)
 
 	cachedXidIsNotInProgress = xid;
 	return false;
+}
+
+/*
+ * With fewer xids than this, polar_filter_xids_in_progress() just checks them
+ * one by one.
+ */
+#define POLAR_XID_FILTER_MIN_BATCH	4
+
+/*
+ * While walking the ProcArray, polar_filter_xids_in_progress() first looks up
+ * the low bits of each xid in a small bitmap, to rule out most of the xids it
+ * isn't looking for.
+ */
+#define POLAR_XID_BITMAP_WORDS		64
+#define POLAR_XID_BITMAP_WORD(xid)	(((xid) / 64) % POLAR_XID_BITMAP_WORDS)
+#define POLAR_XID_BITMAP_BIT(xid)	(UINT64CONST(1) << ((xid) % 64))
+
+/*
+ * Mark xid as running if it's in xids[], which is sorted by xidComparator and
+ * has all its elements in the bitmap.  Returns true if it wasn't marked before.
+ */
+static inline bool
+polar_mark_xid_running(const TransactionId *xids, bool *running, int nxids,
+					   const uint64 *bitmap, TransactionId xid)
+{
+	int			pos = 0;
+
+	/* most of the xids we're called for are not in the array */
+	if ((bitmap[POLAR_XID_BITMAP_WORD(xid)] & POLAR_XID_BITMAP_BIT(xid)) == 0)
+		return false;
+
+	/*
+	 * Find the last element that is <= xid, or the first one if there is
+	 * none.  The outcome of the comparison is hard to predict, so don't
+	 * branch on it.
+	 */
+	while (nxids > 1)
+	{
+		int			half = nxids / 2;
+
+		pos += (xids[pos + half] <= xid) * half;
+		nxids -= half;
+	}
+
+	if (xids[pos] != xid || running[pos])
+		return false;
+
+	running[pos] = true;
+	return true;
+}
+
+/*
+ * polar_filter_xids_in_progress -- find out which of the xids are in progress
+ *
+ * Gives the same answers as calling TransactionIdIsInProgress() for each of the
+ * xids, but walks the ProcArray only once.  On return, xids[] contains only the
+ * transactions that are in progress, sorted by xidComparator and without
+ * duplicates.  Returns their number.
+ *
+ * As with TransactionIdIsInProgress(), the caller must do this before checking
+ * whether the transactions have committed; see heapam_visibility.c.
+ */
+int
+polar_filter_xids_in_progress(TransactionId *xids, int nxids)
+{
+	ProcArrayStruct *arrayP = procArray;
+	TransactionId *other_xids = ProcGlobal->xids;
+	XidCacheStatus *other_subxidstates = ProcGlobal->subxidStates;
+	bool	   *running;
+	uint64		bitmap[POLAR_XID_BITMAP_WORDS] = {0};
+	bool		overflowed = false;
+	int			mypgxactoff;
+	int			npending = 0;
+	int			n;
+
+	if (nxids > 1)
+	{
+		qsort(xids, nxids, sizeof(TransactionId), xidComparator);
+		nxids = qunique(xids, nxids, sizeof(TransactionId), xidComparator);
+	}
+
+	/* Hot standby has to look at KnownAssignedXids, leave that alone */
+	if (nxids < POLAR_XID_FILTER_MIN_BATCH || RecoveryInProgress())
+	{
+		n = 0;
+		for (int i = 0; i < nxids; i++)
+		{
+			if (TransactionIdIsInProgress(xids[i]))
+				xids[n++] = xids[i];
+		}
+		return n;
+	}
+
+	running = (bool *) palloc(nxids * sizeof(bool));
+
+	/*
+	 * Step 1: the checks that don't need shared memory, in the same order as
+	 * in TransactionIdIsInProgress().
+	 */
+	n = 0;
+	for (int i = 0; i < nxids; i++)
+	{
+		TransactionId xid = xids[i];
+		bool		known_running;
+
+		if (TransactionIdPrecedes(xid, RecentXmin) ||
+			TransactionIdEquals(xid, cachedXidIsNotInProgress))
+			continue;
+
+		known_running = TransactionIdIsCurrentTransactionId(xid);
+
+		/*
+		 * The csnlog may be truncated up to TransactionXmin.  RecentXmin
+		 * normally keeps us from going there, but we might have no snapshot.
+		 */
+		if (!known_running && polar_csn_enable &&
+			(!TransactionIdIsValid(TransactionXmin) ||
+			 TransactionIdPrecedes(xid, TransactionXmin)))
+		{
+			if (!TransactionIdIsInProgress(xid))
+				continue;
+			known_running = true;
+		}
+
+		xids[n] = xid;
+		running[n++] = known_running;
+		if (!known_running)
+			npending++;
+	}
+	nxids = n;
+
+	/*
+	 * Step 2: in CSN mode, drop the transactions that have their final status
+	 * in the csnlog.
+	 *
+	 * This is not just an optimization.  A transaction sets its CSN first and
+	 * leaves the ProcArray later, and TransactionIdIsInProgress() considers
+	 * it finished as soon as the CSN is set.  Having told somebody that, we
+	 * can't go back and call it running because it's still in the ProcArray.
+	 *
+	 * A transaction that is just committing, or a subtransaction with no
+	 * status of its own yet, hasn't been reported as finished to anybody.
+	 * It's fine to treat it as running as long as it's in the ProcArray.
+	 */
+	if (polar_csn_enable && npending > 0)
+	{
+		TransactionId *pending;
+		CommitSeqNo *csns;
+		int			ncsns = 0;
+		int			next = 0;
+
+		pending = (TransactionId *) palloc(npending * sizeof(TransactionId));
+		csns = (CommitSeqNo *) palloc(npending * sizeof(CommitSeqNo));
+
+		for (int i = 0; i < nxids; i++)
+		{
+			if (!running[i])
+				pending[ncsns++] = xids[i];
+		}
+		Assert(ncsns == npending);
+
+		polar_csnlog_get_raw_csns(pending, ncsns, csns);
+		if (polar_csnlog_upperbound_enable)
+			polar_csnlog_count_upperbound_fetch(ncsns, 0, 0);
+
+		n = 0;
+		for (int i = 0; i < nxids; i++)
+		{
+			if (!running[i])
+			{
+				CommitSeqNo csn = csns[next++];
+
+				if (POLAR_CSN_IS_COMMITTED(csn) || POLAR_CSN_IS_ABORTED(csn))
+				{
+					npending--;
+					continue;
+				}
+			}
+
+			xids[n] = xids[i];
+			running[n++] = running[i];
+		}
+		nxids = n;
+
+		pfree(pending);
+		pfree(csns);
+	}
+
+	if (npending == 0)
+	{
+		pfree(running);
+		return nxids;
+	}
+
+	/*
+	 * Step 3: look for the remaining xids in the ProcArray, among both the
+	 * main xids and the cached child xids.  See TransactionIdIsInProgress()
+	 * for the memory ordering considerations.
+	 */
+	for (int i = 0; i < nxids; i++)
+		bitmap[POLAR_XID_BITMAP_WORD(xids[i])] |= POLAR_XID_BITMAP_BIT(xids[i]);
+
+	LWLockAcquire(ProcArrayLock, LW_SHARED);
+
+	mypgxactoff = MyProc->pgxactoff;
+	for (int pgxactoff = 0; pgxactoff < arrayP->numProcs && npending > 0; pgxactoff++)
+	{
+		TransactionId pxid;
+		int			pxids;
+
+		/* Ignore ourselves --- dealt with it above */
+		if (pgxactoff == mypgxactoff)
+			continue;
+
+		/* Fetch xid just once - see GetNewTransactionId */
+		pxid = UINT32_ACCESS_ONCE(other_xids[pgxactoff]);
+
+		if (!TransactionIdIsValid(pxid))
+			continue;
+
+		if (polar_mark_xid_running(xids, running, nxids, bitmap, pxid))
+			npending--;
+
+		pxids = other_subxidstates[pgxactoff].count;
+		pg_read_barrier();		/* pairs with barrier in GetNewTransactionId() */
+		if (pxids > 0)
+		{
+			PGPROC	   *proc = &allProcs[arrayP->pgprocnos[pgxactoff]];
+
+			for (int j = pxids - 1; j >= 0 && npending > 0; j--)
+			{
+				/* Fetch xid just once - see GetNewTransactionId */
+				TransactionId cxid = UINT32_ACCESS_ONCE(proc->subxids.xids[j]);
+
+				if (polar_mark_xid_running(xids, running, nxids, bitmap, cxid))
+					npending--;
+			}
+		}
+
+		if (other_subxidstates[pgxactoff].overflowed)
+			overflowed = true;
+	}
+
+	LWLockRelease(ProcArrayLock);
+
+	/*
+	 * Step 4: the xids we haven't found are not running, unless some backend
+	 * has child xids that didn't fit into its cache.  Finding out the parent
+	 * of each xid is what TransactionIdIsInProgress() does in that case.
+	 */
+	n = 0;
+	for (int i = 0; i < nxids; i++)
+	{
+		if (running[i] || (overflowed && TransactionIdIsInProgress(xids[i])))
+			xids[n++] = xids[i];
+	}
+
+	pfree(running);
+
+	return n;
 }
 
 /*

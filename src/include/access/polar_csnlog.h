@@ -43,6 +43,8 @@ extern void polar_csnlog_startup(TransactionId oldest_active_xid);
 extern void polar_csnlog_set_csn(TransactionId xid, int nsubxids,
 								 TransactionId *subxids, CommitSeqNo csn, XLogRecPtr lsn);
 extern CommitSeqNo polar_csnlog_get_csn(TransactionId xid);
+extern void polar_csnlog_get_raw_csns(const TransactionId *xids, int nxids,
+									  CommitSeqNo * csns);
 
 extern CommitSeqNo polar_csnlog_get_upperbound_csn(TransactionId xid);
 extern void polar_csnlog_count_upperbound_fetch(int t_all_fetches,

@@ -519,6 +519,49 @@ polar_csnlog_get_csn(TransactionId xid)
 }
 
 /*
+ * polar_csnlog_get_raw_csns
+ *
+ * Fetch the csnlog entries of several transactions, taking the bank lock and
+ * looking up the page once per run of xids on the same page.  Sort the xids to
+ * make the best of that.
+ *
+ * Unlike polar_csnlog_get_csn(), this doesn't walk up to the parent of a
+ * subtransaction: a subtransaction whose fate isn't recorded yet is returned as
+ * is, with POLAR_CSN_SUBTRANS_BIT set.  The entries are read one by one, they
+ * are not a consistent snapshot.
+ *
+ * All xids must be normal and not older than TransactionXmin.
+ */
+void
+polar_csnlog_get_raw_csns(const TransactionId *xids, int nxids, CommitSeqNo * csns)
+{
+	SlruCtl		csnlog_ctl = polar_csnlog_get_ctl();
+	int			i = 0;
+
+	while (i < nxids)
+	{
+		int			pageno = TransactionIdToPageNo(xids[i]);
+		LWLock	   *csnlog_bank_lock = SimpleLruGetBankLock(csnlog_ctl, pageno);
+		int			slotno;
+
+		LWLockAcquire(csnlog_bank_lock, LW_SHARED);
+
+		slotno = SimpleLruReadPage_ReadOnly_Locked(csnlog_ctl, pageno, xids[i]);
+
+		for (; i < nxids && TransactionIdToPageNo(xids[i]) == pageno; i++)
+		{
+			Assert(TransactionIdIsNormal(xids[i]));
+			Assert(TransactionIdFollowsOrEquals(xids[i], TransactionXmin));
+
+			csns[i] = polar_csnlog_get_csn_by_itemno(xids[i], slotno,
+													 TransactionIdToItemNo(xids[i]));
+		}
+
+		LWLockRelease(csnlog_bank_lock);
+	}
+}
+
+/*
  * Determine the CSN of a transaction, walking the subtransaction tree if needed.
  *
  * Hold shared csnlog_bank_lock.
