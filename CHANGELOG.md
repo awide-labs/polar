@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [17.12.5] - 2026-12-23
+
 ### Added
 
 - Add Polar PX, a distributed query engine with its own optimizer that can
@@ -618,7 +620,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   partitions (currently 64), with each partition having its own lock, control
   structure and statistics (XCOM-38)
 
-[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.4..POLARDB_17_STABLE
+[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.5..POLARDB_17_STABLE
+[17.12.5]: https://github.com/awide-labs/polar/compare/v17.12.4..v17.12.5
 [17.12.4]: https://github.com/awide-labs/polar/compare/v17.12.3..v17.12.4
 [17.12.3]: https://github.com/awide-labs/polar/compare/v17.12.2..v17.12.3
 [17.12.2]: https://github.com/awide-labs/polar/compare/v17.12.1..v17.12.2
