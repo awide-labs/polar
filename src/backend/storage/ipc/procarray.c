@@ -1983,6 +1983,7 @@ polar_filter_xids_in_progress(TransactionId *xids, int nxids)
 	TransactionId *other_xids = ProcGlobal->xids;
 	XidCacheStatus *other_subxidstates = ProcGlobal->subxidStates;
 	TransactionId latestCompletedXid;
+	TransactionId newestPending = InvalidTransactionId;
 	bool	   *running;
 	uint64		bitmap[POLAR_XID_BITMAP_WORDS] = {0};
 	bool		overflowed = false;
@@ -2128,11 +2129,17 @@ polar_filter_xids_in_progress(TransactionId *xids, int nxids)
 	latestCompletedXid = GetLatestCompletedXid();
 	for (int i = 0; i < nxids; i++)
 	{
-		if (!running[i] && TransactionIdPrecedes(latestCompletedXid, xids[i]))
+		if (running[i])
+			continue;
+
+		if (TransactionIdPrecedes(latestCompletedXid, xids[i]))
 		{
 			running[i] = true;
 			npending--;
 		}
+		else if (!TransactionIdIsValid(newestPending) ||
+				 TransactionIdFollows(xids[i], newestPending))
+			newestPending = xids[i];
 	}
 
 	mypgxactoff = MyProc->pgxactoff;
@@ -2156,6 +2163,15 @@ polar_filter_xids_in_progress(TransactionId *xids, int nxids)
 
 		pxids = other_subxidstates[pgxactoff].count;
 		pg_read_barrier();		/* pairs with barrier in GetNewTransactionId() */
+
+		/*
+		 * We can ignore the children of main xids that are younger than all
+		 * the xids we're looking for, since they are younger still.
+		 */
+		if ((pxids > 0 || other_subxidstates[pgxactoff].overflowed) &&
+			TransactionIdPrecedes(newestPending, pxid))
+			continue;
+
 		if (pxids > 0)
 		{
 			PGPROC	   *proc = &allProcs[arrayP->pgprocnos[pgxactoff]];
@@ -2186,6 +2202,8 @@ polar_filter_xids_in_progress(TransactionId *xids, int nxids)
 	{
 		if (running[i] || (overflowed && TransactionIdIsInProgress(xids[i])))
 			xids[n++] = xids[i];
+		else
+			cachedXidIsNotInProgress = xids[i];
 	}
 
 	pfree(running);
