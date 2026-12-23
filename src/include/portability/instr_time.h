@@ -178,6 +178,9 @@ GetTimerFrequency(void)
 #define INSTR_TIME_ADD(x,y) \
 	((x).ticks += (y).ticks)
 
+#define INSTR_TIME_ASSIGN(x,y) \
+	((x) = (y))
+
 #define INSTR_TIME_SUBTRACT(x,y) \
 	((x).ticks -= (y).ticks)
 

@@ -3376,8 +3376,13 @@ die(SIGNAL_ARGS)
 	 * rely on latches as they wouldn't work when stdin/stdout is a file.
 	 * Rather ugly, but it's unlikely to be worthwhile to invest much more
 	 * effort just for the benefit of single user mode.
+	 *
+	 * Not under the postmaster.  A backend that got SIGTERM while it was
+	 * blocked in a write has no client output either, and a second SIGTERM
+	 * would make it exit here, on top of its FATAL report.
 	 */
-	if (DoingCommandRead && whereToSendOutput != DestRemote)
+	if (!IsUnderPostmaster &&
+		DoingCommandRead && whereToSendOutput != DestRemote)
 		ProcessInterrupts();
 }
 

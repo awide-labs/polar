@@ -723,6 +723,8 @@ char	   *polardb_version;
 /* polar_release_date, format: YYYYMMDD */
 char	   *polar_release_date;
 
+char	   *polar_instance_name;
+
 char	   *polar_deploy_mode;
 char	   *polar_pfsd_version;
 
@@ -736,6 +738,8 @@ char	   *polar_storage_cluster_name;
 bool		polar_enable_shared_storage_mode = false;
 bool		polar_enable_debug;
 bool		polar_enable_simply_redo_error_log = false;
+bool		polar_enable_send_node_info = false;
+bool		polar_enable_send_cluster_info = false;
 
 /*
  * POLAR: when on, a standby/datamax will not finish promote until it has
@@ -1057,6 +1061,9 @@ const char *const config_group_names[] =
 	[POLAR_PROXY] = gettext_noop("PolarDB Proxy"),
 	[POLAR_CSN] = gettext_noop("PolarDB Commit Sequence Number (CSN)"),
 	[POLAR_NATIVE_POOLER] = gettext_noop("POLAR Native Pooler"),
+	/* POLAR px */
+	[PX_WORKER_IDENTITY] = gettext_noop("Polar PX / Worker Identity"),
+	[PX_ARRAY_TUNING] = gettext_noop("Polar PX / Array Tuning"),
 	/* POLAR end */
 
 	[DEVELOPER_OPTIONS] = gettext_noop("Developer Options"),
@@ -1364,6 +1371,28 @@ struct config_bool ConfigureNamesBool[] =
 		},
 		&polar_enable_zero_copy,
 		true,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_enable_send_node_info", PGC_SIGHUP, UNGROUPED,
+			gettext_noop("Whether send node info"),
+			NULL,
+			GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_SUPERUSER_ONLY | POLAR_GUC_IS_INVISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_enable_send_node_info,
+		false,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_enable_send_cluster_info", PGC_SIGHUP, UNGROUPED,
+			gettext_noop("Whether send cluster info"),
+			NULL,
+			GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_SUPERUSER_ONLY | POLAR_GUC_IS_INVISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_enable_send_cluster_info,
+		false,
 		NULL, NULL, NULL
 	},
 
@@ -4150,6 +4179,21 @@ struct config_int ConfigureNamesInt[] =
 	},
 
 	{
+		{"polar_read_through_max_holes", PGC_USERSET, POLAR_IO_MANAGEMENT,
+			gettext_noop("Sets how many consecutive cached blocks a read may cover."),
+			gettext_noop("A multi-block read normally stops at a block that is "
+						 "already in the buffer pool. A run of up to this many "
+						 "cached blocks is instead read over and the data read "
+						 "for them is discarded, so the read can continue. "
+						 "0 turns this off."),
+			POLAR_GUC_IS_VISIBLE | POLAR_GUC_IS_CHANGEABLE
+		},
+		&polar_read_through_max_holes,
+		8, 0, MAX_IO_COMBINE_LIMIT - 2,
+		NULL, NULL, NULL
+	},
+
+	{
 		{"polar_write_combine_limit", PGC_USERSET, POLAR_IO_MANAGEMENT,
 			gettext_noop("Limit on the size of write combine."),
 			NULL,
@@ -6823,6 +6867,17 @@ struct config_string ConfigureNamesString[] =
 		},
 		&polar_storage_cluster_name,
 		NULL,
+		NULL, NULL, NULL
+	},
+
+	{
+		{"polar_instance_name", PGC_POSTMASTER, UNGROUPED,
+			gettext_noop("PolarDB instance name, the max length is 63."),
+			NULL,
+			GUC_NO_RESET_ALL | GUC_NOT_IN_SAMPLE | GUC_SUPERUSER_ONLY | POLAR_GUC_IS_INVISIBLE | POLAR_GUC_IS_CHANGABLE
+		},
+		&polar_instance_name,
+		"",
 		NULL, NULL, NULL
 	},
 

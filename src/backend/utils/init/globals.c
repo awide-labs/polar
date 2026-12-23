@@ -41,6 +41,13 @@ volatile sig_atomic_t LogMemoryContextPending = false;
 /* POLAR */
 volatile sig_atomic_t MemoryContextDumpPending = false;
 
+/* POLAR px */
+#ifdef USE_PX
+volatile sig_atomic_t QueryFinishPending = false;
+
+/* POLAR end */
+#endif
+
 volatile sig_atomic_t IdleStatsUpdateTimeoutPending = false;
 volatile uint32 InterruptHoldoffCount = 0;
 volatile uint32 QueryCancelHoldoffCount = 0;

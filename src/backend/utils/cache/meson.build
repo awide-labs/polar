@@ -6,6 +6,7 @@ backend_sources += files(
   'evtcache.c',
   'inval.c',
   'lsyscache.c',
+  'lsyscache_px.c',
   'partcache.c',
   'plancache.c',
   'relcache.c',

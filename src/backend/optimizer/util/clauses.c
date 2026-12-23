@@ -5497,3 +5497,9 @@ pull_paramids_walker(Node *node, Bitmapset **context)
 	return expression_tree_walker(node, pull_paramids_walker,
 								  (void *) context);
 }
+
+/* POLAR px */
+#ifdef USE_PX
+#include "clauses_px.c"
+#endif
+/* POLAR end */

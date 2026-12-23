@@ -39,6 +39,17 @@
 #include "storage/ipc.h"
 #include "utils/memutils.h"
 
+#ifdef USE_PX
+#include "access/xlog.h"
+#include "px/px_vars.h"
+
+extern bool px_enable_auth_on_qe;
+extern uint64 px_auth_systemid;
+#ifdef USE_SSL
+extern void px_auth_qc_tls(Port *port);
+#endif
+#endif
+
 /*----------------------------------------------------------------
  * Global authentication functions
  *----------------------------------------------------------------
@@ -368,19 +379,46 @@ set_authn_id(Port *port, const char *id)
 	}
 
 	MyClientConnectionInfo.authn_id = MemoryContextStrdup(TopMemoryContext, id);
-	MyClientConnectionInfo.auth_method = port->hba->auth_method;
+	if (port->hba)
+		MyClientConnectionInfo.auth_method = port->hba->auth_method;
 
 	if (Log_connections)
 	{
-		ereport(LOG,
-				errmsg("connection authenticated: identity=\"%s\" method=%s "
-					   "(%s:%d)",
-					   MyClientConnectionInfo.authn_id,
-					   hba_authname(MyClientConnectionInfo.auth_method),
-					   port->hba->sourcefile, port->hba->linenumber));
+		/*
+		 * PX QC connections bypass HBA processing, so there may be no hba
+		 * record to report the authentication method from.
+		 */
+		if (port->hba)
+			ereport(LOG,
+					errmsg("connection authenticated: identity=\"%s\" method=%s "
+						   "(%s:%d)",
+						   MyClientConnectionInfo.authn_id,
+						   hba_authname(MyClientConnectionInfo.auth_method),
+						   port->hba->sourcefile, port->hba->linenumber));
+		else
+			ereport(LOG,
+					errmsg("connection authenticated: identity=\"%s\"",
+						   MyClientConnectionInfo.authn_id));
 	}
 }
 
+#ifdef USE_PX
+static void
+px_auth_qc(Port *port)
+{
+	if (px_enable_auth_on_qe)
+	{
+#ifdef USE_SSL
+		px_auth_qc_tls(port);
+#else
+		ereport(FATAL,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("authentication failed for query coordinator"),
+				 errdetail("TLS is not supported by this build")));
+#endif
+	}
+}
+#endif
 
 /*
  * Client authentication starts here.  If there is an error, this
@@ -391,6 +429,27 @@ ClientAuthentication(Port *port)
 {
 	int			status = STATUS_ERROR;
 	const char *logdetail = NULL;
+
+#ifdef USE_PX
+
+	/*
+	 * If this is a QC to PX connection, we might be able to short circuit
+	 * client authentication.
+	 */
+	if (px_role == PX_ROLE_PX)
+	{
+		if (px_auth_systemid != GetSystemIdentifier())
+			ereport(FATAL,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("authentication failed for query coordinator"),
+					 errdetail("invalid system id for cluster")));
+
+		px_auth_qc(port);
+		set_authn_id(port, PX_INTERNAL_USER);
+		sendAuthRequest(port, AUTH_REQ_OK, NULL, 0);
+		return;
+	}
+#endif
 
 	/*
 	 * Get the authentication method to use for this frontend/database

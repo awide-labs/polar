@@ -420,6 +420,9 @@ markTargetListOrigin(ParseState *pstate, TargetEntry *tle,
 				tle->resorigcol = ste->resorigcol;
 			}
 			break;
+		case RTE_TABLEFUNCTION:
+		case RTE_VOID:
+			break;
 	}
 }
 
@@ -1681,6 +1684,11 @@ expandRecordVariable(ParseState *pstate, Var *var, int levelsup)
 				/* else fall through to inspect the expression */
 			}
 			break;
+		case RTE_VOID:
+			Assert(false);
+			break;
+		case RTE_TABLEFUNCTION:
+			break;
 	}
 
 	/*
@@ -1864,6 +1872,7 @@ FigureColnameInternal(Node *node, char **name)
 				case ANY_SUBLINK:
 				case ROWCOMPARE_SUBLINK:
 				case CTE_SUBLINK:
+				case NOT_EXISTS_SUBLINK:
 					break;
 			}
 			break;

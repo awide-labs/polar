@@ -90,6 +90,18 @@ enum PolarSessionStatusEnum
 	PNPE_RELEASED,
 };
 
+/*
+ * Values of is_shared_backend_exit: how far the exit of a backend inside the
+ * session has got.  The backend sets STARTED before its PGPROC is free, and
+ * DONE when it will not use the session any more.
+ */
+enum PolarSessionExitEnum
+{
+	PNPE_EXIT_NONE = 0,
+	PNPE_EXIT_STARTED,
+	PNPE_EXIT_DONE,
+};
+
 typedef struct PolarSessionContext
 {
 	int			id;

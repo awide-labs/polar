@@ -36,6 +36,7 @@
 
 /* POLAR: Native Pooler */
 #include "storage/polar_session_context.h"
+#include "utils/faultinjector.h"
 
 /*
  * This flag is set during proc_exit() to change ereport()'s behavior,
@@ -163,13 +164,6 @@ proc_exit(int code)
 	/* Clean up everything that must be cleaned up */
 	proc_exit_prepare(code);
 
-	/* POLAR: Native Pooler - mark session exit */
-	if (IS_POLAR_SESSION_SHARED())
-	{
-		pg_atomic_write_u32(&polar_session()->is_shared_backend_exit, 1);
-	}
-	/* POLAR end */
-
 #ifdef PROFILE_PID_DIR
 	{
 		/*
@@ -224,6 +218,8 @@ proc_exit(int code)
 static void
 proc_exit_prepare(int code)
 {
+	static bool session_exit_marked = false;
+
 	/*
 	 * Once we set this flag, we are committed to exit.  Any ereport() will
 	 * NOT send control back to the main loop, but right back here.
@@ -274,6 +270,21 @@ proc_exit_prepare(int code)
 													   on_proc_exit_list[on_proc_exit_index].arg);
 
 	on_proc_exit_index = 0;
+
+	/*
+	 * Tell the dispatcher that this backend will not use its shared session
+	 * any more.  Here, so that a backend that calls exit() itself does it
+	 * too.  Only once: the dispatcher may free the session right after, and
+	 * another client may get the slot before the atexit callback calls this
+	 * function again.
+	 */
+	if (!session_exit_marked && IS_POLAR_SESSION_SHARED())
+	{
+		session_exit_marked = true;
+		SIMPLE_FAULT_INJECTOR("polar_np_exit_callbacks_done");
+		pg_atomic_write_membarrier_u32(&polar_session()->is_shared_backend_exit,
+									   PNPE_EXIT_DONE);
+	}
 }
 
 /* ------------------

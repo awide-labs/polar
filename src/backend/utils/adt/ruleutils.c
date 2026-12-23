@@ -8163,6 +8163,10 @@ get_name_for_var_field(Var *var, int fieldno,
 				}
 			}
 			break;
+		case RTE_TABLEFUNCTION:
+		case RTE_VOID:
+			/* No references should exist to a deleted RTE. */
+			break;
 	}
 
 	/*
@@ -9302,6 +9306,10 @@ get_rule_expr(Node *node, deparse_context *context,
 					case CTE_SUBLINK:
 						/* This case is unreachable within expressions */
 						appendStringInfoString(buf, "CTE(");
+						Assert(subplan->testexpr == NULL);
+						break;
+					case NOT_EXISTS_SUBLINK:
+						appendStringInfoString(buf, "NOT EXISTS(");
 						Assert(subplan->testexpr == NULL);
 						break;
 				}

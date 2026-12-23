@@ -54,6 +54,12 @@
 /* Define to 1 to build with fault injector. (--enable-fault-injector) */
 #undef FAULT_INJECTOR
 
+/* Define to 1 to build with GPOS debug mode. (--enable-gpos-debug) */
+#undef GPOS_DEBUG
+
+/* Define to 1 to build PX for MacOS (GPOS_Darwin=1) */
+#undef GPOS_Darwin
+
 /* Define to 1 if you have the `append_history' function. */
 #undef HAVE_APPEND_HISTORY
 
@@ -293,6 +299,9 @@
 
 /* Define to 1 if you have the `wldap32' library (-lwldap32). */
 #undef HAVE_LIBWLDAP32
+
+/* Define to 1 if you have the `xerces-c' library (-lxerces-c). */
+#undef HAVE_LIBXERCES_C
 
 /* Define to 1 if you have the `xml2' library (-lxml2). */
 #undef HAVE_LIBXML2
@@ -700,6 +709,15 @@
    your system. */
 #undef PTHREAD_CREATE_JOINABLE
 
+/* Polar PX version */
+#undef PX_VERSION
+
+/* Polar PX Distribute Query version number */
+#undef PX_VERSION_NUMBER
+
+/* Polar PX Distribute Query version string */
+#undef PX_VERSION_STR
+
 /* RELSEG_SIZE is the maximum number of blocks allowed in one disk file. Thus,
    the maximum size of a single file is RELSEG_SIZE * BLCKSZ; relations bigger
    than that are divided into multiple files. RELSEG_SIZE * BLCKSZ must be
@@ -797,6 +815,9 @@
 
 /* Define to 1 to build with PFSD support. (--with-pfsd) */
 #undef USE_PFSD
+
+/* Define to 1 to build with PX optimizer. (--enable-polar-px) */
+#undef USE_PX
 
 /* Define to 1 to use software CRC-32C implementation (slicing-by-8). */
 #undef USE_SLICING_BY_8_CRC32C

@@ -6,6 +6,7 @@ node_support_input_i = [
   'nodes/parsenodes.h',
   'nodes/pathnodes.h',
   'nodes/plannodes.h',
+  'nodes/plannodes_px.h',
   'nodes/execnodes.h',
   'access/amapi.h',
   'access/sdir.h',

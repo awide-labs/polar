@@ -363,3 +363,21 @@ destroyStringInfo(StringInfo str)
 	pfree(str->data);
 	pfree(str);
 }
+
+/* POLAR px */
+/*
+ * initStringInfoOfSize
+ *
+ * Initialize a StringInfoData struct with data buffer of 'size' bytes
+ */
+void
+initStringInfoOfSize(StringInfo str, int size)
+{
+	str->data = (char *) palloc(size);
+	str->maxlen = size;
+	str->len = 0;
+	str->data[0] = '\0';
+	str->cursor = 0;
+}
+
+/* POLAR end */

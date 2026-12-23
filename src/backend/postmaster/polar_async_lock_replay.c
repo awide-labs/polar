@@ -135,8 +135,6 @@ alr_try_to_acquire_lock(void)
 							ALR_XACT_FORMAT_ARGS(alr_xact));
 			alr_release_locks(alr_xact);
 			hash_search(xact_tbl, &alr_xact->xid, HASH_REMOVE, NULL);
-			hash_seq_term(&hash_seq);
-			hash_seq_init(&hash_seq, xact_tbl);
 		}
 	}
 
@@ -333,7 +331,6 @@ polar_alr_launch_worker(void)
 	BackgroundWorkerHandle *handle;
 	BgwHandleStatus status;
 	pid_t		pid;
-	int			times = 0;
 
 	if (!polar_allow_alr())
 		return;
@@ -364,13 +361,6 @@ polar_alr_launch_worker(void)
 				 errhint("More details may be available in the server log.")));
 
 	polar_alr_ctl->handle = handle;
-
-	while (polar_alr_ctl->latch == NULL)
-	{
-		pg_usleep(100000L);		/* 100ms */
-		if (++times > 10)		/* wait for 1s at most */
-			POLAR_ALR_LOG(ERROR, "startup", "%s", "launch worker failed");
-	}
 }
 
 void

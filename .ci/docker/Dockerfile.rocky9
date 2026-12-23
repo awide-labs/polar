@@ -49,6 +49,7 @@ RUN dnf install -y \
         python3-devel \
         readline-devel \
         tcl-devel \
+        xerces-c-devel \
         zlib-devel \
         && \
     dnf --enablerepo=crb install -y \

@@ -1233,6 +1233,50 @@ build_guc_variables(void)
 			ELOG_PNP(DEBUG1, "conf with assign_hook is shared '%s'", conf->gen.name);
 	}
 
+#ifdef USE_PX
+	/* POLAR px */
+	for (i = 0; ConfigureNamesBool_px[i].gen.name; i++)
+	{
+		struct config_bool *conf = &ConfigureNamesBool_px[i];
+
+		conf->gen.vartype = PGC_BOOL;
+		num_vars++;
+	}
+
+	for (i = 0; ConfigureNamesInt_px[i].gen.name; i++)
+	{
+		struct config_int *conf = &ConfigureNamesInt_px[i];
+
+		conf->gen.vartype = PGC_INT;
+		num_vars++;
+	}
+
+	for (i = 0; ConfigureNamesReal_px[i].gen.name; i++)
+	{
+		struct config_real *conf = &ConfigureNamesReal_px[i];
+
+		conf->gen.vartype = PGC_REAL;
+		num_vars++;
+	}
+
+	for (i = 0; ConfigureNamesString_px[i].gen.name; i++)
+	{
+		struct config_string *conf = &ConfigureNamesString_px[i];
+
+		conf->gen.vartype = PGC_STRING;
+		num_vars++;
+	}
+
+	for (i = 0; ConfigureNamesEnum_px[i].gen.name; i++)
+	{
+		struct config_enum *conf = &ConfigureNamesEnum_px[i];
+
+		conf->gen.vartype = PGC_ENUM;
+		num_vars++;
+	}
+	/* POLAR end */
+#endif							/* USE_PX */
+
 	/*
 	 * Create hash table with 20% slack
 	 */
@@ -1258,10 +1302,6 @@ build_guc_variables(void)
 											  &found);
 		Assert(!found);
 		hentry->gucvar = gucvar;
-
-		/* POLAR: parameter manage check flag */
-		polar_parameter_manage_check_flag(gucvar);
-		/* POLAR end */
 	}
 
 	for (i = 0; ConfigureNamesInt[i].gen.name; i++)
@@ -1274,10 +1314,6 @@ build_guc_variables(void)
 											  &found);
 		Assert(!found);
 		hentry->gucvar = gucvar;
-
-		/* POLAR: parameter manage check flag */
-		polar_parameter_manage_check_flag(gucvar);
-		/* POLAR end */
 	}
 
 	for (i = 0; ConfigureNamesReal[i].gen.name; i++)
@@ -1290,10 +1326,6 @@ build_guc_variables(void)
 											  &found);
 		Assert(!found);
 		hentry->gucvar = gucvar;
-
-		/* POLAR: parameter manage check flag */
-		polar_parameter_manage_check_flag(gucvar);
-		/* POLAR end */
 	}
 
 	for (i = 0; ConfigureNamesString[i].gen.name; i++)
@@ -1306,10 +1338,6 @@ build_guc_variables(void)
 											  &found);
 		Assert(!found);
 		hentry->gucvar = gucvar;
-
-		/* POLAR: parameter manage check flag */
-		polar_parameter_manage_check_flag(gucvar);
-		/* POLAR end */
 	}
 
 	for (i = 0; ConfigureNamesEnum[i].gen.name; i++)
@@ -1322,13 +1350,93 @@ build_guc_variables(void)
 											  &found);
 		Assert(!found);
 		hentry->gucvar = gucvar;
-
-		/* POLAR: parameter manage check flag */
-		polar_parameter_manage_check_flag(gucvar);
-		/* POLAR end */
 	}
 
+#ifdef USE_PX
+	/* POLAR px */
+	for (i = 0; ConfigureNamesBool_px[i].gen.name; i++)
+	{
+		struct config_generic *gucvar = &ConfigureNamesBool_px[i].gen;
+
+		hentry = (GUCHashEntry *) hash_search(guc_hashtab,
+											  &gucvar->name,
+											  HASH_ENTER,
+											  &found);
+		Assert(!found);
+		hentry->gucvar = gucvar;
+	}
+
+	for (i = 0; ConfigureNamesInt_px[i].gen.name; i++)
+	{
+		struct config_generic *gucvar = &ConfigureNamesInt_px[i].gen;
+
+		hentry = (GUCHashEntry *) hash_search(guc_hashtab,
+											  &gucvar->name,
+											  HASH_ENTER,
+											  &found);
+		Assert(!found);
+		hentry->gucvar = gucvar;
+	}
+
+	for (i = 0; ConfigureNamesReal_px[i].gen.name; i++)
+	{
+		struct config_generic *gucvar = &ConfigureNamesReal_px[i].gen;
+
+		hentry = (GUCHashEntry *) hash_search(guc_hashtab,
+											  &gucvar->name,
+											  HASH_ENTER,
+											  &found);
+		Assert(!found);
+		hentry->gucvar = gucvar;
+	}
+
+	for (i = 0; ConfigureNamesString_px[i].gen.name; i++)
+	{
+		struct config_generic *gucvar = &ConfigureNamesString_px[i].gen;
+
+		hentry = (GUCHashEntry *) hash_search(guc_hashtab,
+											  &gucvar->name,
+											  HASH_ENTER,
+											  &found);
+		Assert(!found);
+		hentry->gucvar = gucvar;
+	}
+
+	for (i = 0; ConfigureNamesEnum_px[i].gen.name; i++)
+	{
+		struct config_generic *gucvar = &ConfigureNamesEnum_px[i].gen;
+
+		hentry = (GUCHashEntry *) hash_search(guc_hashtab,
+											  &gucvar->name,
+											  HASH_ENTER,
+											  &found);
+		Assert(!found);
+		hentry->gucvar = gucvar;
+	}
+	/* POLAR end */
+#endif							/* USE_PX */
+
 	Assert(num_vars == hash_get_num_entries(guc_hashtab));
+
+	{
+		struct config_generic **guc_vars;
+		int			num_guc_vars;
+
+		guc_vars = get_guc_variables(&num_guc_vars);
+
+#ifdef USE_PX
+		/* POLAR px */
+		px_assign_sync_flag(guc_vars, num_guc_vars, true /* predefine */ );
+		/* POLAR end */
+#endif							/* USE_PX */
+
+		/* POLAR: parameter manage check flag */
+		for (i = 0; i < num_guc_vars; i++)
+			polar_parameter_manage_check_flag(guc_vars[i]);
+		/* POLAR end */
+
+		pfree(guc_vars);
+	}
 }
 
 /*
@@ -7386,6 +7494,17 @@ call_bool_check_hook(struct config_bool *conf, bool *newval, void **extra,
 	return true;
 }
 
+#ifdef USE_PX
+/* POLAR px */
+int
+px_get_num_guc_variables(void)
+{
+	return hash_get_num_entries(guc_hashtab);
+}
+
+/* POLAR end */
+#endif							/* USE_PX */
+
 static bool
 call_int_check_hook(struct config_int *conf, int *newval, void **extra,
 					GucSource source, int elevel)
@@ -8615,9 +8734,10 @@ polar_session_last_reported(const char *name)
 
 /*
  * Record val as what the current shared session's client was last sent for
- * the named variable.  Out of session memory the old record is dropped rather
- * than raising an error at the idle point; like a failed strdup() of
- * last_reported, that only costs a duplicate report.
+ * the named variable.  Full session memory dedicates the backend, and the
+ * record goes to private memory.  Only if that fails too, the old record is
+ * dropped rather than raising an error at the idle point.  Like a failed
+ * strdup() of last_reported, that only costs a duplicate report.
  */
 static void
 polar_session_set_last_reported(const char *name, const char *val)

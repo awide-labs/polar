@@ -474,7 +474,7 @@ static void verifyBackupPageConsistency(XLogReaderState *record);
 static bool recoveryStopsBefore(XLogReaderState *record);
 static bool recoveryStopsAfter(XLogReaderState *record);
 static char *getRecoveryStopReason(void);
-static void recoveryPausesHere(bool endOfRecovery);
+void		recoveryPausesHere(bool endOfRecovery);
 static bool recoveryApplyDelay(XLogReaderState *record);
 static void ConfirmRecoveryPaused(void);
 
@@ -2342,8 +2342,21 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record,
 	/*
 	 * POLAR RSC: replica needs to redo, to keep RSC entries in shared memory
 	 * accurate.
+	 *
+	 * Records before redo_start_lsn are replayed only to keep the WAL
+	 * machinery consistent; their logindex effects are not parsed (see the
+	 * parse gate in polar_logindex_redo.c), so no RSC entries are updated for
+	 * them either.  Call the replica callbacks only for records that the
+	 * parse path will actually see, otherwise a truncate that shrinks a
+	 * relation is skipped while an insert that grew it is still applied,
+	 * leaving a stale block count in the RSC cache.
+	 *
+	 * A lazy lookup (e.g. the WAL prefetcher calling smgrnblocks()) can still
+	 * create an entry for such a relation before the gate, but it seeds the
+	 * entry from the real file size, so it stays correct.
 	 */
 	if (POLAR_RSC_REPLICA_ENABLED() &&
+		xlogreader->ReadRecPtr >= redo_start_lsn &&
 		(rsc_replica_redo = polar_rsc_replica_redo_cb[record->xl_rmid].redo) != NULL)
 		(void) rsc_replica_redo(xlogreader);
 	/* POLAR end */
@@ -3444,7 +3457,7 @@ getRecoveryStopReason(void)
  * the paused state starts at the end of recovery because of
  * recovery_target_action=pause, and false otherwise.
  */
-static void
+void
 recoveryPausesHere(bool endOfRecovery)
 {
 	/* Don't pause unless users can connect! */

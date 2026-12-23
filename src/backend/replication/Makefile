@@ -26,6 +26,10 @@ OBJS = \
 	walreceiverfuncs.o \
 	walsender.o
 
+ifeq ($(enable_polar_px),yes)
+OBJS += polar_cluster_info.o
+endif
+
 SUBDIRS = logical
 
 include $(top_srcdir)/src/backend/common.mk

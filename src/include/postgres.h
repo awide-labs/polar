@@ -42,6 +42,13 @@
 #ifndef POSTGRES_H
 #define POSTGRES_H
 
+/* POLAR px */
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+/* POLAR end */
+
 #include "c.h"
 #include "utils/elog.h"
 #include "utils/palloc.h"
@@ -575,5 +582,11 @@ extern Datum Float8GetDatum(float8 X);
 #else
 #define NON_EXEC_STATIC static
 #endif
+
+/* POLAR px */
+#ifdef __cplusplus
+}
+#endif
+/* POLAR end */
 
 #endif							/* POSTGRES_H */

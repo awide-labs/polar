@@ -938,6 +938,39 @@ test_logindex(PG_FUNCTION_ARGS)
 	PG_RETURN_INT32(0);
 }
 
+PG_FUNCTION_INFO_V1(test_logindex_promote);
+Datum
+test_logindex_promote(PG_FUNCTION_ARGS)
+{
+	bool		inactive = PG_GETARG_BOOL(0);
+	bool		overlap = PG_GETARG_BOOL(1);
+	log_index_snapshot logindex_snapshot = test_logindex_snapshot;
+	BufferTag	tag = {0};
+	log_index_lsn_info_t entry = {&tag, InvalidXLogRecPtr, InvalidXLogRecPtr};
+	uint32		key = LOG_INDEX_MEM_TBL_HASH_PAGE(&tag);
+	log_index_mem_table active;
+
+	/* Reload the last table saved by test_logindex() for each case. */
+	pg_atomic_write_u32(&logindex_snapshot->state, 0);
+	polar_logindex_snapshot_init(logindex_snapshot, UINT64_MAX, 1, true, false);
+	Assert(logindex_snapshot->meta.max_idx_table_id > 0);
+
+	/* Bypass duplicate filtering to model a table retained across a reset. */
+	entry.lsn = logindex_snapshot->meta.max_lsn - (overlap ? 1 : 0);
+	log_index_insert_lsn(logindex_snapshot, &entry, key);
+	if (inactive)
+	{
+		/* A different LSN prefix closes the table without flushing it. */
+		entry.lsn += UINT64CONST(1) << 32;
+		log_index_insert_lsn(logindex_snapshot, &entry, key);
+	}
+
+	active = LOG_INDEX_MEM_TBL_ACTIVE();
+	polar_replica_promote_logindex(logindex_snapshot, false);
+	PG_RETURN_BOOL(active == LOG_INDEX_MEM_TBL_ACTIVE() &&
+				   LOG_INDEX_MEM_TBL_STATE(active) == LOG_INDEX_MEM_TBL_STATE_ACTIVE);
+}
+
 Size
 test_logindex_request_shmem_size(void)
 {

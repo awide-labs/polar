@@ -207,4 +207,12 @@ extern void SharedRecordTypmodRegistryInit(SharedRecordTypmodRegistry *,
 
 extern void SharedRecordTypmodRegistryAttach(SharedRecordTypmodRegistry *);
 
+#ifdef USE_PX
+/* POLAR px */
+extern int32 getNextRecordTypmod(void);
+extern List *build_tuple_node_list(int start);
+
+/* POLAR end */
+#endif
+
 #endif							/* TYPCACHE_H */

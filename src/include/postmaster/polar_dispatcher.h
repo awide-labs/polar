@@ -86,6 +86,7 @@ typedef struct PolarDispatcherProc
 								 * dispatcher read/write. */
 	int			id;				/* proxy worker id */
 	volatile int pid;			/* proxy worker pid */
+	volatile bool stopping;		/* got SIGTERM: gets no new client */
 	int			n_clients;		/* total number of clients */
 	int			n_ssl_clients;	/* number of clients using SSL connection */
 	int			n_idle_clients; /* number of idle clients */

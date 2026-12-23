@@ -164,4 +164,13 @@ struct LOCALLOCK;
 extern void ResourceOwnerRememberLock(ResourceOwner owner, struct LOCALLOCK *locallock);
 extern void ResourceOwnerForgetLock(ResourceOwner owner, struct LOCALLOCK *locallock);
 
+#ifdef USE_PX
+/* POLAR px */
+typedef void (*ResourceWalkerCallback) (const struct ResourceOwnerData *owner);
+extern void PxResourceOwnerWalker(ResourceOwner owner,
+								  ResourceWalkerCallback callback);
+
+/* POLAR end */
+#endif
+
 #endif							/* RESOWNER_H */

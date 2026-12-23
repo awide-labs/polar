@@ -83,6 +83,11 @@ int			polar_max_super_conns;
 
 /* POLAR end */
 
+#ifdef USE_PX
+extern void TerminatePXOPT(void);
+extern MemoryContext px_OptimizerMemoryContext;
+#endif
+
 static HeapTuple GetDatabaseTuple(const char *dbname);
 static HeapTuple GetDatabaseTupleByOid(Oid dboid);
 static void PerformAuthentication(Port *port);
@@ -1551,8 +1556,30 @@ process_settings(Oid databaseid, Oid roleid)
 static void
 ShutdownPostgres(int code, Datum arg)
 {
+	/*
+	 * Tell the dispatcher that this backend exits inside the session.  It
+	 * must know before ProcKill() frees the PGPROC.  Then it does not free
+	 * the session until proc_exit() marks the exit done.
+	 */
+	if (IS_POLAR_SESSION_SHARED())
+		pg_atomic_write_membarrier_u32(&polar_session()->is_shared_backend_exit,
+									   PNPE_EXIT_STARTED);
+
 	/* Make sure we've killed any active transaction */
 	AbortOutOfAnyTransaction();
+
+#ifdef USE_PX
+
+	/*
+	 * The PXOPT libraries are initialized lazily on first use (see
+	 * px_optimize_query()), so only clean them up if that happened.
+	 */
+	if (px_OptimizerMemoryContext != NULL)
+	{
+		TerminatePXOPT();
+		MemoryContextDelete(px_OptimizerMemoryContext);
+	}
+#endif
 
 	/*
 	 * The dispatcher frees the session's memory once this process is gone,

@@ -63,6 +63,7 @@ tests += {
       't/056_standby_snapshot_export.pl',
       't/058_shutdown_crash_restart.pl',
       't/060_multixact_crashed_updater.pl',
+      't/062_scram_replication_libpq_symbols.pl',
     ],
   },
 }

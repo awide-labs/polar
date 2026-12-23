@@ -117,7 +117,8 @@
 /* POLAR */
 #define READ_BOOL_FIELD_OPTIONAL(fldname, defvalue) \
 	do { \
-		if (PROBE_NEXT_TOKEN(":"CppAsString(fldname), sizeof(CppAsString(fldname)))) \
+		if (PROBE_NEXT_TOKEN(":" CppAsString(fldname), \
+							 sizeof(CppAsString(fldname)))) \
 		{ \
 			READ_BOOL_FIELD(fldname); \
 		} \
@@ -132,6 +133,12 @@
 	token = pg_strtok(&length);		/* skip :fldname */ \
 	token = pg_strtok(&length);		/* get field value */ \
 	local_node->fldname = nullable_string(token, length)
+
+/* Read a 16-bit signed integer field (anything written as ":fldname %hd") */
+#define READ_INT16_FIELD(fldname) \
+	token = pg_strtok(&length);		/* skip :fldname */ \
+	token = pg_strtok(&length);		/* get field value */ \
+	local_node->fldname = atoi(token)
 
 /* Read a parse location field (and possibly throw away the value) */
 #ifdef WRITE_READ_PARSE_PLAN_TREES
@@ -270,6 +277,120 @@ readBitmapset(void)
  * Support functions for nodes with custom_read_write attribute or
  * special_read_write attribute
  */
+
+static PlannedStmt *
+_readPlannedStmt(void)
+{
+	READ_LOCALS(PlannedStmt);
+	int			slice_index;
+
+	READ_ENUM_FIELD(commandType, CmdType);
+	READ_UINT64_FIELD(queryId);
+	READ_BOOL_FIELD(hasReturning);
+	READ_BOOL_FIELD(hasModifyingCTE);
+	READ_BOOL_FIELD(canSetTag);
+	READ_BOOL_FIELD(transientPlan);
+	READ_BOOL_FIELD(dependsOnRole);
+	READ_BOOL_FIELD(parallelModeNeeded);
+	READ_INT_FIELD(jitFlags);
+	READ_NODE_FIELD(planTree);
+	READ_NODE_FIELD(rtable);
+	READ_NODE_FIELD(permInfos);
+	READ_NODE_FIELD(resultRelations);
+	READ_NODE_FIELD(appendRelations);
+	READ_NODE_FIELD(subplans);
+	READ_BITMAPSET_FIELD(rewindPlanIDs);
+	READ_NODE_FIELD(rowMarks);
+	READ_NODE_FIELD(relationOids);
+	READ_NODE_FIELD(invalItems);
+	READ_NODE_FIELD(paramExecTypes);
+	READ_NODE_FIELD(utilityStmt);
+	READ_LOCATION_FIELD(stmt_location);
+	READ_LOCATION_FIELD(stmt_len);
+
+	/* POLAR px */
+	if (PROBE_NEXT_TOKEN(":planGen", sizeof(":planGen") - 1))
+	{
+		READ_INT_FIELD(planGen);
+		READ_INT_FIELD(nParamExec);
+		READ_INT_FIELD(numSlices);
+		READ_UINT64_FIELD(query_mem);
+
+		token = pg_strtok(&length); /* skip :subplan_sliceIds */
+		local_node->subplan_sliceIds =
+			readIntCols(list_length(local_node->subplans));
+
+		local_node->slices = palloc0(local_node->numSlices *
+									 sizeof(PlanSlice));
+
+		if (local_node->numSlices > 0)
+		{
+			for (slice_index = 0; slice_index < local_node->numSlices;
+				 slice_index++)
+			{
+				READ_INT_FIELD(slices[slice_index].sliceIndex);
+				READ_INT_FIELD(slices[slice_index].parentIndex);
+				READ_INT_FIELD(slices[slice_index].gangType);
+				READ_INT_FIELD(slices[slice_index].numsegments);
+				READ_INT_FIELD(slices[slice_index].worker_idx);
+				READ_BOOL_FIELD(slices[slice_index].directDispatch.isDirectDispatch);
+				READ_NODE_FIELD(slices[slice_index].directDispatch.contentIds);
+			}
+		}
+		else
+		{
+			token = pg_strtok(&length); /* skip :slices */
+			token = pg_strtok(&length); /* consume the null marker */
+		}
+	}
+	else
+	{
+		local_node->planGen = PLANGEN_PG;
+		local_node->nParamExec = 0;
+		local_node->subplan_sliceIds = NULL;
+		local_node->numSlices = 0;
+		local_node->slices = NULL;
+		local_node->query_mem = 0;
+	}
+	/* POLAR end */
+
+	READ_DONE();
+}
+
+/* POLAR px */
+static Flow *
+_readFlow(void)
+{
+	READ_LOCALS(Flow);
+
+	READ_ENUM_FIELD(flotype, FlowType);
+	READ_INT_FIELD(worker_idx);
+	READ_INT_FIELD(numsegments);
+
+	READ_DONE();
+}
+
+static SerializedParamExternData *
+_readSerializedParamExternData(void)
+{
+	READ_LOCALS(SerializedParamExternData);
+
+	READ_BOOL_FIELD(isnull);
+	READ_INT16_FIELD(pflags);
+	READ_OID_FIELD(ptype);
+	READ_INT16_FIELD(plen);
+	READ_BOOL_FIELD(pbyval);
+
+	token = pg_strtok(&length); /* skip :paramvalue */
+	if (local_node->isnull)
+		token = pg_strtok(&length); /* skip "<>" */
+	else
+		local_node->value = readDatum(local_node->pbyval);
+
+	READ_DONE();
+}
+
+/* POLAR end */
 
 static Const *
 _readConst(void)
@@ -697,3 +818,20 @@ READ_SCALAR_ARRAY(readOidCols, Oid, atooid)
 /* READ_SCALAR_ARRAY(readIndexCols, Index, atoui) */
 READ_SCALAR_ARRAY(readIntCols, int, atoi)
 READ_SCALAR_ARRAY(readBoolCols, bool, strtobool)
+
+/* POLAR px */
+/*
+ * readNodeFromBinaryString -
+ *	   reverse of nodeToBinaryStringFast() in outfuncs.c
+ *
+ * The payload is a textual node representation, so all we need is the usual
+ * stringToNode() entry point.  The length argument is informational only.
+ */
+#ifdef USE_PX
+Node *
+readNodeFromBinaryString(const char *str_arg, int len pg_attribute_unused())
+{
+	return (Node *) stringToNode(str_arg);
+}
+#endif							/* USE_PX */
+/* POLAR end */

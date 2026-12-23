@@ -56,6 +56,7 @@ my @all_input_files = qw(
   nodes/parsenodes.h
   nodes/pathnodes.h
   nodes/plannodes.h
+  nodes/plannodes_px.h
   nodes/execnodes.h
   access/amapi.h
   access/sdir.h
@@ -125,6 +126,20 @@ my @no_equal;
 my @no_query_jumble;
 # node types we don't want read support for
 my @no_read;
+
+# PX nodes that must be readable even though their headers are marked no_read:
+# the PX executor deserializes them on the worker side.
+my @px_force_read = qw(DMLActionExpr);
+
+# PX nodes that must be copyable even though their headers are marked no_copy:
+# nodeFuncs.c can duplicate such expressions via copyObject().
+my @px_force_copy = qw(DMLActionExpr);
+
+# PX structs whose headers are nodetag_only but which are sent between the QC
+# and the workers, so they still need out/read support.  Their out/read
+# functions are hand-written (Datum fields etc.), like PlannedStmt.
+my @px_custom_read_write = qw(Flow SerializedParamExternData);
+
 # node types we don't want read/write support for
 my @no_read_write;
 # node types that have handmade read/write support
@@ -135,7 +150,7 @@ my @nodetag_only;
 # types that are copied by straight assignment
 my @scalar_types = qw(
   bits32 bool char double int int8 int16 int32 int64 long uint8 uint16 uint32 uint64
-  AclMode AttrNumber Cardinality Cost Index Oid RelFileNumber Selectivity Size StrategyNumber SubTransactionId TimeLineID XLogRecPtr
+  AclMode AttrNumber Cardinality Cost DirectDispatchInfo Index Oid RelFileNumber Selectivity Size StrategyNumber SubTransactionId TimeLineID XLogRecPtr
 );
 
 # collect enum types
@@ -576,6 +591,9 @@ foreach my $infile (@ARGV)
 	close $ifh;
 }    # for each file
 
+# PX overrides for headers whose attributes we cannot change here.
+@no_copy = grep { !elem $_, @px_force_copy } @no_copy;
+
 
 ## write output
 
@@ -613,20 +631,29 @@ printf $nt $header_comment, 'nodetags.h';
 
 my $tagno = 0;
 my $last_tag = undef;
+my %nodetag_owner;
 foreach my $n (@node_types, @extra_tags)
 {
 	next if elem $n, @abstract_types;
+	my $number;
+
 	if (defined $manual_nodetag_number{$n})
 	{
 		# do not change $tagno or $last_tag
-		print $nt "\tT_${n} = $manual_nodetag_number{$n},\n";
+		$number = $manual_nodetag_number{$n};
 	}
 	else
 	{
-		$tagno++;
+		$number = ++$tagno;
 		$last_tag = $n;
-		print $nt "\tT_${n} = $tagno,\n";
 	}
+
+	die
+	  "$n: nodetag number $number is already assigned to $nodetag_owner{$number}\n"
+	  if exists $nodetag_owner{$number};
+	$nodetag_owner{$number} = $n;
+
+	print $nt "\tT_${n} = $number,\n";
 }
 
 # verify that last auto-assigned nodetag stays stable
@@ -644,6 +671,7 @@ my $node_includes = '';
 foreach my $infile (sort @ARGV)
 {
 	$infile =~ s!.*src/include/!!;
+	next if $infile eq 'nodes/plannodes_px.h';
 	$node_includes .= qq{#include "$infile"\n};
 }
 
@@ -914,11 +942,11 @@ print $rff $node_includes;
 foreach my $n (@node_types)
 {
 	next if elem $n, @abstract_types;
-	next if elem $n, @nodetag_only;
+	next if elem $n, @nodetag_only and !(elem $n, @px_custom_read_write);
 	next if elem $n, @no_read_write;
 	next if elem $n, @special_read_write;
 
-	my $no_read = (elem $n, @no_read);
+	my $no_read = (elem $n, @no_read) && !(elem $n, @px_force_read);
 
 	# output format starts with upper case node type name
 	my $N = uc $n;
@@ -932,7 +960,7 @@ foreach my $n (@node_types)
 	  . "\t\treturn (Node *) _read${n}();\n"
 	  unless $no_read;
 
-	next if elem $n, @custom_read_write;
+	next if elem $n, @custom_read_write or elem $n, @px_custom_read_write;
 
 	print $off "
 static void
@@ -1092,6 +1120,10 @@ _read${n}(void)
 			print $off "\tWRITE_FLOAT_FIELD($f.per_tuple);\n";
 			print $rff "\tREAD_FLOAT_FIELD($f.startup);\n" unless $no_read;
 			print $rff "\tREAD_FLOAT_FIELD($f.per_tuple);\n" unless $no_read;
+		}
+		elsif ($t eq 'DirectDispatchInfo')
+		{
+			# PX runtime data; it is not serialized in the original PX code.
 		}
 		elsif ($t eq 'Selectivity')
 		{

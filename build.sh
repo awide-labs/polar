@@ -174,7 +174,7 @@ pfsd=on
 compiler_flag="-g -Wall -fno-omit-frame-pointer"
 lto_flag=""
 # disable origin rpath config because of our own rpath config in LDFLAGS
-configure_flag="--enable-depend --with-uuid=e2fs --disable-rpath --with-segsize=128"
+configure_flag="--enable-depend --with-uuid=e2fs --disable-rpath --with-segsize=128 --enable-polar-px"
 make_flag=""
 initdb_flag="-k -A trust"
 jobs=`getconf _NPROCESSORS_ONLN`
@@ -232,6 +232,11 @@ if [[ $debug == "on" ]]; then
   configure_flag+=" --enable-debug --enable-cassert --enable-tap-tests --enable-injection-points --enable-fault-injector"
 else
   compiler_flag+=" -O2"
+  # the CPU baseline of the x86-64 release packages; -ffp-contract=off keeps
+  # floating-point results the same as in the generic build
+  if [[ $(uname -m) == "x86_64" ]]; then
+    compiler_flag+=" -march=x86-64-v3 -mtune=haswell -ffp-contract=off"
+  fi
   cc_cmd=${CC:-gcc}
   if [[ $($cc_cmd -dM -E - </dev/null 2>/dev/null) != *__clang__* &&
         $($cc_cmd -dumpversion 2>/dev/null | cut -d. -f1) -ge 11 ]]; then

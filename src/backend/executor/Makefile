@@ -79,4 +79,12 @@ OBJS = \
 	tqueue.o \
 	tstoreReceiver.o
 
+ifeq ($(enable_polar_px),yes)
+OBJS += \
+	execUtils_px.o \
+	nodeMotion_px.o \
+	nodeAssertOp_px.o \
+	execAmi_px.o
+endif
+
 include $(top_srcdir)/src/backend/common.mk

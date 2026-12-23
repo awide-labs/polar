@@ -139,7 +139,9 @@ filter_by_attributes() {
     text="${line#*$'\t'}"
     lineno="${text%%$'\t'*}"
     text="${text#*$'\t'}"
-    if ! printf '%s' "${exempt}" | grep -qxF -- "${path}"; then
+    # Not "printf | grep -q": grep exits on the first match, printf then
+    # dies of SIGPIPE, and pipefail reports an exempt path as not exempt.
+    if ! grep -qxF -- "${path}" <<< "${exempt}"; then
       echo "${path}:${lineno}: ${text}"
     fi
   done

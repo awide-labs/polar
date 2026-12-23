@@ -210,6 +210,7 @@ bool		polar_rsc_optimize_drop_buffers;
  */
 int			polar_bulk_read_size = 16;
 int			polar_write_combine_limit = DEFAULT_WRITE_COMBINE_LIMIT;
+int			polar_read_through_max_holes = 8;
 bool		polar_force_write_combine = false;
 bool		polar_flush_buffer_nowait = true;
 
@@ -1342,6 +1343,14 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 {
 	int			actual_nblocks = *nblocks;
 	int			io_buffers_len = 0;
+	int			io_holes = 0;
+	int			hit_run = 0;
+
+	StaticAssertStmt(MAX_IO_COMBINE_LIMIT <= PG_IOV_MAX,
+					 "polar_io_hit_mask needs a bit per block of a read");
+
+	memset(operation->polar_io_hit_mask, 0,
+		   sizeof(operation->polar_io_hit_mask));
 
 	Assert(*nblocks > 0);
 	Assert(*nblocks <= MAX_IO_COMBINE_LIMIT);
@@ -1371,14 +1380,28 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			 * single buffer hit, or it could be a hit that follows a readable
 			 * range.  We don't want to create more than one readable range,
 			 * so we stop here.
+			 *
+			 * Unless polar_read_through_max_holes allows it, in which case a
+			 * short run of hits after a readable block is read over: the read
+			 * stays one range, and WaitReadBuffers() discards the data read
+			 * for the hits.  Hits after the last miss are not part of the
+			 * read, so a run that never reaches another miss costs nothing.
 			 */
-			actual_nblocks = i + 1;
-			break;
+			if (i == 0 || ++hit_run > polar_read_through_max_holes)
+			{
+				actual_nblocks = i + 1;
+				break;
+			}
 		}
 		else
 		{
 			/* Extend the readable range to cover this block. */
-			io_buffers_len++;
+			for (int j = i - hit_run; j < i; j++)
+				operation->polar_io_hit_mask[j / BITS_PER_BITMAPWORD] |=
+					(bitmapword) 1 << (j % BITS_PER_BITMAPWORD);
+			io_holes += hit_run;
+			hit_run = 0;
+			io_buffers_len = i + 1;
 		}
 	}
 	*nblocks = actual_nblocks;
@@ -1392,6 +1415,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 	operation->flags = flags;
 	operation->nblocks = actual_nblocks;
 	operation->io_buffers_len = io_buffers_len;
+	operation->polar_io_holes = io_holes;
 
 	if (flags & READ_BUFFERS_ISSUE_ADVICE)
 	{
@@ -1464,6 +1488,41 @@ StartReadBuffer(ReadBuffersOperation *operation,
 	return result;
 }
 
+/*
+ * Destination for blocks a read covers only to stay one range (see
+ * polar_read_through_max_holes).  Its contents are never looked at, so all
+ * such blocks, even within one read, can share it.
+ */
+static PGIOAlignedBlock polar_read_through_page;
+
+/*
+ * Was operation->buffers[i] a hit inside the read range when pinned?
+ */
+static inline bool
+polar_io_was_hit(const ReadBuffersOperation *operation, int i)
+{
+	return (operation->polar_io_hit_mask[i / BITS_PER_BITMAPWORD] >>
+			(i % BITS_PER_BITMAPWORD)) & 1;
+}
+
+/*
+ * Can WaitReadBuffers() read over this buffer?  Only if it is valid:
+ * our pin keeps it that way.  A buffer another backend is reading must be
+ * waited for, since that read may fail and leave it to us.
+ */
+static inline bool
+polar_read_through_buffer_ok(Buffer buffer)
+{
+	BufferDesc *bufHdr;
+
+	if (BufferIsLocal(buffer))
+		bufHdr = GetLocalBufferDescriptor(-buffer - 1);
+	else
+		bufHdr = GetBufferDescriptor(buffer - 1);
+
+	return (pg_atomic_read_u32(&bufHdr->state) & BM_VALID) != 0;
+}
+
 static inline bool
 WaitReadBuffersCanStartIO(Buffer buffer, bool nowait)
 {
@@ -1490,11 +1549,16 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 
 	/*
 	 * Currently operations are only allowed to include a read of some range,
-	 * with an optional extra buffer that is already pinned at the end.  So
-	 * nblocks can be at most one more than io_buffers_len.
+	 * followed by buffers that are already pinned and valid.  Without
+	 * read-through there is at most one of those.  With read-through the
+	 * range may also contain hits (polar_io_hit_mask), and up to
+	 * polar_read_through_max_holes + 1 may follow it.
 	 */
-	Assert((operation->nblocks == operation->io_buffers_len) ||
-		   (operation->nblocks == operation->io_buffers_len + 1));
+	Assert(operation->nblocks >= operation->io_buffers_len);
+	Assert(operation->io_buffers_len == 0 ||
+		   (!polar_io_was_hit(operation, 0) &&
+			!polar_io_was_hit(operation, operation->io_buffers_len - 1) &&
+			operation->polar_io_holes < operation->io_buffers_len));
 
 	/* Find the range of the physical read we need to perform. */
 	nblocks = operation->io_buffers_len;
@@ -1528,9 +1592,9 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 	 * but another backend completed the read".
 	 */
 	if (persistence == RELPERSISTENCE_TEMP)
-		pgBufferUsage.local_blks_read += nblocks;
+		pgBufferUsage.local_blks_read += nblocks - operation->polar_io_holes;
 	else
-		pgBufferUsage.shared_blks_read += nblocks;
+		pgBufferUsage.shared_blks_read += nblocks - operation->polar_io_holes;
 
 	for (int i = 0; i < nblocks; ++i)
 	{
@@ -1540,6 +1604,15 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 		instr_time	io_start;
 		BlockNumber io_first_block;
 		int			polar_repeat_read_start;
+		int			io_holes = 0;
+
+		/*
+		 * A hit when pinned, inside the range only for read-through. It is
+		 * valid, and StartReadBuffers() already reported it done; don't wait
+		 * on a concurrent write of it below.
+		 */
+		if (polar_io_was_hit(operation, i))
+			continue;
 
 		/*
 		 * Skip this block if someone else has already completed it.  If an
@@ -1575,12 +1648,60 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 		 * for the head block, so we should get on with that I/O as soon as
 		 * possible.  We'll come back to this block again, above.
 		 */
-		while ((i + 1) < nblocks &&
-			   WaitReadBuffersCanStartIO(buffers[i + 1], true))
+		while ((i + 1) < nblocks)
 		{
+			int			h;
+
+			if (!WaitReadBuffersCanStartIO(buffers[i + 1], true))
+			{
+				/*
+				 * buffers[i + 1] is valid already, or another backend is
+				 * reading it.  If it and the next few are valid and a buffer
+				 * we can read follows within polar_read_through_max_holes,
+				 * read over the valid ones into a scratch page and keep
+				 * going.  Check each hole before probing past it: a true
+				 * return from WaitReadBuffersCanStartIO() means we now own
+				 * the I/O on that buffer, so it must join this read.
+				 */
+				for (h = 1; h <= polar_read_through_max_holes &&
+					 i + 1 + h < nblocks; h++)
+				{
+					if (!polar_read_through_buffer_ok(buffers[i + h]))
+					{
+						h = polar_read_through_max_holes + 1;
+						break;
+					}
+					if (WaitReadBuffersCanStartIO(buffers[i + 1 + h], true))
+						break;
+				}
+				if (h > polar_read_through_max_holes || i + 1 + h >= nblocks)
+					break;
+
+				while (h-- > 0)
+				{
+					i++;
+
+					/*
+					 * A miss when pinned that someone else has read since:
+					 * report it done, as the head-of-loop check would.
+					 */
+					if (!polar_io_was_hit(operation, i))
+						TRACE_POSTGRESQL_BUFFER_READ_DONE(forknum, blocknum + i,
+														  operation->smgr->smgr_rlocator.locator.spcOid,
+														  operation->smgr->smgr_rlocator.locator.dbOid,
+														  operation->smgr->smgr_rlocator.locator.relNumber,
+														  operation->smgr->smgr_rlocator.backend,
+														  true);
+
+					io_buffers[io_buffers_len] = InvalidBuffer;
+					io_pages[io_buffers_len++] = polar_read_through_page.data;
+					io_holes++;
+				}
+			}
+
 			/* Must be consecutive block numbers. */
 			Assert(BufferGetBlockNumber(buffers[i + 1]) ==
-				   BufferGetBlockNumber(buffers[i]) + 1);
+				   io_first_block + io_buffers_len);
 
 			io_buffers[io_buffers_len] = buffers[++i];
 			io_pages[io_buffers_len++] = BufferGetBlock(buffers[i]);
@@ -1595,6 +1716,29 @@ repeat_read:
 		Assert(polar_repeat_read_start < io_buffers_len);
 		polar_prepare_backend_redo(operation);
 
+		if (io_holes > 0 && message_level_is_interesting(DEBUG2))
+		{
+			int			holes = 0;
+
+			for (int j = polar_repeat_read_start; j < io_buffers_len; ++j)
+			{
+				if (io_buffers[j] == InvalidBuffer)
+					holes++;
+			}
+			elog(DEBUG2, "read %d blocks of relation %u/%u/%u fork %d from block %u, reading over %d cached",
+				 io_buffers_len - polar_repeat_read_start,
+				 operation->smgr->smgr_rlocator.locator.spcOid,
+				 operation->smgr->smgr_rlocator.locator.dbOid,
+				 operation->smgr->smgr_rlocator.locator.relNumber,
+				 forknum,
+				 io_first_block + polar_repeat_read_start,
+				 holes);
+		}
+
+		/*
+		 * pg_stat_io counts every block transferred, holes included, so it
+		 * shows the extra I/O read-through costs.
+		 */
 		io_start = pgstat_prepare_io_time(track_io_timing);
 		smgrreadv(operation->smgr, forknum,
 				  io_first_block + polar_repeat_read_start,
@@ -1608,6 +1752,15 @@ repeat_read:
 		{
 			BufferDesc *bufHdr;
 			Block		bufBlock;
+
+			/*
+			 * A read-through hole.  The buffer is valid already or being read
+			 * by someone else; its data in the scratch page is discarded
+			 * unchecked, so a torn page on storage can't trigger a repeat
+			 * read and nothing is replayed onto it.
+			 */
+			if (io_buffers[j] == InvalidBuffer)
+				continue;
 
 			if (persistence == RELPERSISTENCE_TEMP)
 			{
@@ -1656,9 +1809,9 @@ repeat_read:
 											  false);
 		}
 
-		VacuumPageMiss += io_buffers_len;
+		VacuumPageMiss += io_buffers_len - io_holes;
 		if (VacuumCostActive)
-			VacuumCostBalance += VacuumCostPageMiss * io_buffers_len;
+			VacuumCostBalance += VacuumCostPageMiss * (io_buffers_len - io_holes);
 	}
 }
 

@@ -70,7 +70,7 @@ sub new
 	$node_primary->safe_psql(
 		$params{dbname},
 		'CREATE extension polar_monitor',
-		timeout => 10);
+		timeout => $PostgreSQL::Test::Utils::timeout_default);
 
 	bless $self, $class;
 

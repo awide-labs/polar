@@ -13,6 +13,7 @@
 
 #include "access/xlogbackup.h"
 #include "access/xlogdefs.h"
+#include "access/xlogutils.h"
 #include "datatype/timestamp.h"
 #include "lib/stringinfo.h"
 #include "nodes/pg_list.h"
@@ -306,6 +307,9 @@ extern XLogRecPtr polar_get_consistent_lsn(void);
 extern void polar_checkpointer_do_reload(void);
 extern void polar_set_available_state(bool state);
 extern bool polar_get_available_state(void);
+extern bool polar_in_master_mode(void);
+extern void polar_set_hot_standby_state(HotStandbyState state);
+extern HotStandbyState polar_get_hot_standby_state(void);
 extern void polar_set_bgwriter_pid(pid_t pid);
 extern pid_t polar_get_bgwriter_pid(void);
 

@@ -128,6 +128,9 @@
 /* POLAR */
 #include "access/polar_csnlog.h"
 #include "access/polar_csn_mvcc_vars.h"
+#ifdef USE_PX
+#include "replication/polar_cluster_info.h"
+#endif
 #include "utils/faultinjector.h"
 /* POLAR end */
 
@@ -803,6 +806,9 @@ typedef struct XLogCtlData
 
 	/* Record polar node type and polar vfs state */
 	pg_atomic_uint32 polar_node_state;
+
+	/* POLAR: put standbyState into shared memory */
+	HotStandbyState polar_hot_standby_state;
 
 	/* POLAR: Oldest data lsn applied by any slot */
 	pg_atomic_uint64 oldest_apply_lsn;
@@ -8574,6 +8580,8 @@ StartupXLOG(void)
 
 		/* POLAR: Set node type to be primary */
 		polar_set_node_type(POLAR_PRIMARY);
+		/* POLAR: Set polar_hot_standby_state to be STANDBY_DISABLED */
+		polar_set_hot_standby_state(STANDBY_DISABLED);
 		if (endOfRecoveryInfo->polar_logindex_promote_ro)
 		{
 			/*
@@ -10078,7 +10086,13 @@ CreateCheckPoint(int flags)
 			 */
 			if (!shutdown)
 			{
-				TransactionId truncate_xid = GetOldestNonRemovableTransactionId(NULL);
+				/*
+				 * VACUUM can still consult the CSN log for XIDs at or above
+				 * its TransactionXmin.  The tuple removal horizon ignores
+				 * PROC_IN_VACUUM, so use the same horizon as pg_subtrans to
+				 * protect those lookups.
+				 */
+				TransactionId truncate_xid = GetOldestTransactionIdConsideredRunning();
 
 				/*
 				 * Make sure truncate csnlog with xid less than
@@ -13114,6 +13128,43 @@ polar_calc_min_used_lsn(bool is_contain_replication_slot)
 }
 
 /*
+ * POLAR: judge node type is master or not, no matter whether polar_enable_shared_storage_mode
+ * is true.
+ *
+ * Note that if current node is not a master, this function will call the
+ * polar_node_type that will access the XLogCtl. So if the XLogCtl has not been
+ * initialed, for example the process is in reaper, please DO NOT call this
+ * function. It might be a good idea to use the polar_local_node_type.
+ */
+bool
+polar_in_master_mode(void)
+{
+	/* the node type must not be unknown */
+	Assert(polar_local_node_type != POLAR_UNKNOWN);
+
+	/*
+	 * For master, we can use local polar node type, because it would not be
+	 * changed after start.
+	 */
+	if (polar_local_node_type == POLAR_PRIMARY)
+		return true;
+
+	/*
+	 * If replica promote to master, we should update the type to master in
+	 * shared memory. So if local node type is not master, we should check its
+	 * value in shared memory, if it is promoted recently, it's time to record
+	 * the latest node type to local.
+	 */
+	if (polar_get_node_type() == POLAR_PRIMARY)
+	{
+		polar_local_node_type = POLAR_PRIMARY;
+		return true;
+	}
+
+	return false;
+}
+
+/*
  * POLAR: Wait for checkpointer process to create the last restartpoint
  */
 void
@@ -13159,6 +13210,25 @@ polar_exit_archive_recovery(EndOfWalRecoveryInfo *endOfRecoveryInfo)
 }
 
 /*
+ * POLAR: interface to set and get hot_standby_state.
+ */
+void
+polar_set_hot_standby_state(HotStandbyState state)
+{
+	if (UsedShmemSegAddr != NULL && XLogCtl != NULL)
+		XLogCtl->polar_hot_standby_state = state;
+}
+
+HotStandbyState
+polar_get_hot_standby_state(void)
+{
+	if (UsedShmemSegAddr != NULL && XLogCtl != NULL)
+		return XLogCtl->polar_hot_standby_state;
+	else
+		return STANDBY_DISABLED;
+}
+
+/*
  * POLAR: interface to set and get polar_available_state.
  */
 void
@@ -13166,8 +13236,10 @@ polar_set_available_state(bool state)
 {
 	if (!polar_shmem_is_detach() && XLogCtl != NULL)
 		XLogCtl->polar_available_state = state;
-	/* FIXME: cluster info is not ready yet */
-	/* polar_update_cluster_info(); */
+#ifdef USE_PX
+	if (polar_enable_px)
+		polar_update_cluster_info();
+#endif
 }
 
 bool

@@ -398,7 +398,9 @@ backend_reschedule(BackendChannel* backend)
 			backend = NULL;
 		}
 
-		if (!list_empty(&pool->pending_clients_list))
+		/* While the dispatcher stops, waiting clients get no backend. */
+		if (!list_empty(&pool->pending_clients_list) &&
+			!polar_my_dispatcher->shutdown)
 		{
 			/* Has pending clients: serve one of them */
 			if (backend)
@@ -562,6 +564,20 @@ PT_THREAD(client_read_and_parse_command(ClientChannel* client, int32* msg_len_re
 	return PT_ENDED;
 }
 
+/*
+ * Read the client's answer to an authentication request.  Read the backend
+ * too.  The backend sends nothing here, but it can exit on SIGTERM.  If we do
+ * not read its end of file, the dispatcher loop spins until the client
+ * answers.
+ */
+static
+PT_THREAD(client_read_auth_answer(ClientChannel* client, int32* msg_len_ret))
+{
+	if (unlikely(backend_channel_read(client->backend) == PT_EXITED_ERROR))
+		return PT_EXITED_ERROR;
+	return client_read_and_parse_command(client, msg_len_ret);
+}
+
 static
 PT_THREAD(backend_read_and_parse_command(BackendChannel* client, int32* msg_len_ret))
 {
@@ -719,6 +735,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, backend_read_and_parse_command(client->backend, &client->pt_tmp.msg_len));
 	if (client->backend->buf[0] != 'R') /* error replay, rejected by hba check */
 	{
+		client->pt_tmp.is_error_response = true;
 		client->backend->tx_size = client->pt_tmp.msg_len;
 		PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, client_channel_write(client));
 		goto error;
@@ -731,7 +748,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 		PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, client_channel_write(client));
 
 		/* client --> dispatcher: encrypted password command */
-		PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, client_read_and_parse_command(client, &client->pt_tmp.msg_len));
+		PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, client_read_auth_answer(client, &client->pt_tmp.msg_len));
 
 		/* dispatcher --> backend: encrypted password command */
 		client->tx_size = client->pt_tmp.msg_len;
@@ -742,6 +759,7 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 
 		if (client->backend->buf[0] != 'R')  /* error replay, auth failed */
 		{
+			client->pt_tmp.is_error_response = true;
 			client->backend->tx_size = client->pt_tmp.msg_len;
 			PT_WAIT_THREAD_HANDLE_ERROR(&client->pt, client_channel_write(client));
 			goto error;
@@ -1067,12 +1085,21 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 		 */
 		if (pg_atomic_read_u32(&client->session->status) == PNPE_ACTIVE &&
 			client->session->current_pid == client->backend->backend_pid)
-			PT_WAIT_UNTIL(&client->pt, pg_atomic_read_u32(&client->session->is_shared_backend_exit) == 1);
+			PT_WAIT_UNTIL(&client->pt, pg_atomic_read_u32(&client->session->is_shared_backend_exit) == PNPE_EXIT_DONE);
 		backend_channel_hangout(client->backend);
 		Assert(NULL == client->backend);
 		/* drop all remaining client input */
 		client->rx_pos = client->tx_pos = client->tx_size = 0;
 		client->received_command_count = 0;
+
+		/*
+		 * The backend sends no error to a client that has not logged in.  So
+		 * at shutdown, the dispatcher sends the FATAL to this client below.
+		 */
+		if (polar_my_dispatcher->shutdown &&
+			!client->session->info->is_inited &&
+			!client->pt_tmp.is_error_response)
+			client->is_signal_terminating = true;
 	}
 
 	/*
@@ -1081,9 +1108,12 @@ PT_THREAD(fiber_client_main(ClientChannel* client, ScheduleSource schedule_sourc
 	 * The question is about the client's session, not the dispatcher's own:
 	 * this process never runs one.  Sessions that are already closed had their
 	 * temporary tables removed by the Terminate handling, or by their
-	 * dedicated backend as it exited.
+	 * dedicated backend as it exited.  Do not fetch a backend while the
+	 * dispatcher stops.  A pooled session has a temporary schema only inside
+	 * a transaction, and the backend aborts this transaction when it exits.
 	 */
 	if (NULL == client->backend &&
+		!polar_my_dispatcher->shutdown &&
 		client->session != NULL &&
 		pg_atomic_read_u32(&client->session->status) < PNPE_CLOSED &&
 		polar_session_has_temp_namespace(client->session))
@@ -1534,6 +1564,17 @@ client_attach_register(ClientChannel* client)
 	if (unlikely(!list_empty(&client->pending_list_node)))
 		return;
 
+	/*
+	 * While the dispatcher stops, the client gets no backend.
+	 * dispatcher_drain() closes the client.  Until then, do not read its
+	 * socket, as for a client in the queue.
+	 */
+	if (unlikely(polar_my_dispatcher->shutdown))
+	{
+		client_channel_read_pause(client);
+		return;
+	}
+
 	client->is_idle = false;
 	client->pool->n_idle_clients -= 1;
 	client->pool->dispatcher->proc->n_idle_clients -= 1;
@@ -1924,6 +1965,16 @@ PT_THREAD(client_channel_write_self(ClientChannel* client))
 	while (client->tx_pos < client->tx_size)
 	{
 		ssize_t rc;
+#ifdef FAULT_INJECTOR
+		/* a full client socket, for tests */
+		if (SIMPLE_FAULT_INJECTOR("polar_np_client_socket_full") ==
+			FaultInjectorTypeEnable)
+		{
+			rc = -1;
+			errno = EAGAIN;
+		}
+		else
+#endif
 #ifdef USE_SSL
 		if (client->session->info->client_port->ssl_in_use)
 		{
@@ -2436,6 +2487,11 @@ static
 PT_THREAD(launch_new_backend(SessionPool* pool))
 {
 	BackendChannel* backend;
+
+	/* While the dispatcher stops, no client gets a backend, so start none. */
+	if (unlikely(polar_my_dispatcher->shutdown))
+		return PT_ENDED;
+
 	backend = backend_channel_create(pool->dispatcher);
 	backend->pool = pool;
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, backend->pipes) < 0)
@@ -2675,6 +2731,17 @@ dispatcher_create(PolarDispatcherProc* proc)
 	INIT_LIST_HEAD(&dispatcher->hangout_backends_list);
 	dispatcher->proc = proc;
 
+	/* A dispatcher that exited before this one may have left wrong counts. */
+	proc->n_clients = 0;
+	proc->n_ssl_clients = 0;
+	proc->n_idle_clients = 0;
+	proc->n_pending_clients = 0;
+	proc->n_startup_clients = 0;
+	proc->n_pools = 0;
+	proc->n_backends = 0;
+	proc->n_idle_backends = 0;
+	proc->n_dedicated_backends = 0;
+
 	dispatcher->postmaster.type = PCT_Dispatcher;
 	dispatcher->postmaster.magic = CHANNEL_MAGIC;
 	dispatcher->postmaster.post_sock = proc->pipes[1];
@@ -2903,6 +2970,160 @@ free_answered_backends(void)
 }
 
 /*
+ * Send the client the FATAL error that die() sends.  Do not wait if the
+ * socket is full.  Skip a client that sent Terminate, and one that a write
+ * has failed for.  The caller skips a client with a half-written message.
+ */
+static void
+report_termination_to_client(ClientChannel *client)
+{
+	Port	   *port = client->session->info->client_port;
+	char		msg[5 + sizeof(termination_fields)];
+	uint32		len = pg_hton32(4 + sizeof(termination_fields));
+
+	if (client->is_terminating || client->is_write_finished)
+		return;
+
+	msg[0] = 'E';
+	memcpy(msg + 1, &len, sizeof(len));
+	memcpy(msg + 5, termination_fields, sizeof(termination_fields));
+#ifdef USE_SSL
+	if (port->ssl_in_use)
+	{
+		int			waitfor = 0;
+
+		(void) be_tls_write(port, msg, sizeof(msg), &waitfor);
+	}
+	else
+#endif
+		(void) secure_raw_write(port, msg, sizeof(msg));
+}
+
+/*
+ * Whether dispatcher_drain() can stop waiting for this backend.  The
+ * dispatcher stops reading a backend while its client does not read the
+ * results.  So it may never see the end of file of a backend that has exited.
+ * Stop waiting when the PGPROC of the backend is free, unless the backend is
+ * still exiting inside the client's session.
+ *
+ * A backend marks the start of such an exit in ShutdownPostgres(), which
+ * runs before the PGPROC is freed.  So the mark is there by now.  The status
+ * of the session does not tell: a dedicated backend closes its session at the
+ * start of its exit.
+ */
+static bool
+backend_exited_unread(BackendChannel *backend)
+{
+	PolarSessionContext *session;
+
+	if (!backend->is_gone || (backend->events & WL_SOCKET_READABLE))
+		return false;
+	if (backend->client == NULL)
+		return true;
+
+	session = backend->client->session;
+	if (pg_atomic_read_membarrier_u32(&session->is_shared_backend_exit) !=
+		PNPE_EXIT_STARTED)
+		return true;
+
+	SIMPLE_FAULT_INJECTOR("polar_np_exit_awaited");
+	return false;
+}
+
+/*
+ * dispatcher_loop() calls this in each iteration after the dispatcher gets
+ * SIGTERM.  The cleanup after the loop frees all sessions that are left.  So
+ * the loop must run until no backend can be in a session.
+ *
+ * Once per wait timeout, a call sends SIGTERM to every backend, also to
+ * backends that started since.  It closes each client that has no backend, if
+ * no backend is in the client's session.  The other clients close when their
+ * backend exits.  Their sessions are freed after the backend has left them.
+ * A client with a half-written message of the dispatcher is left to its
+ * fiber, or to the cleanup after the loop.
+ *
+ * Returns true when there is nothing left to wait for.
+ */
+static bool
+dispatcher_drain(void)
+{
+	static bool reported = false;
+	static TimestampTz next_signal = 0;
+	bool		send_signal = false;
+	HASH_SEQ_STATUS seq;
+	SessionPool *pool;
+	int			n_backends = 0;
+	int			n_leaving = 0;
+
+	if (approximate_current_timestamp >= next_signal)
+	{
+		send_signal = true;
+		next_signal = approximate_current_timestamp +
+			DISPATCHER_WAIT_TIMEOUT * USECS_PER_MSEC;
+	}
+
+	hash_seq_init(&seq, polar_my_dispatcher->pools);
+	while ((pool = hash_seq_search(&seq)) != NULL)
+	{
+		ClientChannel *client;
+		ClientChannel *tmp_client;
+		BackendChannel *backend;
+
+		list_for_each_entry_safe(client, tmp_client,
+								 &pool->live_clients_list, list_node)
+		{
+			PolarSessionContext *session = client->session;
+
+			if (client->backend != NULL)
+				continue;
+
+			/* The client's last backend may still be leaving the session. */
+			if (pg_atomic_read_u32(&session->status) == PNPE_ACTIVE)
+			{
+				if (pg_atomic_read_u32(&session->is_shared_backend_exit) !=
+					PNPE_EXIT_DONE)
+					n_leaving++;
+				continue;
+			}
+
+			/*
+			 * client_channel_write_self() waits for the client's socket, so a
+			 * message is half written.  The FATAL would land inside it, and
+			 * closing would cut it.
+			 */
+			if (client->events & WL_SOCKET_WRITEABLE)
+				continue;
+
+			report_termination_to_client(client);
+			client_channel_hangout(client);
+		}
+
+		list_for_each_entry(backend, &pool->live_backends_list, list_node)
+		{
+			if (backend_proc_lock(backend))
+			{
+				if (send_signal)
+					(void) polar_np_kill(backend->backend_pid, SIGTERM);
+				backend_proc_unlock(backend);
+			}
+			else if (backend_exited_unread(backend))
+				continue;
+			n_backends++;
+		}
+	}
+
+	if (!reported && n_backends > 0)
+		ereport(LOG,
+				(errmsg_plural("dispatcher %d is waiting for %d backend to exit",
+							   "dispatcher %d is waiting for %d backends to exit",
+							   n_backends,
+							   polar_my_dispatcher_id, n_backends)));
+	reported = true;
+
+	return n_backends == 0 && n_leaving == 0;
+}
+
+/*
  * Main dispatcher loop
  */
 static void
@@ -2910,10 +3131,11 @@ dispatcher_loop()
 {
 	int i, n_ready;
 	WaitEvent ready[MAX_READY_EVENTS];
+	bool		drained = false;
 	approximate_current_timestamp = GetCurrentTimestamp();
 
 	/* Main loop */
-	while (!polar_my_dispatcher->shutdown)
+	while (!drained)
 	{
 		ClientChannel*  client;
 		BackendChannel* backend;
@@ -3051,6 +3273,13 @@ dispatcher_loop()
 		}
 
 		/*
+		 * Call it before the removals below, so that they free the clients
+		 * that it closes.
+		 */
+		if (unlikely(polar_my_dispatcher->shutdown))
+			drained = dispatcher_drain();
+
+		/*
 		 * Delayed deallocation of disconnected channels.
 		 * We can not delete channels immediately because of presence of peer events.
 		 */
@@ -3102,6 +3331,7 @@ dispatcher_loop()
 		ClientChannel* 		tmp_client;
 		BackendChannel* 	backend;
 		BackendChannel* 	tmp_backend;
+		MemoryContext		memory_context;
 		ELOG_PNP(DEBUG1, "dispatcher exit  %d", polar_my_dispatcher_id);
 
 		hash_seq_init(&seq, polar_my_dispatcher->pools);
@@ -3125,8 +3355,26 @@ dispatcher_loop()
 		}
 		closesocket(polar_my_dispatcher->postmaster.post_sock);
 
+		/*
+		 * A client is in no pool before its startup packet, and while it is
+		 * handed back to the postmaster.  No backend was ever in its session.
+		 */
+		for (i = 0; i < MaxPolarSessionsPerDispatcher; i++)
+		{
+			int			id;
+			PolarSessionContext *session;
+
+			id = polar_my_dispatcher_id * MaxPolarSessionsPerDispatcher + i;
+			session = &polar_session_contexts[id];
+			if (pg_atomic_read_u32(&session->status) != PNPE_RELEASED)
+				polar_session_delete(session);
+		}
+
+		/* handle_sigterm() must not write to the freed dispatcher */
+		memory_context = polar_my_dispatcher->memory_context;
+		polar_my_dispatcher = NULL;
 		MemoryContextSwitchTo(TopMemoryContext);
-		MemoryContextDelete(polar_my_dispatcher->memory_context);
+		MemoryContextDelete(memory_context);
 	}
 }
 
@@ -3138,6 +3386,7 @@ handle_sigterm(SIGNAL_ARGS)
 {
 	if (polar_my_dispatcher)
 		polar_my_dispatcher->shutdown = true;
+	polar_dispatcher_proc[polar_my_dispatcher_id].stopping = true;
 }
 
 static void

@@ -21,6 +21,12 @@ SUBDIRS += polar_resource_manager
 SUBDIRS += polar_smgrperf
 SUBDIRS += polar_worker
 
+# PolarPX provides the SQL-callable helpers only when the server is built
+# with PX; the shared library refers to backend symbols that exist otherwise.
+ifeq ($(enable_polar_px),yes)
+SUBDIRS += polar_px
+endif
+
 ifeq ($(enable_minimal),no)
 # will be ignored under minimal mode
 # sort extention by names, less git conflict

@@ -70,4 +70,10 @@ typedef PG_INT64_TYPE pg_int64;
 #define PG_DIAG_SOURCE_LINE		'L'
 #define PG_DIAG_SOURCE_FUNCTION 'R'
 
+/*
+ * Process tag attached to errors raised on PX workers.  This header is
+ * included before pg_config.h, hence the tag cannot be guarded by USE_PX.
+ */
+#define PG_DIAG_PX_PROCESS_TAG 'g'
+
 #endif							/* POSTGRES_EXT_H */

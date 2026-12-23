@@ -148,7 +148,7 @@ SET effective_cache_size TO 16384;
 CREATE VIEW settings AS
 SELECT name, setting, category
   FROM pg_settings
- WHERE category LIKE 'Query Tuning%'
+ WHERE (category LIKE 'Query Tuning%' AND name NOT LIKE 'polar\_%')
     OR name = 'client_min_messages'
  ORDER BY category, name;
 SELECT * FROM settings;

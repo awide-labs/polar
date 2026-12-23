@@ -1956,7 +1956,8 @@ GetConnectionProxyWorkload(int id)
  * so to support order balancing we should do some smart work here.
  *
  * Only a running dispatcher is chosen, NULL if there is none.  A slot that is
- * not running can show the least workload and would win otherwise.
+ * not running can show the least workload and would win otherwise.  So can a
+ * stopping dispatcher, which refuses every new client.
  */
 static PolarDispatcherProc *
 polar_select_dispatcher(void)
@@ -1984,7 +1985,7 @@ polar_select_dispatcher(void)
 			{
 				PolarDispatcherProc *proc = &polar_dispatcher_proc[(start + i) % polar_np_dispatcher_count];
 
-				if (proc->pid != 0)
+				if (proc->pid != 0 && !proc->stopping)
 					return proc;
 			}
 			return NULL;
@@ -1994,7 +1995,8 @@ polar_select_dispatcher(void)
 			{
 				uint64		workload;
 
-				if (polar_dispatcher_proc[i].pid == 0)
+				if (polar_dispatcher_proc[i].pid == 0 ||
+					polar_dispatcher_proc[i].stopping)
 					continue;
 
 				workload = GetConnectionProxyWorkload(i);
@@ -5949,6 +5951,7 @@ polar_dispatcher_worker_start(int id)
 		return;
 #endif
 
+	polar_dispatcher_proc[id].stopping = false;
 	pid = postmaster_child_launch(B_POLAR_DISPATCHER,
 								  (char *) &id, sizeof(id), NULL);
 	if (pid < 0)

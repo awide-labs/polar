@@ -2431,3 +2431,18 @@ polar_validate_data_dir(const char *dir_name)
 		*p = '/';
 	}
 }
+
+#ifdef USE_PX
+/* POLAR px */
+/*
+ * get AuthenticatedUserIsSuperuser
+ */
+bool
+px_authenticated_user_is_superuser(void)
+{
+	Assert(OidIsValid(AuthenticatedUserId));
+	return superuser_arg(GetAuthenticatedUserId());
+}
+
+/* POLAR end */
+#endif

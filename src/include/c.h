@@ -426,6 +426,12 @@ typedef void (*pg_funcptr_t) (void);
  */
 #define FLEXIBLE_ARRAY_MEMBER	/* empty */
 
+#ifdef USE_PX
+/* POLAR px */
+#define PG_FUNCNAME_MACRO	__func__
+/* POLAR end */
+#endif
+
 /*
  * Does the compiler support #pragma GCC system_header? We optionally use it
  * to avoid warnings that we can't fix (e.g. in the perl headers).
@@ -692,6 +698,15 @@ typedef TransactionId MultiXactId;
 
 typedef uint32 MultiXactOffset;
 
+#ifdef USE_PX
+/* POLAR px */
+typedef uint32 DistributedTransactionId;
+#define InvalidDistributedTransactionId	((DistributedTransactionId) 0)
+#define FirstDistributedTransactionId	((DistributedTransactionId) 1)
+#define LastDistributedTransactionId	((DistributedTransactionId) 0xffffffff)
+/* POLAR end */
+#endif
+
 typedef uint32 CommandId;
 
 #define FirstCommandId	((CommandId) 0)
@@ -897,11 +912,28 @@ typedef NameData *Name;
 #define Assert(condition)	((void)true)
 #define AssertMacro(condition)	((void)true)
 
+#ifdef USE_PX
+/* POLAR px */
+#define AssertArg(condition)	((void)true)
+#define AssertState(condition)	((void)true)
+#define AssertImply(condition1, condition2)	((void)true)
+/* POLAR end */
+#endif
+
 #elif defined(FRONTEND)
 
 #include <assert.h>
 #define Assert(p) assert(p)
 #define AssertMacro(p)	((void) assert(p))
+
+#ifdef USE_PX
+/* POLAR px */
+#define AssertArg(condition) assert(condition)
+#define AssertState(condition) assert(condition)
+#define AssertImply(condition1, condition2) \
+	assert(!(condition1) || (condition2))
+/* POLAR end */
+#endif
 
 #else							/* USE_ASSERT_CHECKING && !FRONTEND */
 
@@ -924,6 +956,25 @@ typedef NameData *Name;
 #define AssertMacro(condition) \
 	((void) ((condition) || \
 			 (ExceptionalCondition(#condition, __FILE__, __LINE__), 0)))
+
+#ifdef USE_PX
+/* POLAR px */
+#define AssertArg(condition) \
+	do { \
+		if (!(condition)) \
+			ExceptionalCondition(#condition, __FILE__, __LINE__); \
+	} while (0)
+
+#define AssertState(condition) \
+	do { \
+		if (!(condition)) \
+			ExceptionalCondition(#condition, __FILE__, __LINE__); \
+	} while (0)
+
+#define AssertImply(condition1, condition2) \
+	Assert(!(condition1) || (condition2))
+/* POLAR end */
+#endif
 
 #endif							/* USE_ASSERT_CHECKING && !FRONTEND */
 
@@ -1107,6 +1158,30 @@ extern void ExceptionalCondition(const char *conditionName,
 		} \
 		else \
 			memset(_start, _val, _len); \
+	} while (0)
+
+/*
+ * MemSetTest/MemSetLoop are a variant version that allow all the tests in
+ * MemSet to be done at compile time in cases where "val" and "len" are
+ * constants *and* we know the "start" pointer must be word-aligned.
+ * If MemSetTest succeeds, then it is okay to use MemSetLoop, otherwise use
+ * MemSetAligned.  Beware of multiple evaluations of the arguments when using
+ * this approach.
+ */
+#define MemSetTest(val, len) \
+	( ((len) & LONG_ALIGN_MASK) == 0 && \
+	(len) <= MEMSET_LOOP_LIMIT && \
+	MEMSET_LOOP_LIMIT != 0 && \
+	(val) == 0 )
+
+#define MemSetLoop(start, val, len) \
+	do \
+	{ \
+		long * _start = (long *) (start); \
+		long * _stop = (long *) ((char *) _start + (Size) (len)); \
+	\
+		while (_start < _stop) \
+			*_start++ = 0; \
 	} while (0)
 
 

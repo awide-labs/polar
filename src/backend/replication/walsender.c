@@ -99,6 +99,9 @@
 
 /* POLAR */
 #include "access/polar_logindex_redo.h"
+#ifdef USE_PX
+#include "replication/polar_cluster_info.h"
+#endif
 #include "storage/polar_fd.h"
 /* Minimum interval used by walsender for stats flushes, in ms */
 #define WALSENDER_STATS_FLUSH_INTERVAL         1000
@@ -2704,6 +2707,21 @@ ProcessStandbyMessage(void)
 			polar_process_standby_promote();
 			break;
 
+#ifdef USE_PX
+
+			/*
+			 * POLAR: 'm' means node info.  Handled regardless of
+			 * polar_enable_px: with PX off no new standby sends it, but a
+			 * standby running an older binary may still do so during a
+			 * rolling upgrade, and the connection must not be killed.
+			 * polar_process_node_info() checks that a replication slot
+			 * exists, so this cannot be abused to crash a walsender.
+			 */
+		case 'm':
+			polar_process_node_info(&reply_message);
+			break;
+#endif
+
 		default:
 			ereport(COMMERROR,
 					(errcode(ERRCODE_PROTOCOL_VIOLATION),
@@ -3442,6 +3460,12 @@ WalSndLoop(WalSndSendDataCallback send_data)
 		 */
 		if (POLAR_WALSND_RECEIVE_PROMOTE() && !polar_walrcv_receive_promote_reply)
 			polar_send_promote_reply();
+
+#ifdef USE_PX
+		/* Only primary sends cluster topology info to standby/replica nodes */
+		if (polar_is_primary())
+			polar_send_cluster_info(&output_message);
+#endif
 
 		/* Try to flush pending output to the client */
 		if (pq_flush_if_writable() != 0)

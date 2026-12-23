@@ -734,6 +734,8 @@ enable_minimal
 enable_fault_injector
 with_linux_dist
 with_deploy_mode
+enable_gpos_debug
+enable_polar_px
 autodepend
 PKG_CONFIG_LIBDIR
 PKG_CONFIG_PATH
@@ -813,6 +815,7 @@ infodir
 docdir
 oldincludedir
 includedir
+runstatedir
 localstatedir
 sharedstatedir
 sysconfdir
@@ -859,6 +862,8 @@ with_wal_blocksize
 with_llvm
 enable_depend
 enable_cassert
+enable_polar_px
+enable_gpos_debug
 with_deploy_mode
 with_linux_dist
 enable_fault_injector
@@ -964,6 +969,7 @@ datadir='${datarootdir}'
 sysconfdir='${prefix}/etc'
 sharedstatedir='${prefix}/com'
 localstatedir='${prefix}/var'
+runstatedir='${localstatedir}/run'
 includedir='${prefix}/include'
 oldincludedir='/usr/include'
 docdir='${datarootdir}/doc/${PACKAGE_TARNAME}'
@@ -1216,6 +1222,15 @@ do
   | -silent | --silent | --silen | --sile | --sil)
     silent=yes ;;
 
+  -runstatedir | --runstatedir | --runstatedi | --runstated \
+  | --runstate | --runstat | --runsta | --runst | --runs \
+  | --run | --ru | --r)
+    ac_prev=runstatedir ;;
+  -runstatedir=* | --runstatedir=* | --runstatedi=* | --runstated=* \
+  | --runstate=* | --runstat=* | --runsta=* | --runst=* | --runs=* \
+  | --run=* | --ru=* | --r=*)
+    runstatedir=$ac_optarg ;;
+
   -sbindir | --sbindir | --sbindi | --sbind | --sbin | --sbi | --sb)
     ac_prev=sbindir ;;
   -sbindir=* | --sbindir=* | --sbindi=* | --sbind=* | --sbin=* \
@@ -1353,7 +1368,7 @@ fi
 for ac_var in	exec_prefix prefix bindir sbindir libexecdir datarootdir \
 		datadir sysconfdir sharedstatedir localstatedir includedir \
 		oldincludedir docdir infodir htmldir dvidir pdfdir psdir \
-		libdir localedir mandir
+		libdir localedir mandir runstatedir
 do
   eval ac_val=\$$ac_var
   # Remove trailing slashes.
@@ -1506,6 +1521,7 @@ Fine tuning of the installation directories:
   --sysconfdir=DIR        read-only single-machine data [PREFIX/etc]
   --sharedstatedir=DIR    modifiable architecture-independent data [PREFIX/com]
   --localstatedir=DIR     modifiable single-machine data [PREFIX/var]
+  --runstatedir=DIR       modifiable per-process data [LOCALSTATEDIR/run]
   --libdir=DIR            object code libraries [EPREFIX/lib]
   --includedir=DIR        C header files [PREFIX/include]
   --oldincludedir=DIR     C header files for non-gcc [/usr/include]
@@ -1556,6 +1572,8 @@ Optional Features:
                           enable injection points (for testing)
   --enable-depend         turn on automatic dependency tracking
   --enable-cassert        enable assertion checks (for debugging)
+  --enable-polar-px       enable PX optimizer
+  --enable-gpos-debug     enable GPOS debug mode for PX optimizer
   --enable-fault-injector enable fault injector (for testing)
   --enable-minimal        enable minimal compile (for development)
   --disable-largefile     omit support for large files
@@ -2121,6 +2139,52 @@ $as_echo "$ac_res" >&6; }
   eval $as_lineno_stack; ${as_lineno_stack:+:} unset as_lineno
 
 } # ac_fn_c_check_func
+
+# ac_fn_cxx_try_link LINENO
+# -------------------------
+# Try to link conftest.$ac_ext, and return whether this succeeded.
+ac_fn_cxx_try_link ()
+{
+  as_lineno=${as_lineno-"$1"} as_lineno_stack=as_lineno_stack=$as_lineno_stack
+  rm -f conftest.$ac_objext conftest$ac_exeext
+  if { { ac_try="$ac_link"
+case "(($ac_try" in
+  *\"* | *\`* | *\\*) ac_try_echo=\$ac_try;;
+  *) ac_try_echo=$ac_try;;
+esac
+eval ac_try_echo="\"\$as_me:${as_lineno-$LINENO}: $ac_try_echo\""
+$as_echo "$ac_try_echo"; } >&5
+  (eval "$ac_link") 2>conftest.err
+  ac_status=$?
+  if test -s conftest.err; then
+    grep -v '^ *+' conftest.err >conftest.er1
+    cat conftest.er1 >&5
+    mv -f conftest.er1 conftest.err
+  fi
+  $as_echo "$as_me:${as_lineno-$LINENO}: \$? = $ac_status" >&5
+  test $ac_status = 0; } && {
+	 test -z "$ac_cxx_werror_flag" ||
+	 test ! -s conftest.err
+       } && test -s conftest$ac_exeext && {
+	 test "$cross_compiling" = yes ||
+	 test -x conftest$ac_exeext
+       }; then :
+  ac_retval=0
+else
+  $as_echo "$as_me: failed program was:" >&5
+sed 's/^/| /' conftest.$ac_ext >&5
+
+	ac_retval=1
+fi
+  # Delete the IPA/IPO (Inter Procedural Analysis/Optimization) information
+  # created by the PGI compiler (conftest_ipa8_conftest.oo), as it would
+  # interfere with the next link command; also delete a directory that is
+  # left behind by Apple's compiler.  We do this before executing the actions.
+  rm -rf conftest.dSYM conftest_ipa8_conftest.oo
+  eval $as_lineno_stack; ${as_lineno_stack:+:} unset as_lineno
+  as_fn_set_status $ac_retval
+
+} # ac_fn_cxx_try_link
 
 # ac_fn_c_check_member LINENO AGGR MEMBER VAR INCLUDES
 # ----------------------------------------------------
@@ -2938,6 +3002,7 @@ cat >>confdefs.h <<_ACEOF
 #define POLAR_RELEASE_DATE "$POLAR_RELEASE_DATE"
 _ACEOF
 
+PX_VERSION="1.1"
 
 # Make sure we can run config.sub.
 $SHELL "$ac_aux_dir/config.sub" sun4 >/dev/null 2>&1 ||
@@ -8287,6 +8352,72 @@ else
 fi
 
 
+
+#
+# Enable PX optimizer
+#
+
+
+# Check whether --enable-polar-px was given.
+if test "${enable_polar_px+set}" = set; then :
+  enableval=$enable_polar_px;
+  case $enableval in
+    yes)
+
+$as_echo "#define USE_PX 1" >>confdefs.h
+
+      ;;
+    no)
+      :
+      ;;
+    *)
+      as_fn_error $? "no argument expected for --enable-polar-px option" "$LINENO" 5
+      ;;
+  esac
+
+else
+  enable_polar_px=no
+
+fi
+
+
+
+
+#
+# Build PX optimizer with GPOS debug mode
+#
+
+
+# Check whether --enable-gpos-debug was given.
+if test "${enable_gpos_debug+set}" = set; then :
+  enableval=$enable_gpos_debug;
+  case $enableval in
+    yes)
+
+$as_echo "#define GPOS_DEBUG 1" >>confdefs.h
+
+      ;;
+    no)
+      :
+      ;;
+    *)
+      as_fn_error $? "no argument expected for --enable-gpos-debug option" "$LINENO" 5
+      ;;
+  esac
+
+else
+  enable_gpos_debug=no
+
+fi
+
+
+
+
+if test "$PORTNAME" = darwin; then
+
+$as_echo "#define GPOS_Darwin 1" >>confdefs.h
+
+fi
 
 #
 # PolarDB-PG deploy mode
@@ -13906,6 +14037,48 @@ fi
 fi
 
 
+# for PX optimizer
+if test "$enable_polar_px" = yes ; then
+  { $as_echo "$as_me:${as_lineno-$LINENO}: checking for xerces-c library" >&5
+$as_echo_n "checking for xerces-c library... " >&6; }
+  LIBS="-lxerces-c $LIBS"
+  ac_ext=cpp
+ac_cpp='$CXXCPP $CPPFLAGS'
+ac_compile='$CXX -c $CXXFLAGS $CPPFLAGS conftest.$ac_ext >&5'
+ac_link='$CXX -o conftest$ac_exeext $CXXFLAGS $CPPFLAGS $LDFLAGS conftest.$ac_ext $LIBS >&5'
+ac_compiler_gnu=$ac_cv_cxx_compiler_gnu
+
+
+cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+#include <xercesc/util/PlatformUtils.hpp>
+int
+main ()
+{
+xercesc::XMLPlatformUtils::Initialize();
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_cxx_try_link "$LINENO"; then :
+
+$as_echo "#define HAVE_LIBXERCES_C 1" >>confdefs.h
+
+     { $as_echo "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+$as_echo "yes" >&6; }
+else
+  as_fn_error $? "library 'xerces-c' is required for PX support" "$LINENO" 5
+fi
+rm -f core conftest.err conftest.$ac_objext \
+    conftest$ac_exeext conftest.$ac_ext
+  ac_ext=c
+ac_cpp='$CPP $CPPFLAGS'
+ac_compile='$CC -c $CFLAGS $CPPFLAGS conftest.$ac_ext >&5'
+ac_link='$CC -o conftest$ac_exeext $CFLAGS $CPPFLAGS $LDFLAGS conftest.$ac_ext $LIBS >&5'
+ac_compiler_gnu=$ac_cv_c_compiler_gnu
+
+fi
+
 
 ##
 ## Header files
@@ -15020,7 +15193,6 @@ $as_echo "$pgac_cv_printf_archetype" >&6; }
 cat >>confdefs.h <<_ACEOF
 #define PG_C_PRINTF_ATTRIBUTE $pgac_cv_printf_archetype
 _ACEOF
-
 
 
 { $as_echo "$as_me:${as_lineno-$LINENO}: checking for C++ printf format archetype" >&5
@@ -20023,6 +20195,24 @@ fi
 
 cat >>confdefs.h <<_ACEOF
 #define PG_VERSION_STR "PostgreSQL $PG_VERSION (PolarDB $POLAR_PG_VERSION build $POLAR_COMMIT$debug_string) on $host_cpu-$host_os"
+_ACEOF
+
+
+
+cat >>confdefs.h <<_ACEOF
+#define PX_VERSION "$PX_VERSION"
+_ACEOF
+
+
+
+cat >>confdefs.h <<_ACEOF
+#define PX_VERSION_STR "Polar PX version $PX_VERSION"
+_ACEOF
+
+
+
+cat >>confdefs.h <<_ACEOF
+#define PX_VERSION_NUMBER 1.0
 _ACEOF
 
 

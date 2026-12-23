@@ -125,6 +125,9 @@ enum config_group
 	POLAR_PROXY,
 	POLAR_CSN,
 	POLAR_NATIVE_POOLER,
+	/* POLAR px */
+	PX_WORKER_IDENTITY,
+	PX_ARRAY_TUNING,
 	/* POLAR end */
 
 	DEVELOPER_OPTIONS,
@@ -359,5 +362,17 @@ extern char *config_enum_get_options(struct config_enum *record,
 
 /* check guc flag to hint us */
 extern void polar_parameter_manage_check_flag(struct config_generic *guc_variable);
+
+/* POLAR px */
+extern struct config_bool ConfigureNamesBool_px[];
+extern struct config_int ConfigureNamesInt_px[];
+extern struct config_real ConfigureNamesReal_px[];
+extern struct config_string ConfigureNamesString_px[];
+extern struct config_enum ConfigureNamesEnum_px[];
+
+extern int	px_get_num_guc_variables(void);
+extern void px_assign_sync_flag(struct config_generic **guc_variables, int size, bool predefine);
+
+/* POLAR end */
 
 #endif							/* GUC_TABLES_H */

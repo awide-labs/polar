@@ -14,6 +14,7 @@
 #ifndef BUFMGR_H
 #define BUFMGR_H
 
+#include "nodes/bitmapset.h"
 #include "port/pg_iovec.h"
 #include "storage/block.h"
 #include "storage/buf.h"
@@ -152,6 +153,15 @@ struct ReadBuffersOperation
 	int			flags;
 	int16		nblocks;
 	int16		io_buffers_len;
+
+	/*
+	 * Bit i is set if buffers[i] lies inside the io_buffers_len range but was
+	 * a hit when pinned, so the read covers it only to stay one range (see
+	 * polar_read_through_max_holes).  polar_io_holes counts those bits.
+	 */
+	bitmapword	polar_io_hit_mask[(PG_IOV_MAX + BITS_PER_BITMAPWORD - 1) /
+								  BITS_PER_BITMAPWORD];
+	int16		polar_io_holes;
 
 	/* POLAR: redo information and repeat read information */
 	polar_redo_action polar_replay_action;
@@ -491,6 +501,7 @@ extern PGDLLIMPORT int polar_heap_bulk_extend_size;
 extern PGDLLIMPORT int polar_index_bulk_extend_size;
 extern PGDLLIMPORT int polar_recovery_bulk_extend_size;
 extern PGDLLIMPORT int polar_write_combine_limit;
+extern PGDLLIMPORT int polar_read_through_max_holes;
 extern PGDLLIMPORT bool polar_force_write_combine;
 extern PGDLLIMPORT bool polar_flush_buffer_nowait;
 extern PGDLLIMPORT bool polar_has_partial_write;

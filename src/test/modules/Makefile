@@ -55,6 +55,7 @@ SUBDIRS += test_procpool
 SUBDIRS += test_polar_datamax
 SUBDIRS += test_polar_rsc
 SUBDIRS += test_polar_shm_limit
+SUBDIRS += test_polar_px_gucs
 SUBDIRS += test_wal_pipeline
 SUBDIRS += test_csn
 SUBDIRS += test_csn_xact

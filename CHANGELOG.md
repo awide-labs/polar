@@ -6,8 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [17.12.5] - 2026-12-23
+
 ### Added
 
+- Add Polar PX, a distributed query engine with its own optimizer that can
+  run a single query on several nodes of a shared-storage cluster at once.
+  Disabled by default (`polar_enable_px = off`) and not yet supported for
+  production use; while it is off, queries are planned and run as before.
+  Its settings are named `polar_px_*`, plus `polar_instance_name` (XCOM-285)
 - Added `io_max_combine_limit`, a limit on `io_combine_limit` that can only
   be set at server start, and raised the largest value of both from 256kB
   (32 blocks) to 1MB (128 blocks) on most platforms. `io_combine_limit` is
@@ -15,8 +22,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a server that sets `io_combine_limit` above 128kB must raise
   `io_max_combine_limit` as well to keep its larger reads. (XCOM-283)
 
+### Changed
+
+- The server packages now depend on the Xerces-C XML library and the C++
+  standard library, which the Polar PX optimizer needs (XCOM-285)
+- **BREAKING** Extensions written in C must be rebuilt against this
+  release: Polar PX changes the layout of most planner and executor
+  structures, such as `Query`, `PlannedStmt`, `QueryDesc`, `Plan`,
+  `PlanState`, `EState`, `ExplainState` and `Instrumentation`, as well
+  as `ReplicationSlot` and `PGPROC`.  Extensions built for an earlier
+  17.x release can crash or return wrong results (XCOM-285)
+- **BREAKING** The x86-64 packages now require an x86-64-v3 CPU (Intel
+  Haswell, AMD Excavator or newer), as PolarFS already does. On an older CPU,
+  or in a virtual machine that hides AVX2 and other x86-64-v3 instructions,
+  the server and the client tools can crash with an illegal instruction
+  error. (XCOM-287)
+
 ### Fixed
 
+- Fixed Native Pooler statements that use a sequence for the first time in
+  a session, such as `nextval()` or adding an identity column, failing with
+  `ERROR: out of memory` when session memory was full. The client now gets
+  a dedicated backend instead (XCOM-289)
+- Fixed a fast shutdown with the Native Pooler crashing the pooled backends
+  that were running a statement or a login, which made the shutdown abnormal
+  and the next start run crash recovery. The clients cut by a shutdown now
+  get `terminating connection due to administrator command`, and stopping a
+  dispatcher with SIGTERM no longer restarts the server (XCOM-289)
+- Fixed VACUUM failing with "Failed to read page=... from
+  .../pg_csnlog/... local file cache, offset=..." when polar_csn_enable is on
+  and a checkpoint ran during a long table scan (XCOM-289)
+- Fixed a shutdown hang after promoting a shared-storage replica that
+  stayed online while the previous primary restarted and reset the
+  shared logindex. If the previous primary has written new logindex
+  data that overlaps the replica’s retained logindex tables, promotion
+  fails with an error. Restart the replica before retrying promotion
+  (XCOM-289)
+- Fixed a replica failing with "could not read blocks ... read only 0 of
+  8192 bytes" after a restart when reading a relation that vacuum on the
+  primary had truncated (XCOM-289)
+- Fixed a replica sometimes failing to start under heavy system load with
+  `FATAL: async lock replay: startup@polar_alr_launch_worker:
+  launch worker failed` (XCOM-289)
+- Fixed `pg_wal_replay_pause()` on a replica taking effect only after
+  the next WAL record arrived, so with an idle primary
+  `pg_get_wal_replay_pause_state()` kept reporting `pause requested`
+  instead of `paused` until the next periodic checkpoint (XCOM-289)
 - Fixed a server stop taking tens of seconds or more on slow disks when
   it was requested while the server was preparing WAL or full-page
   snapshot files in the background, typically soon after start (XCOM-281)
@@ -47,6 +98,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Performance
 
+- Locking a row that many other transactions have already locked in a shared
+  mode is now much faster on servers with many connections. The most common
+  case is inserting rows with a foreign key to a small, heavily referenced
+  table, where sessions queued up on `BufferContent` locks. With 7000
+  connections and 100 transactions holding the lock, such inserts ran about
+  12 times faster in our tests. (XCOM-286)
+- Build the x86-64 packages for x86-64-v3 CPUs, which lets the compiler use
+  AVX2 and BMI2 instructions throughout the server, the client tools and the
+  extensions. This speeds up CPU-bound queries slightly. (XCOM-287)
+- Add `polar_read_through_max_holes` to let multi-block reads from, VACUUM,
+  sequential scans and ANALYZE continue across short runs of cached blocks.
+  This reduces read requests on partly cached tables at the cost of reading
+  some blocks again. The default is 8. (XCOM-288)
 - VACUUM now uses streaming reads in both heap passes and sequential B-tree,
   GiST, and SP-GiST index scans so consecutive pages can share storage
   requests. (XCOM-283)
@@ -556,7 +620,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   partitions (currently 64), with each partition having its own lock, control
   structure and statistics (XCOM-38)
 
-[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.4..POLARDB_17_STABLE
+[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.5..POLARDB_17_STABLE
+[17.12.5]: https://github.com/awide-labs/polar/compare/v17.12.4..v17.12.5
 [17.12.4]: https://github.com/awide-labs/polar/compare/v17.12.3..v17.12.4
 [17.12.3]: https://github.com/awide-labs/polar/compare/v17.12.2..v17.12.3
 [17.12.2]: https://github.com/awide-labs/polar/compare/v17.12.1..v17.12.2
