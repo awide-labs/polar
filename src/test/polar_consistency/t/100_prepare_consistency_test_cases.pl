@@ -612,6 +612,7 @@ note "All workers completed in ${cost_time}s";
 unlink glob "worker_*.log";
 
 my %undefined_table;
+my %insufficient_resources;
 foreach my $res (@prepare_results)
 {
 	my ($schedule_file, $sql_dir) = @{$res};
@@ -624,9 +625,12 @@ foreach my $res (@prepare_results)
 		{
 			open my $sql, '<', "$sql_dir/$test.sql"
 			  or die "Failed to read $sql_dir/$test.sql: $!";
-			my $n = grep { /^-- POLAR_END\w*:42P01\b/ } <$sql>;
+			my @borders = grep { /^-- POLAR_END\w*:/ } <$sql>;
 			close $sql;
+			my $n = grep { /^-- POLAR_END\w*:42P01\b/ } @borders;
 			$undefined_table{$test} = $n if $n;
+			$n = grep { /[:,]53[0-9A-Z]{3}\b/ } @borders;
+			$insufficient_resources{$test} = $n if $n;
 		}
 	}
 	close $fh;
@@ -645,6 +649,18 @@ ok( $undefined_table_total <= $max_undefined_table,
 	map    { "$_: $undefined_table{$_}" }
 	  sort { $undefined_table{$b} <=> $undefined_table{$a} }
 	  keys %undefined_table);
+
+# No regression script fails with insufficient resources (class 53, such as
+# disk_full or out_of_memory) on purpose, so such a block means that the
+# node ran short of them, and the blocks after it may record the SQLSTATEs
+# of a state the script does not expect.
+my $insufficient_resources_total = sum0(values %insufficient_resources);
+ok( $insufficient_resources_total == 0,
+	"blocks failing with insufficient resources: $insufficient_resources_total"
+  )
+  or diag join("\n",
+	map { "$_: $insufficient_resources{$_}" }
+	sort keys %insufficient_resources);
 
 # Save the schedule list for the downstream tests.  Each chunk was prepared
 # on the state left by all the tests before it, so they run whole schedules
