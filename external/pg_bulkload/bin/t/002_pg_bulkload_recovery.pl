@@ -14,7 +14,7 @@ use warnings;
 
 use File::Copy;
 use File::Find;
-use File::Path  qw(rmtree);
+use File::Path  qw(mkpath rmtree);
 use Time::HiRes qw(usleep);
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::RecursiveCopy;
@@ -29,6 +29,11 @@ my $num_rows = 200000
   ; # 200K rows: enough to span 2 write buffers (BLOCK_BUF_NUM=1024 blocks each)
 
 my $tempdir = PostgreSQL::Test::Utils::tempdir;
+
+# Copies of the WAL made by save_wal(), kept only if the test fails.  In CI
+# they are archived with the logs of the test.
+my $saved_files_dir =
+  "$PostgreSQL::Test::Utils::log_path/002_pg_bulkload_recovery_files";
 
 # Setup: create a primary node (no replica for this test)
 my $node_primary = PostgreSQL::Test::Cluster->new('primary');
@@ -385,6 +390,8 @@ is($count_after_restart, $num_rows,
 
 $node_primary->stop;
 
+rmtree($saved_files_dir) if Test::More->builder->is_passing;
+
 done_testing();
 
 
@@ -430,6 +437,8 @@ sub test_copy_from_direct_wal_logged_crash
 	}
 	$node->{_pid} = undef;
 
+	save_wal($node, $multi_process ? 'crash_multi' : 'crash_single');
+
 	my @lsf_after_buffered_crash = FindLSF($node->polar_get_datadir);
 	ok( scalar(@lsf_after_buffered_crash) == 0,
 		"no .loadstatus files after COPY FROM DIRECT WAL_LOGGED crash ($mode_label)"
@@ -460,6 +469,24 @@ sub test_copy_from_direct_wal_logged_crash
 	is($count_reload, $num_rows,
 		"after recovery, full COPY FROM DIRECT WAL_LOGGED loads all $num_rows rows ($mode_label)"
 	);
+}
+
+# Save the WAL and the control file of a crashed node, as the next recovery will
+# find them. Recovery once stopped short of WAL that the previous one had
+# replayed, and the server logs could not tell whether that WAL was damaged on
+# disk, and by which run of the server, or was misread.
+sub save_wal
+{
+	my ($node, $name) = @_;
+	my $datadir = $node->polar_get_datadir;
+	my $dir = "$saved_files_dir/$name";
+
+	mkpath($dir);
+	foreach my $file (glob("$datadir/pg_wal/*"), "$datadir/global/pg_control")
+	{
+		next unless -f $file;
+		copy($file, $dir) or die "could not copy $file to $dir: $!";
+	}
 }
 
 sub FindLSF
