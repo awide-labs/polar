@@ -1077,7 +1077,11 @@ sub test
 	return $failed;
 }
 
-our $global_timeout = 300;
+# Timeout of one psql step, 300s with the default timeout_default.  A step
+# can be a whole test file (join_hash.sql is a single transaction), so it
+# scales with PG_TEST_TIMEOUT_DEFAULT for slow builds.
+our $global_timeout =
+  int(300 * $PostgreSQL::Test::Utils::timeout_default / 180);
 our $polar_border =
   "-- POLAR_END";    # PolarDB end border of transaction sql block
 our $polar_border_ro =
