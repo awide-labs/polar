@@ -1,7 +1,50 @@
 /*-------------------------------------------------------------------------
  *
  * polar_local_cache.c
- *	  Manage local file cache, which is the file cache of shared storage.
+ *	  Cache shared storage segments in local files.
+ *
+ * Local files and writeback tracking
+ *
+ * The local files hold the cached data. The writeback tracker keeps
+ * metadata in shared memory. Its hash table maps each tracked segment
+ * number to one of max_segments slots. Only writers allocate slots.
+ * Each slot records whether a segment is dirty and where to start flushing.
+ *
+ * A flush copies dirty data to shared storage or, on a replica, records
+ * the segment in a flush list for promotion. Checkpoint and eviction
+ * return flushed slots to the free list. The local files stay in place,
+ * so the cache can hold more than max_segments files.
+ *
+ * File stripes separate reader synchronization from the cache-wide
+ * ctl_lock. Counting readers in tracker slots would serialize updates
+ * under ctl_lock before and after each read. Even a local hit could then
+ * force a dirty eviction just to make room for a reader.
+ *
+ * Locking
+ *
+ * The segment number selects a file stripe independently of the tracker.
+ * Readers share the stripe, so a complete local read never takes ctl_lock.
+ * Writers, refills and removals take the stripe exclusively before changing
+ * the file.
+ *
+ * ctl_lock protects the tracker hash, free list and flush-list updates.
+ * A slot's exclusive io_lock pins its hash entry and protects its dirty
+ * range across I/O. Writeback during checkpoint or eviction only reads the
+ * local file, so it can run alongside readers without taking a stripe.
+ * It drops ctl_lock during shared storage I/O and reacquires it before
+ * marking the slot clean. PostgreSQL releases these LWLocks on ERROR.
+ *
+ * A full scan takes flush_lock, then maintenance_lock shared. Eviction
+ * also takes maintenance_lock shared and can flush another slot during
+ * the scan. Promotion takes maintenance_lock exclusively, then all stripes
+ * in ascending order to stabilize permissions and drain file operations.
+ *
+ * File operations take the stripe before ctl_lock. A writer that needs
+ * eviction drops both locks before acquiring maintenance_lock.
+ *
+ * While holding ctl_lock, only try to acquire io_lock. Before waiting
+ * for a busy slot, release ctl_lock and any stripe, then redo the lookup
+ * or recheck the slot after waking.
  *
  * Copyright (c) 2022, Alibaba Group Holding Limited
  *
@@ -34,6 +77,7 @@
 #include "storage/polar_fd.h"
 #include "storage/shmem.h"
 #include "utils/guc.h"
+#include "utils/injection_point.h"
 #include "utils/polar_local_cache.h"
 
 int			polar_clog_max_local_cache_segments = 0;
@@ -41,13 +85,9 @@ int			polar_commit_ts_max_local_cache_segments = 0;
 int			polar_multixact_max_local_cache_segments = 0;
 int			polar_csnlog_max_local_cache_segments = 0;
 
-#define POLAR_CACHE_IO_IN_PROGRESS(seg)         ((seg)->status & (POLAR_CACHE_SEG_READ_MASK | POLAR_CACHE_SEG_WRITE_IN_PROGRESS))
 #define POLAR_CACHE_IS_OCCUPIED_SEGMENT(seg)    ((seg)->status & POLAR_CACHE_SEG_OCCUPIED)
 #define POLAR_CACHE_IS_CLEAN_SEGMENT(seg)       (!((seg)->status & POLAR_CACHE_SEG_DIRTY))
-#define POLAR_CACHE_WRITE_IN_PROGRESS(seg)      ((seg)->status & POLAR_CACHE_SEG_WRITE_IN_PROGRESS)
-#define POLAR_CACHE_SHARED_READING(seg)         ((!((seg)->status & POLAR_CACHE_SEG_READABLE)) && \
-												 (((seg)->status & POLAR_CACHE_SEG_READ_MASK) > 0))
-#define POLAR_CACHE_REACH_READ_LIMIT(seg)       (((seg)->status & POLAR_CACHE_SEG_READ_MASK) == POLAR_CACHE_SEG_READ_MASK)
+#define POLAR_CACHE_STRIPE(segno) ((segno) % POLAR_LOCAL_CACHE_STRIPES)
 
 #define POLAR_LOG_IO_ERROR(__segno, __file_type, __offset, __size, __io_return, __errcause) \
 	do { \
@@ -81,15 +121,17 @@ polar_default_convert_seg2str(char *buf, uint64 segno, bool long_segment_names)
 }
 
 static bool
-polar_record_local_flushed_seg(polar_local_cache cache, uint64 segno, polar_cache_io_error * io_error)
+polar_record_local_flushed_seg(polar_local_cache cache, polar_io_segment * seg, polar_cache_io_error * io_error)
 {
 	char		path[MAXPGPATH];
 	int			fd;
 	ssize_t		write_size;
+	uint64		segno = seg->segno;
 
 	POLAR_LOCAL_CACHE_META_PATH(path, cache, cache->local_flushed_times);
 
 	pgstat_report_wait_start(WAIT_EVENT_CACHE_LOCAL_OPEN);
+	INJECTION_POINT("polar-local-cache-before-flush-list-open");
 	fd = OpenTransientFile(path, O_RDWR | O_CREAT | O_APPEND | PG_BINARY);
 	pgstat_report_wait_end();
 
@@ -234,6 +276,12 @@ polar_create_local_cache(const char *cache_name, const char *dir_name,
 		cache->local_flushed_times = 1;
 
 		LWLockInitialize(POLAR_LOCAL_CACHE_LOCK(cache), tranche_id);
+		LWLockInitialize(&cache->flush_lock, tranche_id);
+		LWLockInitialize(&cache->maintenance_lock, tranche_id);
+		for (int i = 0; i < POLAR_LOCAL_CACHE_STRIPES; i++)
+			LWLockInitialize(&cache->stripes[i].lock, tranche_id);
+		for (uint32 i = 0; i < max_segments; i++)
+			LWLockInitialize(&cache->io_seg_items[i].io_lock, tranche_id);
 
 		polar_local_cache_hash_init(cache, cache_name);
 	}
@@ -257,10 +305,12 @@ polar_cache_file_open(polar_local_cache cache, polar_cache_file_type file_type, 
 	switch (file_type)
 	{
 		case POLAR_LOCAL_CACHE_FILE:
+			INJECTION_POINT("polar-local-cache-before-local-open");
 			POLAR_LOCAL_FILE_PATH(path, cache, segno);
 			break;
 
 		case POLAR_SHARED_STORAGE_FILE:
+			INJECTION_POINT("polar-local-cache-before-shared-open");
 			POLAR_SHARED_FILE_PATH(path, cache, segno);
 			break;
 
@@ -299,9 +349,14 @@ polar_cache_file_open(polar_local_cache cache, polar_cache_file_type file_type, 
 	return fd;
 }
 
+/*
+ * A copy can pass a NULL buffer.  Allocate only after opening the source:
+ * the first write to a new segment normally finds no shared file at all.
+ * The caller owns the buffer even if a subsequent read or write fails.
+ */
 static ssize_t
 polar_cache_file_read(polar_local_cache cache, polar_cache_file_type file_type, uint64 segno,
-					  uint32 offset, char *buf, uint32 size, polar_cache_io_error * io_error)
+					  uint32 offset, char **buf, uint32 size, polar_cache_io_error * io_error)
 {
 	int			fd;
 	ssize_t		read_size;
@@ -312,12 +367,14 @@ polar_cache_file_read(polar_local_cache cache, polar_cache_file_type file_type, 
 
 	if (fd < 0)
 		return -1;
+	if (*buf == NULL)
+		*buf = polar_palloc_in_crit(cache->segment_size);
 
 	/* clean errno left before */
 	errno = 0;
 	event = (file_type == POLAR_LOCAL_CACHE_FILE) ? WAIT_EVENT_CACHE_LOCAL_READ : WAIT_EVENT_CACHE_SHARED_READ;
 	pgstat_report_wait_start(event);
-	read_size = polar_read(fd, buf, size);
+	read_size = polar_read(fd, *buf, size);
 	pgstat_report_wait_end();
 
 	if (read_size != size)
@@ -330,7 +387,8 @@ polar_cache_file_read(polar_local_cache cache, polar_cache_file_type file_type, 
 
 static ssize_t
 polar_cache_file_write(polar_local_cache cache, polar_cache_file_type file_type, uint64 segno,
-					   uint32 offset, char *buf, uint32 size, polar_cache_io_error * io_error)
+					   uint32 offset, char *buf, uint32 size, polar_io_segment * dirty,
+					   polar_cache_io_error * io_error)
 {
 	int			fd;
 	ssize_t		write_size = 0;
@@ -338,10 +396,25 @@ polar_cache_file_write(polar_local_cache cache, polar_cache_file_type file_type,
 
 	MemSet(io_error, 0, sizeof(polar_cache_io_error));
 
-	fd = polar_cache_file_open(cache, file_type, segno, offset, O_RDWR | O_CREAT | PG_BINARY, io_error);
+	/* Never recreate a missing file containing unflushed data. */
+	fd = polar_cache_file_open(cache, file_type, segno, offset,
+							   O_RDWR | PG_BINARY | (dirty && !POLAR_CACHE_IS_CLEAN_SEGMENT(dirty) ? 0 : O_CREAT),
+							   io_error);
 
 	if (fd < 0)
 		return -1;
+
+	/* Record the range before a possibly partial write, but only after open. */
+	if (dirty)
+	{
+		Assert(LWLockHeldByMe(&dirty->io_lock));
+		if (POLAR_CACHE_IS_CLEAN_SEGMENT(dirty))
+			dirty->min_write_offset = offset;
+		else
+			dirty->min_write_offset = Min(dirty->min_write_offset, offset);
+
+		dirty->status |= POLAR_CACHE_SEG_DIRTY;
+	}
 
 	/* clean errno left before */
 	errno = 0;
@@ -383,7 +456,7 @@ polar_cache_file_write(polar_local_cache cache, polar_cache_file_type file_type,
 
 static ssize_t
 polar_cache_copy(polar_local_cache cache, polar_copy_direction direct, uint64 segno,
-				 size_t from_offset, char *seg_buf, polar_cache_io_error * io_error)
+				 size_t from_offset, char **seg_buf, polar_cache_io_error * io_error)
 {
 	ssize_t		write_size;
 	ssize_t		read_size;
@@ -406,17 +479,13 @@ polar_cache_copy(polar_local_cache cache, polar_copy_direction direct, uint64 se
 	if (read_size < 0)
 		return read_size;
 
-	write_size = polar_cache_file_write(cache, to, segno, from_offset, seg_buf, read_size, io_error);
+	write_size = polar_cache_file_write(cache, to, segno, from_offset, *seg_buf, read_size, NULL, io_error);
 
 	if (write_size != read_size)
 	{
 		elog(LOG, "Copy size for local cache %s is mismatch, direct=%d, segno=%ld, offset=%ld, write_size=%ld, read_size=%ld",
 			 cache->dir_name, direct, segno, from_offset, write_size, read_size);
 
-		/*
-		 * Remove local file cache if we failed to copy data from shared
-		 * storage to local file. Otherwise we will get inconsistent data
-		 */
 		if (direct == SHARED_TO_LOCAL)
 		{
 			char		path[MAXPGPATH];
@@ -424,71 +493,79 @@ polar_cache_copy(polar_local_cache cache, polar_copy_direction direct, uint64 se
 			POLAR_LOCAL_FILE_PATH(path, cache, segno);
 			polar_unlink(path);
 		}
+		return -1;
 	}
 
 	return read_size;
 }
 
 static bool
-polar_cache_copy_local_not_exists(polar_local_cache cache, uint64 segno, polar_cache_io_error * io_error)
+polar_cache_prepare_write(polar_local_cache cache, polar_io_segment * seg,
+						  polar_cache_io_error * io_error)
 {
 	char		path[MAXPGPATH];
 	struct stat st;
-	char	   *seg_buf;
+	char	   *seg_buf = NULL;
 	ssize_t		copy_size;
+	uint64		segno = seg->segno;
 
 	POLAR_LOCAL_FILE_PATH(path, cache, segno);
 
 	if (polar_stat(path, &st) == 0)
 	{
-		if (!S_ISREG(st.st_mode))
-			elog(FATAL, "%s exists, but is not regular file,st_mode=%d", path, st.st_mode);
-
-		return true;
+		if (S_ISREG(st.st_mode))
+			return true;
+		errno = EIO;
+	}
+	if (errno != ENOENT || !POLAR_CACHE_IS_CLEAN_SEGMENT(seg))
+	{
+		POLAR_LOG_IO_ERROR(segno, POLAR_LOCAL_CACHE_FILE, POLAR_UNKNOWN_CACHE_OFFSET,
+						   POLAR_UNKNOWN_CACHE_SIZE, -1, POLAR_CACHE_STAT_FAILED);
+		return false;
 	}
 
-	seg_buf = polar_palloc_in_crit(cache->segment_size);
-	copy_size = polar_cache_copy(cache, SHARED_TO_LOCAL, segno, 0, seg_buf, io_error);
-	pfree(seg_buf);
+	copy_size = polar_cache_copy(cache, SHARED_TO_LOCAL, segno, 0, &seg_buf, io_error);
+	if (seg_buf)
+		pfree(seg_buf);
 
-	return (copy_size >= 0 && POLAR_SEGMENT_IO_SUCCESS(io_error)) || POLAR_SEGMENT_NOT_EXISTS(io_error);
+	return (copy_size >= 0 && POLAR_SEGMENT_IO_SUCCESS(io_error)) ||
+		(io_error->file_type == POLAR_SHARED_STORAGE_FILE && POLAR_SEGMENT_NOT_EXISTS(io_error));
 }
 
 static bool
-polar_cache_read(polar_local_cache cache, uint64 segno, uint32 offset,
+polar_cache_read(polar_local_cache cache, uint64 segno, polar_io_segment * seg, uint32 offset,
 				 char *buf, uint32 size, polar_cache_io_error * io_error)
 {
 	char	   *seg_buf;
 	ssize_t		local_read_size;
 	ssize_t		shared_read_size;
 
-	local_read_size = polar_cache_file_read(cache, POLAR_LOCAL_CACHE_FILE, segno, offset, buf, size, io_error);
+	local_read_size = polar_cache_file_read(cache, POLAR_LOCAL_CACHE_FILE, segno, offset, &buf, size, io_error);
 
 	if (local_read_size == size)
 		return true;
-	else if (POLAR_SEGMENT_IO_SUCCESS(io_error))
+	if (local_read_size < 0 && !POLAR_SEGMENT_NOT_EXISTS(io_error))
+		return false;
+
+	/*
+	 * Redo can recreate a short segment and then read past its end.  Let SLRU
+	 * handle EOF instead of refilling over unflushed local changes.
+	 */
+	if ((seg && !POLAR_CACHE_IS_CLEAN_SEGMENT(seg)) ||
+		!(cache->io_permission & POLAR_CACHE_SHARED_FILE_READ) ||
+		(local_read_size >= 0 && local_read_size + offset == cache->segment_size))
 	{
-		if (!(cache->io_permission & POLAR_CACHE_SHARED_FILE_READ)
-			|| (local_read_size + offset) == cache->segment_size)
+		if (local_read_size >= 0)
 		{
-			/* Set ERANGE error when read to the end of file */
 			errno = ERANGE;
 			POLAR_LOG_IO_ERROR(segno, POLAR_LOCAL_CACHE_FILE, offset, size,
 							   local_read_size, POLAR_CACHE_READ_FAILED);
 		}
+		return false;
 	}
 
-	if (!POLAR_SEGMENT_IO_SUCCESS(io_error) && !POLAR_SEGMENT_NOT_EXISTS(io_error))
-		return false;
-
-	if (!(cache->io_permission & POLAR_CACHE_SHARED_FILE_READ))
-		return false;
-
-	MemSet(io_error, 0, sizeof(polar_cache_io_error));
-
 	seg_buf = polar_palloc_in_crit(cache->segment_size);
-
-	shared_read_size = polar_cache_copy(cache, SHARED_TO_LOCAL, segno, 0, seg_buf, io_error);
+	shared_read_size = polar_cache_copy(cache, SHARED_TO_LOCAL, segno, 0, &seg_buf, io_error);
 
 	if (shared_read_size < 0 || !POLAR_SEGMENT_IO_SUCCESS(io_error))
 	{
@@ -496,7 +573,7 @@ polar_cache_read(polar_local_cache cache, uint64 segno, uint32 offset,
 		return false;
 	}
 
-	if (shared_read_size < offset + size)
+	if (shared_read_size < (uint64) offset + size)
 	{
 		errno = ERANGE;
 		POLAR_LOG_IO_ERROR(segno, POLAR_SHARED_STORAGE_FILE, offset, size,
@@ -506,9 +583,7 @@ polar_cache_read(polar_local_cache cache, uint64 segno, uint32 offset,
 	}
 
 	memcpy(buf, seg_buf + offset, size);
-
 	pfree(seg_buf);
-
 	return true;
 }
 
@@ -520,82 +595,100 @@ polar_shared_file_flush(polar_local_cache cache, polar_io_segment * seg, polar_c
 
 	buf = polar_palloc_in_crit(cache->segment_size);
 
-	copy_size = polar_cache_copy(cache, LOCAL_TO_SHARED, seg->segno, seg->min_write_offset, buf, io_error);
+	copy_size = polar_cache_copy(cache, LOCAL_TO_SHARED, seg->segno, seg->min_write_offset,
+								 &buf, io_error);
 
 	pfree(buf);
 
 	return copy_size >= 0 && POLAR_SEGMENT_IO_SUCCESS(io_error);
 }
 
+static void
+polar_wait_for_slot(polar_local_cache cache, polar_io_segment * seg, LWLock *stripe)
+{
+	LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+	if (stripe)
+	{
+		LWLockRelease(stripe);
+		INJECTION_POINT("polar-local-cache-before-slot-wait");
+	}
+	LWLockAcquire(&seg->io_lock, LW_SHARED);
+	LWLockRelease(&seg->io_lock);
+	if (stripe)
+		LWLockAcquire(stripe, LW_EXCLUSIVE);
+	LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+}
+
+static void
+polar_free_segment(polar_local_cache cache, polar_io_segment * seg)
+{
+	Assert(LWLockHeldByMe(POLAR_LOCAL_CACHE_LOCK(cache)));
+	Assert(LWLockHeldByMe(&seg->io_lock));
+
+	if (hash_search(cache->hash_io_seg, &seg->segno, HASH_REMOVE, NULL) == NULL)
+		elog(FATAL, "local cache hash table for %s is corrupted", cache->dir_name);
+	seg->status = 0;
+	polar_successor_list_push(cache->free_items_list, seg - cache->io_seg_items);
+}
+
 /*
- * Evict io segment in the following order
- * 1. Evict io segment which is clean
- * 2. Evict io segment which is in io progrss
- * 3. Flush dirty segment
- * We should acquire cache lock before call this function
+ * A failed write can leave a newly allocated slot clean. A failed unlink
+ * can also leave a clean slot after flushing the file. Recycle either one
+ * so the next writer need not evict a dirty segment to make room.
  */
+static void
+polar_release_segment(polar_local_cache cache, polar_io_segment * seg, bool removed)
+{
+	if (removed || POLAR_CACHE_IS_CLEAN_SEGMENT(seg))
+	{
+		LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+		polar_free_segment(cache, seg);
+		LWLockRelease(&seg->io_lock);
+		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+	}
+	else
+		LWLockRelease(&seg->io_lock);
+}
+
+/* Rotate past each candidate to avoid repeatedly flushing the newest slot. */
 static bool
 polar_evict_io_segment(polar_local_cache cache, polar_cache_io_error * io_error)
 {
-	bool		flushed = true;
-
-	while (POLAR_SUCCESSOR_LIST_EMPTY(cache->free_items_list) && flushed)
+	while (POLAR_SUCCESSOR_LIST_EMPTY(cache->free_items_list))
 	{
-		bool		io_in_progress = false;
-		bool		evicted = false;
-		polar_io_segment *io_seg;
-		int			i;
-
-		for (i = 0; i < cache->max_segments; i++)
+		for (uint32 i = 0; i < cache->max_segments; i++)
 		{
-			io_seg = &cache->io_seg_items[i];
+			polar_io_segment *seg = &cache->io_seg_items[cache->next_victim];
+			bool		flushed;
 
-			/* Evict segment which complete io read and it's clean */
-			if (POLAR_CACHE_IO_IN_PROGRESS(io_seg))
-				io_in_progress = true;
-			else if (POLAR_CACHE_IS_OCCUPIED_SEGMENT(io_seg) && POLAR_CACHE_IS_CLEAN_SEGMENT(io_seg))
-			{
-				if (hash_search(cache->hash_io_seg, (void *) &(io_seg->segno),
-								HASH_REMOVE, NULL) == NULL)
-					elog(FATAL, "PolarDB local cache hash table for %s is corrupted", cache->dir_name);
+			if (++cache->next_victim == cache->max_segments)
+				cache->next_victim = 0;
+			if (!LWLockConditionalAcquire(&seg->io_lock, LW_EXCLUSIVE))
+				continue;
 
-				io_seg->status = 0;
-				polar_successor_list_push(cache->free_items_list, i);
-				evicted = true;
-			}
+			Assert(POLAR_CACHE_IS_OCCUPIED_SEGMENT(seg));
+			flushed = POLAR_CACHE_IS_CLEAN_SEGMENT(seg) ||
+				polar_local_cache_flush(cache, seg, io_error);
+			if (flushed)
+				polar_free_segment(cache, seg);
+			LWLockRelease(&seg->io_lock);
+			return flushed;
 		}
 
-		if (evicted)
-			break;
-
-		if (io_in_progress)
-		{
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-			continue;
-		}
-
-		/*
-		 * Reach here means all segments are dirty and no io in progress, so
-		 * we choose the first segment to write
-		 */
-		io_seg = &cache->io_seg_items[0];
-
-		flushed = polar_local_cache_flush(cache, io_seg, io_error);
+		/* All slots are busy. The free list can change while we sleep. */
+		polar_wait_for_slot(cache, &cache->io_seg_items[cache->next_victim], NULL);
 	}
-
-	return !POLAR_SUCCESSOR_LIST_EMPTY(cache->free_items_list);
+	return true;
 }
 
 static polar_io_seg_entry *
-polar_create_new_seg_entry(polar_local_cache cache, uint64 segno, polar_cache_io_error * io_error)
+polar_create_new_seg_entry(polar_local_cache cache, uint64 segno)
 {
 	int			index;
 	polar_io_seg_entry *entry;
 	bool		found;
 
-	if (POLAR_SUCCESSOR_LIST_EMPTY(cache->free_items_list)
-		&& !polar_evict_io_segment(cache, io_error))
+	if (POLAR_SUCCESSOR_LIST_EMPTY(cache->free_items_list))
 		return NULL;
 
 	entry = hash_search(cache->hash_io_seg, (void *) &segno, HASH_ENTER, &found);
@@ -616,69 +709,77 @@ polar_create_new_seg_entry(polar_local_cache cache, uint64 segno, polar_cache_io
 	return entry;
 }
 
+/*
+ * Called with the file stripe held exclusively. Drop it while waiting for
+ * writeback so readers of this stripe can still make progress. Repeat the
+ * lookup after sleeping, since the slot may have been recycled. Check write
+ * permission before insertion. Other callers check on return.
+ */
+static polar_io_segment *
+polar_lock_segment(polar_local_cache cache, uint64 segno, bool create)
+{
+	polar_io_segment *seg = NULL;
+	LWLock	   *stripe = &cache->stripes[POLAR_CACHE_STRIPE(segno)].lock;
+
+	Assert(LWLockHeldByMeInMode(stripe, LW_EXCLUSIVE));
+	LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+	for (;;)
+	{
+		polar_io_seg_entry *entry;
+
+		if (create && !(cache->io_permission & POLAR_CACHE_LOCAL_FILE_WRITE))
+			elog(FATAL, "Write is not allowed for local cache %s, permission=%x",
+				 cache->dir_name, cache->io_permission);
+		entry = hash_search(cache->hash_io_seg, &segno, HASH_FIND, NULL);
+		if (!entry && create)
+			entry = polar_create_new_seg_entry(cache, segno);
+		if (!entry)
+		{
+			seg = NULL;
+			break;
+		}
+
+		seg = &cache->io_seg_items[entry->index];
+		Assert(seg->segno == segno);
+		if (LWLockConditionalAcquire(&seg->io_lock, LW_EXCLUSIVE))
+			break;
+		polar_wait_for_slot(cache, seg, stripe);
+	}
+	LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+	return seg;
+}
+
+/*
+ * A full local read needs no tracking entry. The stripe protects the local
+ * file against concurrent changes, including refills and removal.
+ */
 bool
 polar_local_cache_read(polar_local_cache cache, uint64 segno,
 					   uint32 offset, char *buf, uint32 size, polar_cache_io_error * io_error)
 {
-	polar_io_seg_entry *entry;
+	LWLock	   *lock = &cache->stripes[POLAR_CACHE_STRIPE(segno)].lock;
+	ssize_t		nread;
+	polar_io_segment *seg;
 	bool		ret;
-	polar_io_segment *io_seg = NULL;
 
+	LWLockAcquire(lock, LW_SHARED);
 	POLAR_ASSERT_PANIC(cache->io_permission & POLAR_CACHE_LOCAL_FILE_READ);
-	memset(io_error, 0, sizeof(polar_cache_io_error));
+	nread = polar_cache_file_read(cache, POLAR_LOCAL_CACHE_FILE, segno, offset, &buf, size, io_error);
+	LWLockRelease(lock);
 
-	for (;;)
-	{
-		LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-		entry = hash_search(cache->hash_io_seg, (void *) &segno, HASH_FIND, NULL);
+	if (nread == size)
+		return true;
+	if (nread < 0 && !POLAR_SEGMENT_NOT_EXISTS(io_error))
+		return false;
 
-		if (entry == NULL)
-			entry = polar_create_new_seg_entry(cache, segno, io_error);
-
-		if (!entry)
-		{
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			elog(LOG, "Failed to find entry for %ld in %s local cache", segno, cache->dir_name);
-			return false;
-		}
-
-		io_seg = &cache->io_seg_items[entry->index];
-		POLAR_ASSERT_PANIC(io_seg->segno == segno);
-
-		/*
-		 * 1. Wait when write in progress. 2. We need one process to read
-		 * segment from pfs to local fs, so wait when read in progress and
-		 * local segment is not readable. 3. Wait if  the reference number of
-		 * read in progress reach the max limit. It should never happen
-		 */
-		if (POLAR_CACHE_WRITE_IN_PROGRESS(io_seg) || POLAR_CACHE_SHARED_READING(io_seg)
-			|| POLAR_CACHE_REACH_READ_LIMIT(io_seg))
-		{
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			continue;
-		}
-
-		HOLD_INTERRUPTS();
-
-		/* Increase read refenece */
-		io_seg->status++;
-		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-		break;
-	}
-
-	ret = polar_cache_read(cache, io_seg->segno, offset, buf, size, io_error);
-
-	LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-	/* Decrease read reference */
-	io_seg->status--;
-
-	if (ret)
-		io_seg->status |= POLAR_CACHE_SEG_READABLE;
-
-	LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-
-	RESUME_INTERRUPTS();
-
+	/* Recheck after switching lock modes. Only a refill may change the file. */
+	LWLockAcquire(lock, LW_EXCLUSIVE);
+	seg = polar_lock_segment(cache, segno, false);
+	POLAR_ASSERT_PANIC(cache->io_permission & POLAR_CACHE_LOCAL_FILE_READ);
+	ret = polar_cache_read(cache, segno, seg, offset, buf, size, io_error);
+	if (seg)
+		LWLockRelease(&seg->io_lock);
+	LWLockRelease(lock);
 	return ret;
 }
 
@@ -686,129 +787,63 @@ bool
 polar_local_cache_write(polar_local_cache cache, uint64 segno,
 						uint32 offset, char *buf, uint32 size, polar_cache_io_error * io_error)
 {
-	polar_io_seg_entry *entry;
-	ssize_t		write_size = -1;
-	polar_io_segment *io_seg = NULL;
+	LWLock	   *lock = &cache->stripes[POLAR_CACHE_STRIPE(segno)].lock;
+	polar_io_segment *seg;
+	bool		ret;
 
-	memset(io_error, 0, sizeof(polar_cache_io_error));
-
-	if (!(cache->io_permission & POLAR_CACHE_LOCAL_FILE_WRITE))
-		elog(FATAL, "Write is not allowed for local cache %s, permission=%x", cache->dir_name, cache->io_permission);
-
+	memset(io_error, 0, sizeof(*io_error));
 	for (;;)
 	{
-		LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-		entry = hash_search(cache->hash_io_seg, (void *) &segno, HASH_FIND, NULL);
-
-		if (entry == NULL)
-			entry = polar_create_new_seg_entry(cache, segno, io_error);
-
-		if (!entry)
-		{
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			elog(LOG, "Failed to get entry for segno=%ld in local cache %s", segno, cache->dir_name);
-			return false;
-		}
-
-		io_seg = &cache->io_seg_items[entry->index];
-		POLAR_ASSERT_PANIC(io_seg->segno == segno);
-
-		if (POLAR_CACHE_IO_IN_PROGRESS(io_seg))
-		{
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			continue;
-		}
-
-		/* Protect io_seg->status in this process */
-		HOLD_INTERRUPTS();
-		io_seg->status |= (POLAR_CACHE_SEG_WRITE_IN_PROGRESS | POLAR_CACHE_SEG_DIRTY);
-
-		/* Set mininum offset to write */
-		if (!(io_seg->status & POLAR_CACHE_SEG_SET_MIN_OFFSET))
-		{
-			io_seg->status |= POLAR_CACHE_SEG_SET_MIN_OFFSET;
-			io_seg->min_write_offset = offset;
-		}
-		else
-			io_seg->min_write_offset = Min(io_seg->min_write_offset, offset);
-
-		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-		break;
-	}
-
-	/*
-	 * If write to local file then we must chek if it already exists,
-	 * otherwise try to copy segment from shared to local
-	 */
-	if (polar_cache_copy_local_not_exists(cache, segno, io_error))
-		write_size = polar_cache_file_write(cache, POLAR_LOCAL_CACHE_FILE, io_seg->segno, offset, buf, size, io_error);
-
-	LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-	io_seg->status &= (~POLAR_CACHE_SEG_WRITE_IN_PROGRESS);
-
-	LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-
-	RESUME_INTERRUPTS();
-
-	if (write_size != size)
-		elog(LOG, "%s size mismatch, write_size=%ld and size=%d", __func__, write_size, size);
-
-	return write_size == size;
-}
-
-/*
- * Fulsh one segment file and we should acquire the cache lock before call this function
- */
-static bool
-polar_local_cache_flush(polar_local_cache cache, polar_io_segment * io_seg, polar_cache_io_error * io_error)
-{
-	POLAR_ASSERT_PANIC(cache->io_permission & (POLAR_CACHE_LOCAL_FILE_WRITE | POLAR_CACHE_SHARED_FILE_WRITE));
-
-	for (;;)
-	{
-		bool		flushed;
-
-		if (!POLAR_CACHE_IS_OCCUPIED_SEGMENT(io_seg))
-			return true;
-
-		if (POLAR_CACHE_IS_CLEAN_SEGMENT(io_seg))
-			return true;
-
-		if (POLAR_CACHE_WRITE_IN_PROGRESS(io_seg))
-		{
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-			continue;
-		}
+		LWLockAcquire(lock, LW_EXCLUSIVE);
+		seg = polar_lock_segment(cache, segno, true);
+		if (seg)
+			break;
+		LWLockRelease(lock);
 
 		/*
-		 * Hold interrupts to make sure io_seg->status is changed in this
-		 * process
+		 * A victim flush can include a remote fsync. Keep the target stripe
+		 * open during that wait. Maintenance protects permissions while no
+		 * stripe is held. A peer may have inserted our segment or taken the
+		 * free slot by the time we reacquire the stripe.
 		 */
-		HOLD_INTERRUPTS();
-
-		io_seg->status |= POLAR_CACHE_SEG_WRITE_IN_PROGRESS;
-
-		if (!(cache->io_permission & POLAR_CACHE_SHARED_FILE_WRITE))
-			flushed = polar_record_local_flushed_seg(cache, io_seg->segno, io_error);
-		else
-		{
-			POLAR_ASSERT_PANIC(cache->io_permission & POLAR_CACHE_LOCAL_FILE_WRITE);
-
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			flushed = polar_shared_file_flush(cache, io_seg, io_error);
-			LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-		}
-
-		if (flushed)
-			io_seg->status &= ~(POLAR_CACHE_SEG_DIRTY | POLAR_CACHE_SEG_WRITE_IN_PROGRESS);
-		else
-			io_seg->status &= ~(POLAR_CACHE_SEG_WRITE_IN_PROGRESS);
-
-		RESUME_INTERRUPTS();
-
-		return flushed;
+		LWLockAcquire(&cache->maintenance_lock, LW_SHARED);
+		LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+		ret = hash_search(cache->hash_io_seg, &segno, HASH_FIND, NULL) != NULL ||
+			polar_evict_io_segment(cache, io_error);
+		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+		LWLockRelease(&cache->maintenance_lock);
+		if (!ret)
+			return false;
 	}
+
+	ret = polar_cache_prepare_write(cache, seg, io_error) &&
+		polar_cache_file_write(cache, POLAR_LOCAL_CACHE_FILE, segno,
+							   offset, buf, size, seg, io_error) == size;
+	polar_release_segment(cache, seg, false);
+	LWLockRelease(lock);
+	return ret;
+}
+
+/* Caller holds tracker and slot. Flush only reads the local file. */
+static bool
+polar_local_cache_flush(polar_local_cache cache, polar_io_segment * seg, polar_cache_io_error * io_error)
+{
+	bool		flushed;
+
+	Assert(LWLockHeldByMe(&seg->io_lock));
+	Assert(!POLAR_CACHE_IS_CLEAN_SEGMENT(seg));
+	if (!(cache->io_permission & POLAR_CACHE_SHARED_FILE_WRITE))
+		flushed = polar_record_local_flushed_seg(cache, seg, io_error);
+	else
+	{
+		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+		INJECTION_POINT("polar-local-cache-before-shared-flush");
+		flushed = polar_shared_file_flush(cache, seg, io_error);
+		LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+	}
+	if (flushed)
+		seg->status &= ~POLAR_CACHE_SEG_DIRTY;
+	return flushed;
 }
 
 static uint64
@@ -837,84 +872,56 @@ polar_local_cache_update_flushed_times(polar_local_cache cache)
 bool
 polar_local_cache_flush_all(polar_local_cache cache, polar_cache_io_error * io_error)
 {
-	int			i;
-	uint64		dst_remove_flushed_times = 0;
-	int			flushed_seg = 0;
-	bool		flushed_all;
-	int		   *need_flush;
+	uint64		expired = 0;
+	bool		flushed = false;
 
-	memset(io_error, 0, sizeof(polar_cache_io_error));
+	memset(io_error, 0, sizeof(*io_error));
 
-	POLAR_ASSERT_PANIC(cache->io_permission & (POLAR_CACHE_LOCAL_FILE_READ | POLAR_CACHE_LOCAL_FILE_WRITE));
-
-	need_flush = polar_palloc_in_crit(sizeof(int) * cache->max_segments);
-
-	for (i = 0; i < cache->max_segments; i++)
-		need_flush[i] = i;
-
-	do
+	/*
+	 * Serialize full scans, but let eviction make progress during shared I/O.
+	 * Maintenance keeps permissions stable. Flush-list appends and rotation
+	 * both take the tracker lock.
+	 *
+	 * Visit every slot, waiting for busy ones.  An evictor cannot recycle a
+	 * dirty slot until its flush succeeds, so each pre-scan dirty range is
+	 * either flushed here or already covered by the evictor.  A failed
+	 * eviction leaves the range dirty for us to retry.  Writes to a slot
+	 * already visited may remain dirty for the next checkpoint.
+	 */
+	LWLockAcquire(&cache->flush_lock, LW_EXCLUSIVE);
+	LWLockAcquire(&cache->maintenance_lock, LW_SHARED);
+	LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+	for (uint32 i = 0; i < cache->max_segments; i++)
 	{
-		flushed_all = true;
-		LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+		polar_io_segment *seg = &cache->io_seg_items[i];
 
-		for (i = 0; i < cache->max_segments; i++)
+		while (!LWLockConditionalAcquire(&seg->io_lock, LW_EXCLUSIVE))
+			polar_wait_for_slot(cache, seg, NULL);
+		if (!POLAR_CACHE_IS_CLEAN_SEGMENT(seg))
 		{
-			polar_io_segment *io_seg;
-
-			if (need_flush[i] == -1)
-				continue;
-
-			io_seg = &cache->io_seg_items[i];
-
-			if (!POLAR_CACHE_IS_OCCUPIED_SEGMENT(io_seg)
-				|| POLAR_CACHE_IS_CLEAN_SEGMENT(io_seg))
-			{
-				need_flush[i] = -1;
-				continue;
-			}
-
-			if (POLAR_CACHE_WRITE_IN_PROGRESS(io_seg))
-			{
-				/*
-				 * Wait for previous io opertion to end. We will check this
-				 * segment in next loop
-				 */
-				LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-				LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-				flushed_all = false;
-				continue;
-			}
-
-			if (!polar_local_cache_flush(cache, io_seg, io_error))
-			{
+			if (!polar_local_cache_flush(cache, seg, io_error))
 				polar_local_cache_report_error(cache, io_error, ERROR);
-				flushed_all = false;
-			}
-			else
-			{
-				flushed_seg++;
-				need_flush[i] = -1;
-			}
+			flushed = true;
 		}
-
-		if (flushed_all && flushed_seg > 0)
-			dst_remove_flushed_times = polar_local_cache_update_flushed_times(cache);
-
-		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+		if (POLAR_CACHE_IS_OCCUPIED_SEGMENT(seg))
+			polar_free_segment(cache, seg);
+		LWLockRelease(&seg->io_lock);
 	}
-	while (!flushed_all && io_error->save_errno == 0);
 
-	if (flushed_all && dst_remove_flushed_times != 0)
+	if (flushed)
+		expired = polar_local_cache_update_flushed_times(cache);
+	LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+
+	if (expired)
 	{
 		char		path[MAXPGPATH];
 
-		/* We only keep the segments flushed list of the last flushed time */
-		POLAR_LOCAL_CACHE_META_PATH(path, cache, dst_remove_flushed_times);
+		POLAR_LOCAL_CACHE_META_PATH(path, cache, expired);
 		polar_unlink(path);
 	}
-
-	pfree(need_flush);
-	return flushed_all;
+	LWLockRelease(&cache->maintenance_lock);
+	LWLockRelease(&cache->flush_lock);
+	return true;
 }
 
 static bool
@@ -938,6 +945,7 @@ polar_cache_file_unlink(polar_local_cache cache, polar_cache_file_type file_type
 
 	}
 
+	INJECTION_POINT("polar-local-cache-before-unlink");
 	if (polar_unlink(path) < 0 && errno != ENOENT)
 	{
 		POLAR_LOG_IO_ERROR(segno, file_type, POLAR_UNKNOWN_CACHE_OFFSET, POLAR_UNKNOWN_CACHE_SIZE,
@@ -952,126 +960,33 @@ polar_cache_file_unlink(polar_local_cache cache, polar_cache_file_type file_type
 bool
 polar_local_cache_remove(polar_local_cache cache, uint64 segno, polar_cache_io_error * io_error)
 {
-	polar_io_seg_entry *entry;
-	polar_io_segment *io_seg = NULL;
+	LWLock	   *lock = &cache->stripes[POLAR_CACHE_STRIPE(segno)].lock;
+	polar_io_segment *seg;
+	bool		success = true;
 
-	POLAR_ASSERT_PANIC(cache->io_permission & (POLAR_CACHE_LOCAL_FILE_WRITE | POLAR_CACHE_LOCAL_FILE_READ));
-
-	memset(io_error, 0, sizeof(polar_cache_io_error));
-
-	for (;;)
-	{
-		LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-		entry = hash_search(cache->hash_io_seg, (void *) &segno, HASH_FIND, NULL);
-
-		if (entry == NULL)
-		{
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			break;
-		}
-
-		io_seg = &cache->io_seg_items[entry->index];
-
-		/* wait when io in progress */
-		if (POLAR_CACHE_IO_IN_PROGRESS(io_seg))
-		{
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-			continue;
-		}
-
-		/* Protect io_seg data which in shared memory */
-		HOLD_INTERRUPTS();
-
-		/*
-		 * Mark write-in-progress while we still hold the lock. This prevents
-		 * any other process from starting I/O on this segment (reads
-		 * spin-wait on WRITE_IN_PROGRESS). We keep the entry in the hash
-		 * table so that concurrent lookups find it and wait rather than
-		 * creating a new entry for the same segno.
-		 */
-		io_seg->status |= POLAR_CACHE_SEG_WRITE_IN_PROGRESS;
-
-		/* flush to shared storage when segment is dirty */
-		if (!POLAR_CACHE_IS_CLEAN_SEGMENT(io_seg) &&
-			(cache->io_permission & POLAR_CACHE_SHARED_FILE_WRITE))
-		{
-			bool		flushed;
-
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-
-			flushed = polar_shared_file_flush(cache, io_seg, io_error);
-			LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-
-			if (flushed)
-				io_seg->status &= ~POLAR_CACHE_SEG_DIRTY;
-			else
-			{
-				io_seg->status &= ~POLAR_CACHE_SEG_WRITE_IN_PROGRESS;
-				LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-
-				RESUME_INTERRUPTS();
-				return false;
-			}
-		}
-
-		/*
-		 * Release lock but keep the entry in the hash with WRITE_IN_PROGRESS
-		 * set: no other process can reuse this slot while we unlink files.
-		 */
-		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-
-		break;
-	}
-
-	/*
-	 * Unlink files outside the lock.
-	 */
-	if ((cache->io_permission & POLAR_CACHE_SHARED_FILE_WRITE)
-		&& !polar_cache_file_unlink(cache, POLAR_SHARED_STORAGE_FILE, segno, io_error))
-	{
-		if (entry)
-		{
-			LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-			io_seg->status &= ~POLAR_CACHE_SEG_WRITE_IN_PROGRESS;
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-
-			RESUME_INTERRUPTS();
-		}
-		return false;
-	}
-
+	memset(io_error, 0, sizeof(*io_error));
+	LWLockAcquire(lock, LW_EXCLUSIVE);
+	seg = polar_lock_segment(cache, segno, false);
 	POLAR_ASSERT_PANIC(cache->io_permission & POLAR_CACHE_LOCAL_FILE_WRITE);
 
-	if (!polar_cache_file_unlink(cache, POLAR_LOCAL_CACHE_FILE, segno, io_error))
+	if (cache->io_permission & POLAR_CACHE_SHARED_FILE_WRITE)
 	{
-		if (entry)
+		if (seg && !POLAR_CACHE_IS_CLEAN_SEGMENT(seg))
 		{
-			LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-			io_seg->status &= ~POLAR_CACHE_SEG_WRITE_IN_PROGRESS;
-			LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-
-			RESUME_INTERRUPTS();
+			success = polar_shared_file_flush(cache, seg, io_error);
+			if (success)
+				seg->status &= ~POLAR_CACHE_SEG_DIRTY;
 		}
-		return false;
+		if (success)
+			success = polar_cache_file_unlink(cache, POLAR_SHARED_STORAGE_FILE, segno, io_error);
 	}
+	if (success)
+		success = polar_cache_file_unlink(cache, POLAR_LOCAL_CACHE_FILE, segno, io_error);
 
-	/* Remove hash entry now */
-	if (entry)
-	{
-		LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
-
-		io_seg->status = 0;
-		polar_successor_list_push(cache->free_items_list, entry->index);
-
-		if (hash_search(cache->hash_io_seg, (void *) &segno, HASH_REMOVE, NULL) == NULL)
-			elog(FATAL, "The local cache hash table for %s is corrupted", cache->dir_name);
-
-		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
-
-		RESUME_INTERRUPTS();
-	}
-
-	return true;
+	if (seg)
+		polar_release_segment(cache, seg, success);
+	LWLockRelease(lock);
+	return success;
 }
 
 void
@@ -1128,6 +1043,10 @@ polar_local_cache_report_error(polar_local_cache cache, polar_cache_io_error * i
 			elog(log_level, "Failed to sync file %s, errno=%d", file_path, io_error->save_errno);
 			break;
 
+		case POLAR_CACHE_STAT_FAILED:
+			elog(log_level, "Failed to stat file %s, errno=%d", file_path, io_error->save_errno);
+			break;
+
 		case POLAR_CACHE_UNLINK_FAILED:
 			elog(log_level, "Failed to unlink file %s, errno=%d", file_path, io_error->save_errno);
 			break;
@@ -1166,7 +1085,7 @@ polar_copy_local_flushed(polar_local_cache cache, uint64 flushed_times, polar_ca
 
 	while (polar_read(fd, &segno, sizeof(uint64)) > 0)
 	{
-		if (polar_cache_copy(cache, LOCAL_TO_SHARED, segno, 0, seg_buf, io_error) < 0
+		if (polar_cache_copy(cache, LOCAL_TO_SHARED, segno, 0, &seg_buf, io_error) < 0
 			|| !POLAR_SEGMENT_IO_SUCCESS(io_error))
 		{
 			/*
@@ -1206,7 +1125,11 @@ polar_local_cache_set_io_permission(polar_local_cache cache, uint32 io_permissio
 
 	MemSet(io_error, 0, sizeof(polar_cache_io_error));
 
-	LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+	/* Drain mutators in a fixed order. */
+	LWLockAcquire(&cache->maintenance_lock, LW_EXCLUSIVE);
+	for (int i = 0; i < POLAR_LOCAL_CACHE_STRIPES; i++)
+		LWLockAcquire(&cache->stripes[i].lock, LW_EXCLUSIVE);
+
 	old_permission = cache->io_permission;
 	cache->io_permission = io_permission & POLAR_CACHE_IO_PERMISSION_MASK;
 
@@ -1228,7 +1151,9 @@ polar_local_cache_set_io_permission(polar_local_cache cache, uint32 io_permissio
 			succeed = polar_copy_local_flushed(cache, cache->local_flushed_times, io_error);
 	}
 
-	LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+	for (int i = POLAR_LOCAL_CACHE_STRIPES - 1; i >= 0; i--)
+		LWLockRelease(&cache->stripes[i].lock);
+	LWLockRelease(&cache->maintenance_lock);
 
 	return succeed;
 }

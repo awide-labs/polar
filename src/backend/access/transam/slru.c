@@ -2212,10 +2212,11 @@ polar_slru_local_cache_read_page(SlruCtl ctl, int pageno, int slotno)
 								shared->page_buffer[slotno], BLCKSZ, &io_error))
 	{
 		/*
-		 * if we are InRecovery, allow the case where the file doesn't exist
-		 * and where the page beyond the end of the file. (see notes in
-		 * SlruPhysicalWritePage).
+		 * Outside recovery, SLRU reads must target initialized pages. During
+		 * redo a segment may already have been truncated, so tolerate missing
+		 * files and reads beyond EOF as zero pages.
 		 */
+		Assert(InRecovery || !POLAR_SEGMENT_BEYOND_END(&io_error));
 		if ((!POLAR_SEGMENT_NOT_EXISTS(&io_error) &&
 			 !POLAR_SEGMENT_BEYOND_END(&io_error)) ||
 			!InRecovery)

@@ -42,17 +42,13 @@ typedef void (*polar_segment_file_path) (char *full_path, uint64 segno, bool lon
 /* Macro defined for polar_io_segment status */
 #define POLAR_CACHE_SEG_OCCUPIED                (1 << 31)
 #define POLAR_CACHE_SEG_DIRTY                   (1 << 30)
-#define POLAR_CACHE_SEG_SET_MIN_OFFSET          (1 << 29)
-#define POLAR_CACHE_SEG_READABLE                (1 << 28)
-#define POLAR_CACHE_SEG_WRITE_IN_PROGRESS       (1 << 27)
-#define POLAR_CACHE_SEG_STATUS_MASK             (0xFFF00000)
-#define POLAR_CACHE_SEG_READ_MASK               (0x000FFFFF)
 
 typedef struct polar_io_segment
 {
 	uint64		segno;
 	uint32		status;
 	uint32		min_write_offset;
+	LWLock		io_lock;		/* pins this mapping during file I/O */
 }			polar_io_segment;
 
 /* Macro defined for polar_local_cache_data io_permission */
@@ -62,14 +58,22 @@ typedef struct polar_io_segment
 #define POLAR_CACHE_SHARED_FILE_WRITE   (1 << 3)
 #define POLAR_CACHE_IO_PERMISSION_MASK  (0x0F)
 
+/* File synchronization is independent of the number of tracked writes. */
+#define POLAR_LOCAL_CACHE_STRIPES 64
+
 typedef struct polar_local_cache_data
 {
 	char		dir_name[POLAR_LOCAL_CACHE_MAX_NAME_LEN];
 	Size		segment_size;	/* The max size of one segment file */
-	polar_io_segment *io_seg_items; /* Save segment number which is in io
-									 * progress to this array */
+	polar_io_segment *io_seg_items; /* slots reserved for local writes */
 	uint32		max_segments;	/* The size of io_seg_items array */
+	uint32		next_victim;	/* eviction cursor under ctl_lock */
 	LWLockPadded *ctl_lock;
+	LWLock		flush_lock;		/* serialize full scans and flush-list
+								 * rotation */
+	LWLock		maintenance_lock;	/* shared for writeback, exclusive for
+									 * promotion */
+	LWLockPadded stripes[POLAR_LOCAL_CACHE_STRIPES];
 	polar_successor_list *free_items_list;	/* Unused items of io_seg_items
 											 * array */
 	char		hash_name[POLAR_LOCAL_CACHE_HASH_LEN];
