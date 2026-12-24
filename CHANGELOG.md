@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Performance
+
+- Commits no longer wait for a 10 ms timer of the WAL pipeliner with
+  `polar_wal_pipeline_mode = 4` (XCOM-295)
+- Reduced the time of a primary shutdown or switchover from tens of seconds or
+  more to a fraction of a second when `archive_mode` and
+  `polar_wal_pipeline_enable` are on. The unused rest of the last WAL segment
+  was written and flushed page by page, which was especially slow with large
+  segments. `pg_switch_wal()` is faster for the same reason (XCOM-295)
+
 ## [17.12.5] - 2026-12-23
 
 ### Added
