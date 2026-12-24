@@ -8,11 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed sessions hanging after an I/O error in the local cache of
+  transaction status files (XCOM-296)
 - Fixed issues that could cause unexpected lock errors or exhaust file
   descriptors after local cache I/O failures. (XCOM-296)
 
 ### Performance
 
+- Improved throughput for concurrent queries that check transaction
+  status or inspect rows locked by multiple transactions. (XCOM-296)
 - Commits no longer wait for a 10 ms timer of the WAL pipeliner with
   `polar_wal_pipeline_mode = 4` (XCOM-295)
 - Reduced the time of a primary shutdown or switchover from tens of seconds or

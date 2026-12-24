@@ -38,6 +38,7 @@
 #include "storage/spin.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
+#include "utils/injection_point.h"
 #include "utils/polar_local_cache.h"
 
 #ifdef Assert
@@ -47,7 +48,7 @@
 
 #define LOCAL_TEST_DIR "local_cache_local_dir"
 
-#define BLOCK_SIZE (8192)
+#define BLOCK_SIZE BLCKSZ
 #define BLOCK_PER_SEGMENT (32)
 #define LOOP_MAX_SEGMENT  (3)
 #define MAX_SEGMENTS (5)
@@ -64,6 +65,13 @@ extern PGDLLEXPORT void test_local_cache_read_worker(Datum main_arg);
 extern PGDLLEXPORT void test_local_cache_flush_worker(Datum main_arg);
 extern PGDLLEXPORT void test_local_cache_remove_worker(Datum main_arg);
 
+#ifdef USE_INJECTION_POINTS
+extern PGDLLEXPORT void test_local_cache_io_error_worker(Datum main_arg);
+extern PGDLLEXPORT void test_local_cache_raise_io_error(const char *name, const void *private_data);
+extern PGDLLEXPORT void test_before_slot_wait(const char *name, const void *private_data);
+extern PGDLLEXPORT void test_before_shared_flush(const char *name, const void *private_data);
+#endif
+
 typedef struct test_local_cache_meta
 {
 	slock_t		lock;
@@ -74,6 +82,9 @@ typedef struct test_local_cache_meta
 	int			status;
 	uint64		del_seg;
 	polar_local_cache cache;
+#ifdef USE_INJECTION_POINTS
+	pg_atomic_uint32 io_error_caught;
+#endif
 	uint64		reader_active_page[NUM_READ_WORKERS];
 	uint64		writer_active_page[NUM_WRITE_WORKERS];
 }			test_local_cache_meta;
@@ -445,6 +456,9 @@ test_local_cache_io(polar_local_cache cache, int max_segment, uint32 io_permissi
 
 	Assert(ret == true);
 
+	/* A checkpoint makes all slots available for the next set of writes. */
+	Assert(hash_get_num_entries(cache->hash_io_seg) == 0);
+
 	if (!(io_permission & POLAR_CACHE_SHARED_FILE_WRITE))
 		Assert(prev_flushed_times == cache->local_flushed_times - 1);
 
@@ -542,8 +556,9 @@ test_flushlist_open_failed(polar_local_cache cache)
 	Assert(io_error.errcause == POLAR_CACHE_OPEN_FAILED);
 	Assert(!LWLockHeldByMe(POLAR_LOCAL_CACHE_LOCK(cache)));
 
-	/* The cache recovers once the flush list can be opened again */
 	Assert(rmdir(path) == 0);
+
+	/* The cache recovers once the flush list can be opened again. */
 	result = polar_local_cache_write(cache, segno, 0, buf, BLOCK_SIZE, &io_error);
 
 	if (!result)
@@ -1084,6 +1099,45 @@ test_local_cache_move_trash(polar_local_cache cache)
 }
 
 static void
+test_eviction_order(polar_local_cache cache)
+{
+	polar_cache_io_error error;
+	uint64		buf[BLOCK_SIZE / sizeof(uint64)];
+	char		path[MAXPGPATH];
+	struct stat st;
+
+	/* A failed first write must give its clean slot back. */
+	POLAR_LOCAL_FILE_PATH(path, cache, 0);
+	Assert(MakePGDirectory(path) == 0);
+	test_set_block_data(0, buf);
+	Assert(!polar_local_cache_write(cache, 0, 0, (char *) buf, sizeof(buf), &error));
+	Assert(rmdir(path) == 0);
+	Assert(hash_get_num_entries(cache->hash_io_seg) == 0);
+
+	/* Filling the tracker must not force any writes to shared storage. */
+	for (int i = 0; i < MAX_SEGMENTS; i++)
+		Assert(polar_local_cache_write(cache, i, 0, (char *) buf, sizeof(buf), &error));
+	for (int i = 0; i < MAX_SEGMENTS; i++)
+	{
+		POLAR_SHARED_FILE_PATH(path, cache, i);
+		Assert(polar_stat(path, &st) < 0 && errno == ENOENT);
+	}
+
+	/* One full turn must flush every original slot exactly once. */
+	for (int i = MAX_SEGMENTS; i < 2 * MAX_SEGMENTS; i++)
+		Assert(polar_local_cache_write(cache, i, 0, (char *) buf, sizeof(buf), &error));
+	for (int i = 0; i < 2 * MAX_SEGMENTS; i++)
+	{
+		POLAR_SHARED_FILE_PATH(path, cache, i);
+		if (i < MAX_SEGMENTS)
+			Assert(polar_stat(path, &st) == 0);
+		else
+			Assert(polar_stat(path, &st) < 0 && errno == ENOENT);
+		Assert(polar_local_cache_remove(cache, i, &error));
+	}
+}
+
+static void
 test_local_cache_write_before_read(polar_local_cache cache)
 {
 	char		path[MAXPGPATH];
@@ -1166,6 +1220,16 @@ test_copy_to_local_failed(polar_local_cache cache)
 	Assert(result == true);
 	test_verify_block_data(i, (uint64 *) buf);
 
+	/* The same short read must not refill over a newer local page. */
+	Assert(truncate(path, BLOCK_SIZE) == 0);
+	test_set_block_data(1, (uint64 *) buf);
+	Assert(polar_local_cache_write(cache, 0, 0, buf, BLOCK_SIZE, &io_error));
+	Assert(!polar_local_cache_read(cache, 0, i * BLOCK_SIZE, buf, BLOCK_SIZE, &io_error));
+	Assert(io_error.file_type == POLAR_LOCAL_CACHE_FILE);
+	Assert(POLAR_SEGMENT_BEYOND_END(&io_error));
+	Assert(polar_local_cache_read(cache, 0, 0, buf, BLOCK_SIZE, &io_error));
+	test_verify_block_data(1, (uint64 *) buf);
+
 	result = polar_local_cache_remove(cache, 0, &io_error);
 
 	if (!result)
@@ -1173,6 +1237,252 @@ test_copy_to_local_failed(polar_local_cache cache)
 
 	Assert(result);
 }
+
+static void
+test_create_local_page(polar_local_cache cache, uint64 segno, uint64 value)
+{
+	uint64		buf[BLOCK_SIZE / sizeof(uint64)];
+	char		path[MAXPGPATH];
+	int			fd;
+
+	POLAR_LOCAL_FILE_PATH(path, cache, segno);
+	fd = OpenTransientFile(path, O_CREAT | O_EXCL | O_RDWR | PG_BINARY);
+	Assert(fd >= 0);
+	test_set_block_data(value, buf);
+	Assert(polar_write(fd, buf, sizeof(buf)) == sizeof(buf));
+	CloseTransientFile(fd);
+}
+
+#ifdef USE_INJECTION_POINTS
+static polar_local_cache flushing_cache;
+static polar_io_segment * busy_slot;
+
+/* Finish a simulated concurrent flush before the waiter goes to sleep. */
+void
+test_before_slot_wait(const char *name, const void *private_data)
+{
+	polar_local_cache cache = flushing_cache;
+	polar_cache_io_error error;
+
+	if (!busy_slot)
+		return;
+	Assert(!LWLockHeldByMe(POLAR_LOCAL_CACHE_LOCK(cache)));
+	Assert(!LWLockHeldByMe(&cache->stripes[busy_slot->segno % POLAR_LOCAL_CACHE_STRIPES].lock));
+	LWLockRelease(&busy_slot->io_lock);
+	busy_slot = NULL;
+	Assert(polar_local_cache_flush_all(cache, &error));
+}
+
+/* The incoming segment shares a stripe with this untracked local file. */
+void
+test_before_shared_flush(const char *name, const void *private_data)
+{
+	polar_local_cache cache = flushing_cache;
+	polar_cache_io_error error;
+	uint64		buf[BLOCK_SIZE / sizeof(uint64)];
+
+	if (!cache)
+		return;
+	Assert(!LWLockHeldByMe(POLAR_LOCAL_CACHE_LOCK(cache)));
+	Assert(!LWLockHeldByMe(&cache->stripes[MAX_SEGMENTS % POLAR_LOCAL_CACHE_STRIPES].lock));
+	Assert(polar_local_cache_read(cache, MAX_SEGMENTS, 0, (char *) buf, sizeof(buf), &error));
+	test_verify_block_data(1, buf);
+	flushing_cache = NULL;
+}
+#endif
+
+/* A warm read must not need the tracker, even when all slots are dirty. */
+static void
+test_tracker_bypass(polar_local_cache cache)
+{
+	polar_cache_io_error error;
+	uint64		buf[BLOCK_SIZE / sizeof(uint64)];
+
+	test_set_block_data(0, buf);
+	for (int i = 0; i < MAX_SEGMENTS; i++)
+		Assert(polar_local_cache_write(cache, i, 0, (char *) buf, sizeof(buf), &error));
+	test_create_local_page(cache, MAX_SEGMENTS, 1);
+	LWLockAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE);
+	for (int i = 0; i <= MAX_SEGMENTS; i++)
+	{
+		Assert(polar_local_cache_read(cache, i, 0, (char *) buf, sizeof(buf), &error));
+		test_verify_block_data(i == MAX_SEGMENTS ? 1 : 0, buf);
+	}
+	LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+#ifdef USE_INJECTION_POINTS
+	{
+		const char *point = "polar-local-cache-before-shared-flush";
+		uint64		target = MAX_SEGMENTS + POLAR_LOCAL_CACHE_STRIPES;
+
+		flushing_cache = cache;
+		InjectionPointAttach(point, "test_local_cache", "test_before_shared_flush", NULL, 0);
+		Assert(polar_local_cache_write(cache, target, 0, (char *) buf, sizeof(buf), &error));
+		Assert(InjectionPointDetach(point));
+		Assert(flushing_cache == NULL);
+		Assert(polar_local_cache_remove(cache, target, &error));
+
+		/* Hold a dirty slot as if another process were writing it back. */
+		point = "polar-local-cache-before-slot-wait";
+		for (int i = 0; i < MAX_SEGMENTS; i++)
+			if (cache->io_seg_items[i].status & POLAR_CACHE_SEG_DIRTY)
+			{
+				busy_slot = &cache->io_seg_items[i];
+				break;
+			}
+		Assert(busy_slot);
+		target = busy_slot->segno;
+		LWLockAcquire(&busy_slot->io_lock, LW_EXCLUSIVE);
+		flushing_cache = cache;
+		InjectionPointAttach(point, "test_local_cache", "test_before_slot_wait", NULL, 0);
+		Assert(polar_local_cache_write(cache, target, 0, (char *) buf, sizeof(buf), &error));
+		Assert(InjectionPointDetach(point));
+		Assert(!busy_slot);
+		flushing_cache = NULL;
+	}
+#endif
+	for (int i = 0; i <= MAX_SEGMENTS; i++)
+		Assert(polar_local_cache_remove(cache, i, &error));
+}
+
+#ifdef USE_INJECTION_POINTS
+typedef enum
+{
+	FAIL_READ,
+	FAIL_REFILL,
+	FAIL_WRITE,
+	FAIL_SHARED_FLUSH,
+	FAIL_FLUSH_LIST,
+	FAIL_REMOVE_FLUSH,
+	FAIL_TRACKED_UNLINK,
+	FAIL_UNTRACKED_UNLINK,
+	FAIL_FATAL_WRITE
+}			TestIOFailure;
+
+static test_local_cache_meta * fault_worker_meta;
+
+void
+test_local_cache_raise_io_error(const char *name, const void *private_data)
+{
+	TestIOFailure failure;
+
+	if (!fault_worker_meta)
+		return;
+	memcpy(&failure, private_data, sizeof(failure));
+	pg_atomic_write_u32(&fault_worker_meta->io_error_caught, 1);
+	elog(failure == FAIL_FATAL_WRITE ? FATAL : ERROR, "injected local-cache I/O failure");
+}
+
+void
+test_local_cache_io_error_worker(Datum main_arg)
+{
+	TestIOFailure failure = DatumGetInt32(main_arg);
+	polar_local_cache cache;
+	polar_cache_io_error error;
+	uint64		buf[BLOCK_SIZE / sizeof(uint64)];
+	bool		found;
+
+	BackgroundWorkerUnblockSignals();
+	fault_worker_meta = ShmemInitStruct("test_local_cache_meta", sizeof(*fault_worker_meta), &found);
+	Assert(found);
+	cache = fault_worker_meta->cache;
+	test_set_block_data(0, buf);
+	switch (failure)
+	{
+		case FAIL_READ:
+		case FAIL_REFILL:
+			polar_local_cache_read(cache, 0, failure == FAIL_REFILL ? BLOCK_SIZE : 0,
+								   (char *) buf, sizeof(buf), &error);
+			break;
+		case FAIL_WRITE:
+		case FAIL_FATAL_WRITE:
+			polar_local_cache_write(cache, 0, 0, (char *) buf, sizeof(buf), &error);
+			break;
+		case FAIL_SHARED_FLUSH:
+		case FAIL_FLUSH_LIST:
+			polar_local_cache_flush_all(cache, &error);
+			break;
+		case FAIL_REMOVE_FLUSH:
+		case FAIL_TRACKED_UNLINK:
+		case FAIL_UNTRACKED_UNLINK:
+			polar_local_cache_remove(cache, 0, &error);
+			break;
+	}
+}
+
+static void
+test_io_errors(polar_local_cache cache)
+{
+	test_local_cache_meta *meta;
+	polar_cache_io_error error;
+	uint64		buf[BLOCK_SIZE / sizeof(uint64)];
+	bool		found;
+
+	meta = ShmemInitStruct("test_local_cache_meta", sizeof(*meta), &found);
+	Assert(found);
+	for (TestIOFailure failure = FAIL_READ; failure <= FAIL_FATAL_WRITE; failure++)
+	{
+		const char *point = "polar-local-cache-before-local-open";
+		uint32		permissions = POLAR_CACHE_IO_PERMISSION_MASK;
+		BackgroundWorker worker;
+		BackgroundWorkerHandle *handle;
+
+		if (failure == FAIL_REFILL)
+			point = "polar-local-cache-before-shared-open";
+		else if (failure == FAIL_FLUSH_LIST)
+		{
+			point = "polar-local-cache-before-flush-list-open";
+			permissions = POLAR_CACHE_LOCAL_FILE_READ | POLAR_CACHE_LOCAL_FILE_WRITE;
+		}
+		else if (failure == FAIL_TRACKED_UNLINK || failure == FAIL_UNTRACKED_UNLINK)
+			point = "polar-local-cache-before-unlink";
+
+		Assert(polar_local_cache_set_io_permission(cache, permissions, &error));
+		test_set_block_data(0, buf);
+		if (failure == FAIL_UNTRACKED_UNLINK || failure == FAIL_REFILL)
+			test_create_local_page(cache, 0, 0);
+		else
+			Assert(polar_local_cache_write(cache, 0, 0, (char *) buf, sizeof(buf), &error));
+
+		pg_atomic_write_u32(&meta->io_error_caught, 0);
+		InjectionPointAttach(point, "test_local_cache", "test_local_cache_raise_io_error",
+							 &failure, sizeof(failure));
+		handle = test_local_cache_launch_worker(&worker, "test_local_cache_io_error_worker", failure);
+		Assert(WaitForBackgroundWorkerShutdown(handle) == BGWH_STOPPED);
+		Assert(InjectionPointDetach(point));
+		Assert(pg_atomic_read_u32(&meta->io_error_caught));
+		Assert(cache->io_permission == permissions);
+
+		/* Fail immediately if a dead worker stranded a lock. */
+		Assert(LWLockConditionalAcquire(&cache->flush_lock, LW_EXCLUSIVE));
+		LWLockRelease(&cache->flush_lock);
+		Assert(LWLockConditionalAcquire(&cache->maintenance_lock, LW_EXCLUSIVE));
+		LWLockRelease(&cache->maintenance_lock);
+		Assert(LWLockConditionalAcquire(POLAR_LOCAL_CACHE_LOCK(cache), LW_EXCLUSIVE));
+		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
+		for (int i = 0; i < POLAR_LOCAL_CACHE_STRIPES; i++)
+		{
+			Assert(LWLockConditionalAcquire(&cache->stripes[i].lock, LW_EXCLUSIVE));
+			LWLockRelease(&cache->stripes[i].lock);
+		}
+		for (int i = 0; i < MAX_SEGMENTS; i++)
+		{
+			polar_io_segment *seg = &cache->io_seg_items[i];
+
+			Assert(LWLockConditionalAcquire(&seg->io_lock, LW_EXCLUSIVE));
+			if (seg->status & POLAR_CACHE_SEG_OCCUPIED)
+				Assert(!!(seg->status & POLAR_CACHE_SEG_DIRTY) ==
+					   (failure != FAIL_TRACKED_UNLINK));
+			LWLockRelease(&seg->io_lock);
+		}
+		Assert(polar_local_cache_set_io_permission(cache, POLAR_CACHE_IO_PERMISSION_MASK, &error));
+		Assert(polar_local_cache_read(cache, 0, 0, (char *) buf, sizeof(buf), &error));
+		test_verify_block_data(0, buf);
+		Assert(polar_local_cache_write(cache, 0, 0, (char *) buf, sizeof(buf), &error));
+		Assert(polar_local_cache_flush_all(cache, &error));
+		Assert(polar_local_cache_remove(cache, 0, &error));
+	}
+}
+#endif
 
 PG_FUNCTION_INFO_V1(test_local_cache);
 
@@ -1201,10 +1511,16 @@ test_local_cache(PG_FUNCTION_ARGS)
 		POLAR_CACHE_SHARED_FILE_READ | POLAR_CACHE_SHARED_FILE_WRITE;
 	test_local_cache_io(cache, MAX_SEGMENTS, io_permission);
 
+	test_eviction_order(cache);
 	test_local_cache_write_before_read(cache);
 	test_copy_to_local_failed(cache);
+	test_tracker_bypass(cache);
 	test_flushlist_open_failed(cache);
 	test_seek_failed_closes_file(cache);
+
+#ifdef USE_INJECTION_POINTS
+	test_io_errors(cache);
+#endif
 
 	test_local_cache_bgworker(cache);
 	test_local_cache_move_trash(cache);
@@ -1245,6 +1561,9 @@ test_local_cache_shmem_startup(void)
 	test_meta = (test_local_cache_meta *) ShmemInitStruct("test_local_cache_meta", sizeof(test_local_cache_meta), &found);
 	Assert(found == false && test_meta);
 	MemSet(test_meta, 0, sizeof(test_local_cache_meta));
+#ifdef USE_INJECTION_POINTS
+	pg_atomic_init_u32(&test_meta->io_error_caught, 0);
+#endif
 	test_meta->cache = cache;
 }
 
