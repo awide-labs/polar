@@ -65,7 +65,12 @@ $node_primary->safe_psql($db, "INSERT INTO rsc_stale VALUES (0, 'tail');");
 $node_primary->safe_psql($db, 'DELETE FROM rsc_stale;');
 $node_primary->wait_for_catchup($node_replica->name);
 
-$node_primary->safe_psql($db, 'VACUUM (DISABLE_PAGE_SKIPPING) rsc_stale;');
+# FREEZE makes the scan aggressive, so a page with tuples that still need
+# freezing is not skipped: lazy_scan_noprune() returns false and VACUUM
+# waits for the cleanup lock instead of leaving the dead tuples behind.
+# That makes the truncation independent of a concurrent writer's pin.
+$node_primary->safe_psql($db,
+	'VACUUM (FREEZE, DISABLE_PAGE_SKIPPING, VERBOSE) rsc_stale;');
 
 $nblocks = $node_primary->safe_psql($db,
 	"SELECT pg_relation_size('rsc_stale') / current_setting('block_size')::int;"
