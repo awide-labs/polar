@@ -1351,7 +1351,14 @@ polar_wal_pipeline_recent_written_add_link(XLogRecPtr start_lsn, XLogRecPtr end_
 
 	pgstat_report_wait_start(WAIT_EVENT_WAL_PIPELINE_WAIT_RECENT_WRITTEN_SPACE);
 	while (!polar_wal_pipeline_recent_written_has_space(start_lsn))
+	{
+		/*
+		 * The advance worker makes space.  It may be asleep if a single
+		 * insertion, such as a segment switch, has used up all of it.
+		 */
+		polar_wal_pipeliner_wakeup();
 		pg_usleep(polar_wal_pipeline_wait_timeout);
+	}
 	pgstat_report_wait_end();
 
 	slot_no = polar_wal_pipeline_get_recent_written_slot(XLogRecPtrToBytePos(start_lsn));
@@ -1611,7 +1618,11 @@ polar_wal_pipeline_write(int ident)
 
 	pg_atomic_fetch_add_u64(&XLogCtl->polar_wal_pipeline_stats.total_writes, 1);
 
-	XLogWrite(write_rqst, insertTLI, false, false);
+	/*
+	 * The WAL to write may include the padding of a segment switch, which is
+	 * inserted by another process.
+	 */
+	XLogWrite(write_rqst, insertTLI, false, true);
 
 	/*
 	 * For mode <= 3 XLogWrite has already written and flushed the WAL since
@@ -3657,7 +3668,19 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic,
 				LWLockRelease(WALBufMappingLock);
 
 				if (POLAR_WAL_PIPELINER_READY())
-					polar_wal_pipeline_commit_wait(OldPageRqstPtr);
+				{
+					/*
+					 * While padding a segment, wait for all the WAL before
+					 * the new page, not just for the page to replace.
+					 * Otherwise every page of the padding would take a round
+					 * trip to the pipeliner and a WAL flush.  This is safe
+					 * because the process that switches segments holds all
+					 * WAL insertion locks and has filled all pages before
+					 * 'upto'.
+					 */
+					polar_wal_pipeline_commit_wait(polar_is_padding_zero ?
+												   upto : OldPageRqstPtr);
+				}
 				else
 				{
 					WaitXLogInsertionsToFinish(OldPageRqstPtr);
@@ -4158,20 +4181,16 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible,
 			 * that is not filled with zero pages, we are more concerned about
 			 * the efficiency of the pg_switch_wal operation.
 			 */
-			if (unlikely(polar_is_padding_zero && polar_skip_padding_zero_wal_pages))
+			if (polar_is_padding_zero && polar_skip_padding_zero_wal_pages)
 			{
-				XLogPageHeader xlphr;
-				bool		all_zero = true;
-
-				for (int i = 0; i < npages; i++)
-				{
-					xlphr = (XLogPageHeader) (XLogCtl->pages + (startidx + i) * (Size) XLOG_BLCKSZ);
-					if (xlphr->xlp_magic == XLOG_PAGE_MAGIC)
-						all_zero = false;
-				}
-
-				if (all_zero)
-					nleft = 0;
+				/*
+				 * The padding always runs up to the end of the segment, so
+				 * the pages to skip are the last ones of the group.  They are
+				 * the only pages without a valid page header.
+				 */
+				while (nleft > 0 &&
+					   ((XLogPageHeader) (from + nleft - XLOG_BLCKSZ))->xlp_magic != XLOG_PAGE_MAGIC)
+					nleft -= XLOG_BLCKSZ;
 			}
 
 			while (nleft > 0)

@@ -530,6 +530,13 @@ polar_wal_pipeliner_wakeup(void)
 			polar_wal_pipeline_signal_worker(WRITE_WORKER_THREAD_NO);
 			break;
 		case 4:
+
+			/*
+			 * WAL has to be written before it can be flushed.  The write
+			 * worker wakes the flush worker once it has written something.
+			 * Signal both, because the requested WAL may be written already.
+			 */
+			polar_wal_pipeline_signal_worker(WRITE_WORKER_THREAD_NO);
 			polar_wal_pipeline_signal_worker(FLUSH_WORKER_THREAD_NO);
 			break;
 		case 5:
