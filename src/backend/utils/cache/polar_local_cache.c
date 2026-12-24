@@ -127,8 +127,9 @@ polar_record_local_flushed_seg(polar_local_cache cache, polar_io_segment * seg, 
 	int			fd;
 	ssize_t		write_size;
 	uint64		segno = seg->segno;
+	uint64		flushed_times = cache->local_flushed_times;
 
-	POLAR_LOCAL_CACHE_META_PATH(path, cache, cache->local_flushed_times);
+	POLAR_LOCAL_CACHE_META_PATH(path, cache, flushed_times);
 
 	pgstat_report_wait_start(WAIT_EVENT_CACHE_LOCAL_OPEN);
 	INJECTION_POINT("polar-local-cache-before-flush-list-open");
@@ -137,7 +138,7 @@ polar_record_local_flushed_seg(polar_local_cache cache, polar_io_segment * seg, 
 
 	if (fd < 0)
 	{
-		POLAR_LOG_IO_ERROR(segno, POLAR_LOCAL_CACHE_META, POLAR_UNKNOWN_CACHE_OFFSET,
+		POLAR_LOG_IO_ERROR(flushed_times, POLAR_LOCAL_CACHE_META, POLAR_UNKNOWN_CACHE_OFFSET,
 						   POLAR_UNKNOWN_CACHE_SIZE, fd, POLAR_CACHE_OPEN_FAILED);
 
 		/*
@@ -158,7 +159,7 @@ polar_record_local_flushed_seg(polar_local_cache cache, polar_io_segment * seg, 
 		/* if write didn't set errno, assume problem is no disk space */
 		if (errno == 0)
 			errno = ENOSPC;
-		POLAR_LOG_IO_ERROR(segno, POLAR_LOCAL_CACHE_META, POLAR_UNKNOWN_CACHE_OFFSET,
+		POLAR_LOG_IO_ERROR(flushed_times, POLAR_LOCAL_CACHE_META, POLAR_UNKNOWN_CACHE_OFFSET,
 						   POLAR_UNKNOWN_CACHE_SIZE, write_size, POLAR_CACHE_WRITE_FAILED);
 	}
 
@@ -1003,7 +1004,7 @@ polar_local_cache_report_error(polar_local_cache cache, polar_cache_io_error * i
 			break;
 
 		case POLAR_LOCAL_CACHE_META:
-			POLAR_LOCAL_CACHE_META_PATH(file_path, cache, cache->local_flushed_times);
+			POLAR_LOCAL_CACHE_META_PATH(file_path, cache, io_error->segno);
 			break;
 
 		case POLAR_SHARED_STORAGE_FILE:
@@ -1075,7 +1076,7 @@ polar_copy_local_flushed(polar_local_cache cache, uint64 flushed_times, polar_ca
 
 	if (fd < 0)
 	{
-		POLAR_LOG_IO_ERROR(-1, POLAR_LOCAL_CACHE_META, POLAR_UNKNOWN_CACHE_OFFSET,
+		POLAR_LOG_IO_ERROR(flushed_times, POLAR_LOCAL_CACHE_META, POLAR_UNKNOWN_CACHE_OFFSET,
 						   POLAR_UNKNOWN_CACHE_SIZE, fd, POLAR_CACHE_OPEN_FAILED);
 
 		return POLAR_SEGMENT_NOT_EXISTS(io_error);
@@ -1083,28 +1084,50 @@ polar_copy_local_flushed(polar_local_cache cache, uint64 flushed_times, polar_ca
 
 	seg_buf = polar_palloc_in_crit(cache->segment_size);
 
-	while (polar_read(fd, &segno, sizeof(uint64)) > 0)
+	for (;;)
 	{
+		ssize_t		nread;
+
+		nread = polar_read(fd, &segno, sizeof(segno));
+		if (nread == 0)
+			break;
+		if (nread != sizeof(segno))
+		{
+			if (nread > 0)
+				errno = EIO;
+			POLAR_LOG_IO_ERROR(flushed_times, POLAR_LOCAL_CACHE_META, POLAR_UNKNOWN_CACHE_OFFSET,
+							   sizeof(segno), nread, POLAR_CACHE_READ_FAILED);
+			succeed = false;
+			break;
+		}
+
+		INJECTION_POINT("polar-local-cache-before-replay");
+
 		if (polar_cache_copy(cache, LOCAL_TO_SHARED, segno, 0, &seg_buf, io_error) < 0
 			|| !POLAR_SEGMENT_IO_SUCCESS(io_error))
 		{
-			/*
-			 * The segment recored in the flushed list could be unlinked. So
-			 * we ignore this segment if it's not exists
-			 */
-			if (POLAR_SEGMENT_NOT_EXISTS(io_error))
+			/* Truncation may have removed a previously listed segment. */
+			if (io_error->file_type == POLAR_LOCAL_CACHE_FILE &&
+				POLAR_SEGMENT_NOT_EXISTS(io_error))
 			{
 				char		file_path[MAXPGPATH];
 
+#ifdef USE_ASSERT_CHECKING
+				polar_io_seg_entry *entry;
+
+				/* Truncation also removes the segment from the tracker. */
+				entry = hash_search(cache->hash_io_seg, &segno, HASH_FIND, NULL);
+				Assert(entry == NULL ||
+					   POLAR_CACHE_IS_CLEAN_SEGMENT(&cache->io_seg_items[entry->index]));
+#endif
+
 				POLAR_LOCAL_FILE_PATH(file_path, cache, segno);
 
-				elog(LOG, "%s is not exists, which may be unlinked", file_path);
+				elog(LOG, "skipping missing local cache file \"%s\" during promotion", file_path);
+				continue;
 			}
-			else
-			{
-				succeed = false;
-				break;
-			}
+			succeed = false;
+			break;
 		}
 
 		if (unlikely(polar_enable_debug))
@@ -1120,27 +1143,25 @@ polar_copy_local_flushed(polar_local_cache cache, uint64 flushed_times, polar_ca
 bool
 polar_local_cache_set_io_permission(polar_local_cache cache, uint32 io_permission, polar_cache_io_error * io_error)
 {
-	uint32		old_permission;
 	bool		succeed = true;
 
 	MemSet(io_error, 0, sizeof(polar_cache_io_error));
+	io_permission &= POLAR_CACHE_IO_PERMISSION_MASK;
 
 	/* Drain mutators in a fixed order. */
 	LWLockAcquire(&cache->maintenance_lock, LW_EXCLUSIVE);
 	for (int i = 0; i < POLAR_LOCAL_CACHE_STRIPES; i++)
 		LWLockAcquire(&cache->stripes[i].lock, LW_EXCLUSIVE);
 
-	old_permission = cache->io_permission;
-	cache->io_permission = io_permission & POLAR_CACHE_IO_PERMISSION_MASK;
-
-	if (!(old_permission & POLAR_CACHE_SHARED_FILE_WRITE) && (cache->io_permission & POLAR_CACHE_SHARED_FILE_WRITE))
+	if (!(cache->io_permission & POLAR_CACHE_SHARED_FILE_WRITE) &&
+		(io_permission & POLAR_CACHE_SHARED_FILE_WRITE))
 	{
 		/*
 		 * Copy flushed segments by the last 2 checkpoint See
 		 * https://work.aone.alibaba-inc.com/issue/32297569 for more
 		 * information
 		 */
-		if (succeed && cache->local_flushed_times > 2)
+		if (cache->local_flushed_times > 2)
 			succeed = polar_copy_local_flushed(cache, cache->local_flushed_times - 2, io_error);
 
 		if (succeed && cache->local_flushed_times > 1)
@@ -1151,6 +1172,11 @@ polar_local_cache_set_io_permission(polar_local_cache cache, uint32 io_permissio
 			succeed = polar_copy_local_flushed(cache, cache->local_flushed_times, io_error);
 	}
 
+	if (succeed)
+	{
+		cache->io_permission = io_permission;
+		MemSet(io_error, 0, sizeof(*io_error));
+	}
 	for (int i = POLAR_LOCAL_CACHE_STRIPES - 1; i >= 0; i--)
 		LWLockRelease(&cache->stripes[i].lock);
 	LWLockRelease(&cache->maintenance_lock);

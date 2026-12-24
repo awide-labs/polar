@@ -123,7 +123,8 @@ typedef enum
 
 typedef struct polar_cache_io_error
 {
-	uint64		segno;
+	uint64		segno;			/* flush-list number for
+								 * POLAR_LOCAL_CACHE_META */
 	polar_cache_file_type file_type;
 	off_t		offset;
 	ssize_t		size;
