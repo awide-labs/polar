@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Fixed replica promotion silently skipping some transaction status data
+  after a local cache read error. Promotion now fails instead. (XCOM-296)
 - Fixed sessions hanging after an I/O error in the local cache of
   transaction status files (XCOM-296)
 - Fixed issues that could cause unexpected lock errors or exhaust file

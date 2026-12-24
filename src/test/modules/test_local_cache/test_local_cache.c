@@ -553,6 +553,7 @@ test_flushlist_open_failed(polar_local_cache cache)
 	result = polar_local_cache_write(cache, segno, 0, buf, BLOCK_SIZE, &io_error);
 	Assert(result == false);
 	Assert(io_error.file_type == POLAR_LOCAL_CACHE_META);
+	Assert(io_error.segno == cache->local_flushed_times);
 	Assert(io_error.errcause == POLAR_CACHE_OPEN_FAILED);
 	Assert(!LWLockHeldByMe(POLAR_LOCAL_CACHE_LOCK(cache)));
 
@@ -1253,6 +1254,83 @@ test_create_local_page(polar_local_cache cache, uint64 segno, uint64 value)
 	CloseTransientFile(fd);
 }
 
+/* A failed promotion must retain the previous permissions. */
+static void
+test_retry_promotion(polar_local_cache cache)
+{
+	const uint32 local = POLAR_CACHE_LOCAL_FILE_READ | POLAR_CACHE_LOCAL_FILE_WRITE;
+	const uint32 shared = POLAR_CACHE_SHARED_FILE_READ | POLAR_CACHE_SHARED_FILE_WRITE;
+	polar_cache_io_error error;
+	uint64		buf[BLOCK_SIZE / sizeof(uint64)];
+	char		path[MAXPGPATH];
+	uint64		segno;
+
+	Assert(polar_local_cache_set_io_permission(cache, local, &error));
+
+	/* An unreadable list must identify the older checkpoint that failed. */
+	Assert(cache->local_flushed_times > 2);
+	POLAR_LOCAL_CACHE_META_PATH(path, cache, cache->local_flushed_times - 2);
+	Assert(unlink(path) == 0 || errno == ENOENT);
+	Assert(MakePGDirectory(path) == 0);
+	Assert(!polar_local_cache_set_io_permission(cache, local | shared, &error));
+	Assert(error.file_type == POLAR_LOCAL_CACHE_META);
+	Assert(error.segno == cache->local_flushed_times - 2);
+	Assert(error.errcause == POLAR_CACHE_READ_FAILED && cache->io_permission == local);
+	Assert(rmdir(path) == 0);
+
+	/* A partial record in the next list is also a read error. */
+	POLAR_LOCAL_CACHE_META_PATH(path, cache, cache->local_flushed_times - 1);
+	Assert(unlink(path) == 0 || errno == ENOENT);
+	{
+		int			fd = OpenTransientFile(path, O_CREAT | O_EXCL | O_RDWR | PG_BINARY);
+
+		Assert(fd >= 0);
+		Assert(polar_write(fd, "x", 1) == 1);
+		CloseTransientFile(fd);
+	}
+	Assert(!polar_local_cache_set_io_permission(cache, local | shared, &error));
+	Assert(error.file_type == POLAR_LOCAL_CACHE_META);
+	Assert(error.segno == cache->local_flushed_times - 1);
+	Assert(error.save_errno == EIO && cache->io_permission == local);
+	Assert(unlink(path) == 0);
+
+	for (segno = 0; segno < 3; segno++)
+	{
+		test_set_block_data(segno, buf);
+		Assert(polar_local_cache_write(cache, segno, 0, (char *) buf, sizeof(buf), &error));
+	}
+	Assert(polar_local_cache_flush_all(cache, &error));
+
+	/* Truncation can remove a local segment after it was listed. */
+	Assert(polar_local_cache_remove(cache, 2, &error));
+
+	/* The second segment cannot be copied to shared storage. */
+	POLAR_SHARED_FILE_PATH(path, cache, (uint64) 1);
+	Assert(polar_mkdir(path, S_IRWXU) == 0);
+	Assert(!polar_local_cache_set_io_permission(cache, local | shared, &error));
+	Assert(cache->io_permission == local);
+	for (segno = 0; segno < 2; segno++)
+	{
+		Assert(polar_local_cache_read(cache, segno, 0, (char *) buf, sizeof(buf), &error));
+		test_verify_block_data(segno, buf);
+	}
+
+	Assert(polar_rmdir(path) == 0);
+	Assert(polar_local_cache_set_io_permission(cache, local | shared, &error));
+	for (segno = 0; segno < 2; segno++)
+	{
+		int			fd;
+
+		POLAR_SHARED_FILE_PATH(path, cache, segno);
+		fd = polar_open(path, O_RDONLY | PG_BINARY, 0);
+		Assert(fd >= 0);
+		Assert(polar_read(fd, buf, sizeof(buf)) == sizeof(buf));
+		polar_close(fd);
+		test_verify_block_data(segno, buf);
+		Assert(polar_local_cache_remove(cache, segno, &error));
+	}
+}
+
 #ifdef USE_INJECTION_POINTS
 static polar_local_cache flushing_cache;
 static polar_io_segment * busy_slot;
@@ -1355,6 +1433,7 @@ typedef enum
 	FAIL_REMOVE_FLUSH,
 	FAIL_TRACKED_UNLINK,
 	FAIL_UNTRACKED_UNLINK,
+	FAIL_PROMOTION,
 	FAIL_FATAL_WRITE
 }			TestIOFailure;
 
@@ -1406,6 +1485,9 @@ test_local_cache_io_error_worker(Datum main_arg)
 		case FAIL_UNTRACKED_UNLINK:
 			polar_local_cache_remove(cache, 0, &error);
 			break;
+		case FAIL_PROMOTION:
+			polar_local_cache_set_io_permission(cache, POLAR_CACHE_IO_PERMISSION_MASK, &error);
+			break;
 	}
 }
 
@@ -1428,9 +1510,10 @@ test_io_errors(polar_local_cache cache)
 
 		if (failure == FAIL_REFILL)
 			point = "polar-local-cache-before-shared-open";
-		else if (failure == FAIL_FLUSH_LIST)
+		else if (failure == FAIL_FLUSH_LIST || failure == FAIL_PROMOTION)
 		{
-			point = "polar-local-cache-before-flush-list-open";
+			point = failure == FAIL_FLUSH_LIST ? "polar-local-cache-before-flush-list-open" :
+				"polar-local-cache-before-replay";
 			permissions = POLAR_CACHE_LOCAL_FILE_READ | POLAR_CACHE_LOCAL_FILE_WRITE;
 		}
 		else if (failure == FAIL_TRACKED_UNLINK || failure == FAIL_UNTRACKED_UNLINK)
@@ -1442,6 +1525,8 @@ test_io_errors(polar_local_cache cache)
 			test_create_local_page(cache, 0, 0);
 		else
 			Assert(polar_local_cache_write(cache, 0, 0, (char *) buf, sizeof(buf), &error));
+		if (failure == FAIL_PROMOTION)
+			Assert(polar_local_cache_flush_all(cache, &error));
 
 		pg_atomic_write_u32(&meta->io_error_caught, 0);
 		InjectionPointAttach(point, "test_local_cache", "test_local_cache_raise_io_error",
@@ -1471,7 +1556,7 @@ test_io_errors(polar_local_cache cache)
 			Assert(LWLockConditionalAcquire(&seg->io_lock, LW_EXCLUSIVE));
 			if (seg->status & POLAR_CACHE_SEG_OCCUPIED)
 				Assert(!!(seg->status & POLAR_CACHE_SEG_DIRTY) ==
-					   (failure != FAIL_TRACKED_UNLINK));
+					   (failure != FAIL_TRACKED_UNLINK && failure != FAIL_PROMOTION));
 			LWLockRelease(&seg->io_lock);
 		}
 		Assert(polar_local_cache_set_io_permission(cache, POLAR_CACHE_IO_PERMISSION_MASK, &error));
@@ -1515,6 +1600,7 @@ test_local_cache(PG_FUNCTION_ARGS)
 	test_local_cache_write_before_read(cache);
 	test_copy_to_local_failed(cache);
 	test_tracker_bypass(cache);
+	test_retry_promotion(cache);
 	test_flushlist_open_failed(cache);
 	test_seek_failed_closes_file(cache);
 
