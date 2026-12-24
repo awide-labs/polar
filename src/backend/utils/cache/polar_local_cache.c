@@ -97,8 +97,11 @@ polar_record_local_flushed_seg(polar_local_cache cache, uint64 segno, polar_cach
 	{
 		POLAR_LOG_IO_ERROR(segno, POLAR_LOCAL_CACHE_META, POLAR_UNKNOWN_CACHE_OFFSET,
 						   POLAR_UNKNOWN_CACHE_SIZE, fd, POLAR_CACHE_OPEN_FAILED);
-		LWLockRelease(POLAR_LOCAL_CACHE_LOCK(cache));
 
+		/*
+		 * The caller holds the cache lock and still owns it on return, see
+		 * polar_local_cache_flush().
+		 */
 		return false;
 	}
 
@@ -281,7 +284,7 @@ polar_cache_file_open(polar_local_cache cache, polar_cache_file_type file_type, 
 	}
 
 	event = (file_type == POLAR_LOCAL_CACHE_FILE) ? WAIT_EVENT_CACHE_LOCAL_LSEEK : WAIT_EVENT_CACHE_SHARED_LSEEK;
-	pgstat_report_wait_start(WAIT_EVENT_CACHE_LOCAL_LSEEK);
+	pgstat_report_wait_start(event);
 	seek_ret = polar_lseek(fd, (int) offset, SEEK_SET);
 	pgstat_report_wait_end();
 
@@ -289,6 +292,7 @@ polar_cache_file_open(polar_local_cache cache, polar_cache_file_type file_type, 
 	{
 		POLAR_LOG_IO_ERROR(segno, file_type, offset, POLAR_UNKNOWN_CACHE_SIZE,
 						   seek_ret, POLAR_CACHE_SEEK_FAILED);
+		CloseTransientFile(fd);
 		return -1;
 	}
 

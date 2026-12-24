@@ -490,6 +490,134 @@ test_local_cache_io(polar_local_cache cache, int max_segment, uint32 io_permissi
 	test_local_cache_remove(cache, max_segment);
 }
 
+/*
+ * Without shared write permission a flush only appends the segment number to
+ * the flush list.  Make that append fail while eviction has to flush a dirty
+ * segment: the failed write must return false with the cache lock released
+ * exactly once, and the cache must work again once the flush list can be
+ * opened.
+ */
+static void
+test_flushlist_open_failed(polar_local_cache cache)
+{
+#define FLUSHLIST_TEST_FIRST_SEGNO (100)
+	char		path[MAXPGPATH];
+	char		buf[BLOCK_SIZE];
+	polar_cache_io_error io_error;
+	uint64		segno;
+	bool		result;
+	int			i;
+
+	polar_local_cache_set_io_permission(cache,
+										POLAR_CACHE_LOCAL_FILE_READ | POLAR_CACHE_LOCAL_FILE_WRITE,
+										&io_error);
+
+	/* Every slot must be free, so that eviction finds nothing clean */
+	for (i = 0; i < cache->max_segments; i++)
+		Assert(cache->io_seg_items[i].status == 0);
+
+	/* Fill every slot with a dirty segment */
+	for (i = 0; i < cache->max_segments; i++)
+	{
+		segno = FLUSHLIST_TEST_FIRST_SEGNO + i;
+		test_set_block_data(segno, (uint64 *) buf);
+		result = polar_local_cache_write(cache, segno, 0, buf, BLOCK_SIZE, &io_error);
+
+		if (!result)
+			polar_local_cache_report_error(cache, &io_error, PANIC);
+
+		Assert(result);
+	}
+
+	/* A directory in place of the flush list makes its open fail */
+	POLAR_LOCAL_CACHE_META_PATH(path, cache, cache->local_flushed_times);
+	Assert(unlink(path) == 0 || errno == ENOENT);
+	Assert(MakePGDirectory(path) == 0);
+
+	segno = FLUSHLIST_TEST_FIRST_SEGNO + cache->max_segments;
+	test_set_block_data(segno, (uint64 *) buf);
+	result = polar_local_cache_write(cache, segno, 0, buf, BLOCK_SIZE, &io_error);
+	Assert(result == false);
+	Assert(io_error.file_type == POLAR_LOCAL_CACHE_META);
+	Assert(io_error.errcause == POLAR_CACHE_OPEN_FAILED);
+	Assert(!LWLockHeldByMe(POLAR_LOCAL_CACHE_LOCK(cache)));
+
+	/* The cache recovers once the flush list can be opened again */
+	Assert(rmdir(path) == 0);
+	result = polar_local_cache_write(cache, segno, 0, buf, BLOCK_SIZE, &io_error);
+
+	if (!result)
+		polar_local_cache_report_error(cache, &io_error, PANIC);
+
+	Assert(result);
+
+	result = polar_local_cache_read(cache, segno, 0, buf, BLOCK_SIZE, &io_error);
+
+	if (!result)
+		polar_local_cache_report_error(cache, &io_error, PANIC);
+
+	Assert(result);
+	test_verify_block_data(segno, (uint64 *) buf);
+
+	for (segno = FLUSHLIST_TEST_FIRST_SEGNO;
+		 segno <= FLUSHLIST_TEST_FIRST_SEGNO + cache->max_segments; segno++)
+	{
+		result = polar_local_cache_remove(cache, segno, &io_error);
+
+		if (!result)
+			polar_local_cache_report_error(cache, &io_error, PANIC);
+
+		Assert(result);
+	}
+
+	polar_local_cache_set_io_permission(cache,
+										POLAR_CACHE_LOCAL_FILE_READ | POLAR_CACHE_LOCAL_FILE_WRITE |
+										POLAR_CACHE_SHARED_FILE_READ | POLAR_CACHE_SHARED_FILE_WRITE,
+										&io_error);
+}
+
+/*
+ * A failed seek must close the file it opened.  Repeat the failure more
+ * times than a backend may hold transient files open: if the file leaked,
+ * OpenTransientFile() would raise "exceeded maxAllocatedDescs".
+ *
+ * The seek fails because polar_cache_file_open() passes the offset to
+ * polar_lseek() as an int, so an offset of 2^31 becomes negative.
+ */
+static void
+test_seek_failed_closes_file(polar_local_cache cache)
+{
+#define SEEK_TEST_LOOPS (2000)
+	char		buf[BLOCK_SIZE];
+	polar_cache_io_error io_error;
+	bool		result;
+	int			i;
+
+	test_set_block_data(0, (uint64 *) buf);
+	result = polar_local_cache_write(cache, 0, 0, buf, BLOCK_SIZE, &io_error);
+
+	if (!result)
+		polar_local_cache_report_error(cache, &io_error, PANIC);
+
+	Assert(result);
+
+	for (i = 0; i < SEEK_TEST_LOOPS; i++)
+	{
+		result = polar_local_cache_read(cache, 0, (uint32) 1 << 31, buf, BLOCK_SIZE, &io_error);
+		Assert(result == false);
+		Assert(io_error.file_type == POLAR_LOCAL_CACHE_FILE);
+		Assert(io_error.errcause == POLAR_CACHE_SEEK_FAILED);
+		Assert(io_error.save_errno == EINVAL);
+	}
+
+	result = polar_local_cache_remove(cache, 0, &io_error);
+
+	if (!result)
+		polar_local_cache_report_error(cache, &io_error, PANIC);
+
+	Assert(result);
+}
+
 static void
 test_local_cache_sigterm(SIGNAL_ARGS)
 {
@@ -1075,6 +1203,8 @@ test_local_cache(PG_FUNCTION_ARGS)
 
 	test_local_cache_write_before_read(cache);
 	test_copy_to_local_failed(cache);
+	test_flushlist_open_failed(cache);
+	test_seek_failed_closes_file(cache);
 
 	test_local_cache_bgworker(cache);
 	test_local_cache_move_trash(cache);
