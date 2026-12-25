@@ -893,12 +893,15 @@ sub backup
 
 # PGOPTIONS for polar_basebackup connections. Its WAL-streaming child can
 # stall on a loaded runner for longer than the default 60s wal_sender_timeout,
-# and the walsender then drops the stream and fails the backup.
+# and the walsender then drops the stream and fails the backup. Tests may
+# lower timeout_default, so never go below that default.
 sub _polar_basebackup_pgoptions
 {
+	my $timeout = $PostgreSQL::Test::Utils::timeout_default;
+	$timeout = 60 if $timeout < 60;
 	return join(' ',
 		grep { defined } $ENV{PGOPTIONS},
-		"-c wal_sender_timeout=${PostgreSQL::Test::Utils::timeout_default}s");
+		"-c wal_sender_timeout=${timeout}s");
 }
 
 sub polar_backup

@@ -140,8 +140,6 @@ $node_primary->wait_for_catchup($node_standby);
 
 my ($cur_flush_lsn, $cur_bg_replayed_lsn);
 
-$PostgreSQL::Test::Utils::timeout_default = 10;    # for debug
-
 ## (1) check parallel replay for standby
 # check disabled parallel replay
 $cur_flush_lsn = insert_and_fetch_flush_lsn($node_primary);
