@@ -50,6 +50,7 @@ PG_MODULE_MAGIC;
 #define CHECK_BUFFER_BATCH	100
 #define CHECK_BUFFER_COUNT	100
 
+#ifdef USE_ASSERT_CHECKING
 static bool
 check_two_buffers(int front, int back)
 {
@@ -69,14 +70,15 @@ check_two_buffers(int front, int back)
 	/* back lsn should be less than front lsn. */
 	return back_lsn >= front_lsn;
 }
+#endif
 
 static void
 check_one_batch_buffer(int index)
 {
 	int			first,
-				last,
 				mid,
 				check = 0;
+	int			last PG_USED_FOR_ASSERTS_ONLY;
 	BufferDesc *mid_buf = NULL;
 	BufferDesc *first_buf = NULL;
 

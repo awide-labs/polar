@@ -59,8 +59,8 @@ static void
 test_polar_datamax_load_write_meta()
 {
 	char		meta_path[MAXPGPATH];
-	TimeLineID	tli = 0;
-	XLogRecPtr	lsn = 0;
+	TimeLineID	tli PG_USED_FOR_ASSERTS_ONLY = 0;
+	XLogRecPtr	lsn PG_USED_FOR_ASSERTS_ONLY = 0;
 
 	polar_enable_shared_storage_mode = true;
 	polar_local_node_type = POLAR_STANDALONE_DATAMAX;
@@ -121,7 +121,7 @@ test_polar_datamax_is_initial()
 static void
 test_polar_datamax_init_meta()
 {
-	pg_crc32c	crc;
+	pg_crc32c	crc PG_USED_FOR_ASSERTS_ONLY;
 
 	/* case #1 */
 	polar_datamax_init_meta(POLAR_DATAMAX_META, false);
@@ -166,8 +166,8 @@ test_polar_datamax_update_received_info()
 static void
 test_polar_datamax_update_min_received_info()
 {
-	TimeLineID	tli = 0;
-	XLogRecPtr	lsn = 0;
+	TimeLineID	tli PG_USED_FOR_ASSERTS_ONLY = 0;
+	XLogRecPtr	lsn PG_USED_FOR_ASSERTS_ONLY = 0;
 
 	polar_datamax_update_min_received_info(polar_datamax_ctl, 3, 3);
 	LWLockAcquire(&polar_datamax_ctl->meta_lock, LW_SHARED);
@@ -251,7 +251,7 @@ test_polar_datamax_validate_dir()
 
 	for (i = lengthof(dirs) - 1; i >= 0; i--)
 	{
-		struct stat stat_buf;
+		struct stat stat_buf PG_USED_FOR_ASSERTS_ONLY;
 
 		snprintf((path), MAXPGPATH, "%s/%s", polar_datadir, dirs[i]);
 		/* check and detele dir */
@@ -321,7 +321,7 @@ static void
 test_polar_datamax_remove_old_wal()
 {
 	TimeLineID	tli = 0;
-	XLogRecPtr	lsn = 0;
+	XLogRecPtr	lsn PG_USED_FOR_ASSERTS_ONLY = 0;
 	XLogSegNo	seg = 1;
 	XLogRecPtr	reserved_lsn = InvalidXLogRecPtr;
 	int			wal_file_num = 5;
@@ -373,7 +373,7 @@ test_polar_datamax_remove_old_wal()
 static void
 test_polar_datamax_reset_clean_task()
 {
-	polar_datamax_clean_task_t task;
+	polar_datamax_clean_task_t task PG_USED_FOR_ASSERTS_ONLY;
 
 	polar_datamax_reset_clean_task(polar_datamax_ctl);
 
@@ -390,7 +390,7 @@ test_polar_datamax_reset_clean_task()
 static void
 test_polar_datamax_set_clean_task()
 {
-	polar_datamax_clean_task_t task;
+	polar_datamax_clean_task_t task PG_USED_FOR_ASSERTS_ONLY;
 
 	task.reserved_lsn = InvalidXLogRecPtr;
 	task.force = false;
@@ -415,7 +415,7 @@ test_polar_datamax_handle_clean_task()
 	TimeLineID	tli = 1;
 	int			wal_file_num = 3;
 	XLogRecPtr	reserved_lsn = InvalidXLogRecPtr;
-	polar_datamax_clean_task_t task = {1, true};
+	polar_datamax_clean_task_t task PG_USED_FOR_ASSERTS_ONLY = {1, true};
 
 	/* reset task */
 	seg = 3;
@@ -443,7 +443,7 @@ test_polar_datamax_replication_start_lsn()
 {
 	ReplicationSlot *slot = palloc(sizeof(ReplicationSlot));
 	XLogRecPtr	lsn = InvalidXLogRecPtr;
-	XLogRecPtr	rel_lsn = InvalidXLogRecPtr;
+	XLogRecPtr	rel_lsn PG_USED_FOR_ASSERTS_ONLY = InvalidXLogRecPtr;
 
 	XLogSegNoOffsetToRecPtr(1, 5, wal_segment_size, lsn);
 	XLogSegNoOffsetToRecPtr(1, 0, wal_segment_size, rel_lsn);
@@ -470,7 +470,7 @@ test_polar_datamax_archive_and_remove_archivedone()
 	int			i = 0;
 	XLogRecPtr	reserved_lsn = InvalidXLogRecPtr;
 	char		path[MAXPGPATH];
-	struct stat stat_mode;
+	struct stat stat_mode PG_USED_FOR_ASSERTS_ONLY;
 
 	polar_set_node_type(POLAR_STANDALONE_DATAMAX);
 	wal_level = WAL_LEVEL_REPLICA;
@@ -556,7 +556,7 @@ test_polar_datamax_prealloc_wal_file()
 	int			i = 0;
 	XLogRecPtr	reserved_lsn = InvalidXLogRecPtr;
 	char		path[MAXPGPATH];
-	struct stat stat_mode;
+	struct stat stat_mode PG_USED_FOR_ASSERTS_ONLY;
 	WalRcvData *walrcv = NULL;
 	WalRcvState state;
 
@@ -700,7 +700,7 @@ test_polar_datamax_parse_xlog(const char *readpath)
 	TimeLineID	tli;
 	XLogRecPtr	received_lsn = InvalidXLogRecPtr;
 	XLogRecPtr	valid_lsn = InvalidXLogRecPtr;
-	XLogRecPtr	last_valid_lsn = InvalidXLogRecPtr;
+	XLogRecPtr	last_valid_lsn PG_USED_FOR_ASSERTS_ONLY = InvalidXLogRecPtr;
 	unsigned long modify_start = 0;
 
 	/* case 1 received_lsn and valid_lsn are both invalid */
@@ -755,7 +755,7 @@ test_polar_datamax_parse_xlog(const char *readpath)
 static void
 test_polar_datamax_valid_lsn_list_operation()
 {
-	XLogRecPtr	valid_lsn = InvalidXLogRecPtr;
+	XLogRecPtr	valid_lsn PG_USED_FOR_ASSERTS_ONLY = InvalidXLogRecPtr;
 	polar_datamax_valid_lsn_list *polar_datamax_received_valid_lsn_list = NULL;
 
 	/* case 1 init valid lsn list */
