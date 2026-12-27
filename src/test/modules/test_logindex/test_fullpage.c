@@ -54,7 +54,7 @@ test_flush_fullpage_table(polar_fullpage_ctl_t ctl)
 	log_index_table_t table;
 	uint64		fullpage_seg_no = 0;
 	char		path[MAXPGPATH] = {0};
-	struct stat statbuf;
+	struct stat statbuf PG_USED_FOR_ASSERTS_ONLY;
 
 	/* Wait for fullpage write to logindex */
 	sleep(1);
@@ -80,7 +80,7 @@ test_fullpage_segment_file(polar_fullpage_ctl_t ctl)
 {
 	char		path[MAXPGPATH] = {0};
 	uint64		min_fullpage_seg_no = 0;
-	struct stat statbuf;
+	struct stat statbuf PG_USED_FOR_ASSERTS_ONLY;
 	int			i = 0;
 
 	polar_fullpage_file_init(ctl, 10000000);
@@ -124,7 +124,7 @@ test_write_fullpage(polar_fullpage_ctl_t ctl)
 	static XLogReaderState *state = NULL;
 	uint64		fullpage_no;
 	Page		page;
-	uint64		estimate_total_segment_size = 0;
+	uint64		estimate_total_segment_size PG_USED_FOR_ASSERTS_ONLY = 0;
 
 	estimate_total_segment_size = polar_get_estimate_fullpage_segment_size(ctl->logindex_snapshot);
 	Assert(estimate_total_segment_size <= polar_fullpage_max_segment_size);
