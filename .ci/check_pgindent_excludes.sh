@@ -58,8 +58,10 @@ main() {
     echo "Base ref: ${base_ref}"
     echo "Current ref: ${current_ref}"
 
-    # Check if the file was modified in this PR
-    if git diff --name-only "${base_ref}..${current_ref}" | grep -q "^${excludes_file}$"; then
+    # Check if the file was modified in this PR. Diff from the merge base
+    # (three dots): with two dots, changes that landed on the base branch
+    # after the PR forked show up as reverted by the PR.
+    if git diff --name-only "${base_ref}...${current_ref}" | grep -q "^${excludes_file}$"; then
         # Build warning message with details
         local warning_msg="**${excludes_file##*/} was modified**"
         warning_msg+=$'\n\n'
@@ -72,7 +74,7 @@ main() {
         warning_msg+=$'\n'
         warning_msg+="**Changes:**"$'\n'
         warning_msg+="\`\`\`diff"$'\n'
-        warning_msg+="$(git diff "${base_ref}..${current_ref}" -- "${excludes_file}")"
+        warning_msg+="$(git diff "${base_ref}...${current_ref}" -- "${excludes_file}")"
         warning_msg+=$'\n'"\`\`\`"
 
         log_warning "${warning_msg}"
