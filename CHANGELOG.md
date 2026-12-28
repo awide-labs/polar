@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [17.12.6] - 2026-12-28
+
 ### Fixed
 
 - Fixed replica promotion silently skipping some transaction status data
@@ -641,7 +643,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   partitions (currently 64), with each partition having its own lock, control
   structure and statistics (XCOM-38)
 
-[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.5..POLARDB_17_STABLE
+[unreleased]: https://github.com/awide-labs/polar/compare/v17.12.6..POLARDB_17_STABLE
+[17.12.6]: https://github.com/awide-labs/polar/compare/v17.12.5..v17.12.6
 [17.12.5]: https://github.com/awide-labs/polar/compare/v17.12.4..v17.12.5
 [17.12.4]: https://github.com/awide-labs/polar/compare/v17.12.3..v17.12.4
 [17.12.3]: https://github.com/awide-labs/polar/compare/v17.12.2..v17.12.3
