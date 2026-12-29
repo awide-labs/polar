@@ -150,6 +150,12 @@ sub start_blocked_checkpoint
 	$primary->safe_psql($db, 'INSERT INTO t VALUES (1, 0)');
 	$replica->start;
 
+	# Leave no dead catalog tuples: a later query could prune a catalog
+	# page (likely pg_class) without flushing that WAL.  The apply lsn would
+	# then freeze exactly at the page's oldest lsn, and the checkpoint would
+	# block without the warning we wait for.
+	$primary->safe_psql($db, 'VACUUM');
+
 	# Write out block 0 so the open transaction below is what dirties it
 	# first, after the apply lsn gets frozen.
 	$primary->safe_psql($db, 'CHECKPOINT');
