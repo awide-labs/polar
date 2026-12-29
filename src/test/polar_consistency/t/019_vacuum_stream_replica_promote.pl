@@ -144,7 +144,7 @@ CREATE INDEX ${table}_k ON $table (k);
 		"io_combine_limit=$io_combine_limit: t_promote has unflushed pages when the primary dies"
 	);
 
-	$node_primary->kill9;
+	$node_primary->stop('i');
 	$node_replica->promote;
 	$node_replica->polar_wait_for_startup(60);
 	$node_replica->polar_drop_all_slots;
