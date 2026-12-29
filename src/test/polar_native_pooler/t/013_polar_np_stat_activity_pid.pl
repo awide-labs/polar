@@ -458,7 +458,7 @@ SKIP:
 	$np->wait_for_in_session(
 		$watch,
 		q{SELECT count(*) FROM pg_stat_activity
-		  WHERE application_name = 'target' AND query LIKE 'SELECT pg_sleep%'},
+		  WHERE application_name = 'target' AND wait_event = 'PgSleep'},
 		'1');
 	my $backend = $watch->query_safe(
 		q{SELECT pid FROM pg_stat_get_activity(-2)

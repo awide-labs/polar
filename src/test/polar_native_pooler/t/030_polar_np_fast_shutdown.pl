@@ -121,18 +121,19 @@ sub exits_within
 	return 0;
 }
 
-# The pid of the backend that runs pooled statement $sql.  If $event is
-# given, also wait until the backend waits on it.
+# Waits until the backend that runs pooled statement $sql waits on $event.
+# Returns its pid.  A backend that is only "active" can be reading a catalog
+# page.  SIGSTOP would then block all other readers of this page.
 sub running_backend
 {
 	my ($obs, $sql, $event) = @_;
-	my $cond = defined $event ? " AND wait_event = '$event'" : '';
 
 	foreach (1 .. 10 * $timeout)
 	{
 		my $pid =
 		  $obs->query_safe("SELECT pid FROM pg_stat_get_activity(-2) "
-			  . "WHERE state = 'active' AND query = '$sql'$cond");
+			  . "WHERE state = 'active' AND query = '$sql' "
+			  . "AND wait_event = '$event'");
 		chomp $pid;
 		return $pid if $pid ne '';
 		usleep(100_000);
@@ -420,7 +421,8 @@ my $obs = PolarNativePooler->new($node)->psql_session(dbname => 'd_obs');
 my $client = wire_connect($node, $user);
 
 defined syswrite($client, wire_query($sleep)) or die "could not send: $!";
-my $backend = running_backend($obs, $sleep) // die 'statement did not run';
+my $backend = running_backend($obs, $sleep, 'PgSleep')
+  // die 'statement did not run';
 my $dispatcher = log_capture($node, $dispatcher_re) // die 'no dispatcher';
 $obs->quit;
 stop_held($node, $backend, $dispatcher, 'statement');
@@ -479,7 +481,8 @@ $obs = PolarNativePooler->new($node)->psql_session(dbname => 'd_obs');
 $obs->set_query_timer_restart;
 $client = wire_connect($node, $user);
 defined syswrite($client, wire_query($sleep)) or die "could not send: $!";
-$backend = running_backend($obs, $sleep) // die 'statement did not run';
+$backend = running_backend($obs, $sleep, 'PgSleep')
+  // die 'statement did not run';
 $dispatcher = log_capture($node, $dispatcher_re) // die 'no dispatcher';
 
 kill 'TERM', $dispatcher;
@@ -512,7 +515,8 @@ $obs = $np->psql_session(dbname => 'd_obs');
 $obs->set_query_timer_restart;
 $client = wire_connect($node, $user);
 defined syswrite($client, wire_query($sleep)) or die "could not send: $!";
-$backend = running_backend($obs, $sleep) // die 'statement did not run';
+$backend = running_backend($obs, $sleep, 'PgSleep')
+  // die 'statement did not run';
 $np->wait_for_in_session($obs,
 	'SELECT sum(n_clients) FROM polar_stat_dispatcher', '1') eq '1'
   or die 'other clients are still counted';
@@ -852,7 +856,7 @@ SKIP:
 		$client = wire_connect($node, $user);
 		defined syswrite($client, wire_query($sleep))
 		  or die "could not send: $!";
-		$backend = running_backend($obs, $sleep)
+		$backend = running_backend($obs, $sleep, 'PgSleep')
 		  // die 'statement did not run';
 		kill 'STOP', $backend;
 
