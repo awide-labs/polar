@@ -34,16 +34,23 @@ echo "Executing rules: $RULES"
 # Every process of an ASan build needs several times more memory, so the
 # quarantine of freed memory is smaller than the default 256 MB and half as
 # many test suites run concurrently, or the OOM killer stops the servers.
+# The dccheck replay group forces its own -j, so cap that separately.
+# Sanitizer builds also run several times slower: join_hash.sql is one
+# dccheck step and has timed out at the default 300s, so raise the TAP
+# timeout the same way coverage builds do (540s -> 900s per dccheck step).
 BUILD_ENV="export CFLAGS=-O2 CXXFLAGS=-O2"
 SUITES_DIVISOR=1
+MAKE_ARGS=""
 if [ "$SANITIZERS" = "1" ]; then
   SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -U_FORTIFY_SOURCE"
   BUILD_ENV="export CFLAGS='-O2 $SAN_FLAGS' CXXFLAGS='-O2 $SAN_FLAGS' \
     LDFLAGS='-fsanitize=address,undefined -static-libasan -static-libubsan' \
     COPT=-Wno-error \
     ASAN_OPTIONS=print_stacktrace=1:disable_coredump=0:abort_on_error=1:detect_leaks=0:detect_stack_use_after_return=0:quarantine_size_mb=32 \
-    UBSAN_OPTIONS=print_stacktrace=1:disable_coredump=0:abort_on_error=1:verbosity=2"
+    UBSAN_OPTIONS=print_stacktrace=1:disable_coredump=0:abort_on_error=1:verbosity=2 \
+    PG_TEST_TIMEOUT_DEFAULT=540"
   SUITES_DIVISOR=2
+  MAKE_ARGS="DC_REPLAY_JOBS=4"
 fi
 
 IMAGE=$("$(dirname "$0")/docker/image.sh" ensure "$CONTAINER_IMAGE")
@@ -87,6 +94,7 @@ docker exec polardb_${CONTAINER_IMAGE} bash -c \
    for rule in ${RULES}; do \
      echo \"=== Running \$rule ===\" && \
      eatmydata make \$rule -j\$MAKE_JOBS -Otarget \
+       ${MAKE_ARGS} \
        PROVE_FLAGS=\"--timer --jobs=\$PROVE_JOBS\" \
        PG_TEST_EXTRA='kerberos ssl ldap wal_consistency_checking xid_wraparound' || \
        (echo \"=== \$rule FAILED ===\" && exit 1); \
